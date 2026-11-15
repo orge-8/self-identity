@@ -180,6 +180,29 @@ def default_config(module: types.ModuleType, tmp_root: Path) -> Dict[str, Any]:
     }
 
 
+async def poll_draft(plugin: Any, job_id: str, *, poll_limit: int = 600) -> Dict[str, Any]:
+    """轮询取件直到 job 结束（v1.7.0 异步语义）。
+
+    ⚠ 必须在**调用方所在的同一个事件循环**里跑完（本函数是 async，
+    由 run_smoke 直接 await）。后台任务由 asyncio.create_task 创建，
+    分多次 asyncio.run 会让它挂在已关闭的循环上。
+    """
+    for _ in range(poll_limit):
+        status = await plugin.api_lorebook_draft_status(job_id=job_id)
+        if status.get("state") != "running":
+            return status
+        await asyncio.sleep(0.01)
+    raise AssertionError("后台拆解任务在轮询上限内没结束")
+
+
+async def run_draft(plugin: Any, document: str, *, poll_limit: int = 600) -> Dict[str, Any]:
+    """提交 job + 轮询取件（一步到位；需要在中间插断言时改用 poll_draft）。"""
+    submitted = await plugin.api_lorebook_draft(document=document)
+    if not submitted.get("ok"):
+        return submitted
+    return await poll_draft(plugin, submitted["job_id"], poll_limit=poll_limit)
+
+
 def admin_payload(**over: Any) -> Dict[str, Any]:
     """管理员命令载荷（v1.5.0 起 4 个命令全部 fail-closed）。"""
     payload: Dict[str, Any] = {"stream_id": "fake-stream", "is_local_operator": True}
@@ -366,7 +389,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("诊断报出人设漂移", len(drift["personality"]["differences"]) >= 2,
           str(drift["personality"])[:200])
 
-    # ---- LLM 辅助拆解（v1.6.0：仅管理链路，默认关）
+    # ---- LLM 辅助拆解（v1.7.0：后台 job + 轮询取件，仅管理链路，默认关）
     doc = "小镜在便利店上夜班。她喜欢草莓蛋糕。她的口头禅是「要袋子吗」。"
     off = await plugin.api_lorebook_draft(document=doc)
     check("拆解默认关闭时拒绝", off.get("ok") is False and "未开启" in off.get("error", ""), str(off)[:160])
@@ -384,6 +407,11 @@ async def run_smoke(module: types.ModuleType) -> None:
           str(listed_on.get("llm_assist"))[:160])
     check("开关上限=1500/12", listed_on["llm_assist"]["max_input_chars"] == 1500
           and listed_on["llm_assist"]["max_entries"] == 12, str(listed_on["llm_assist"])[:160])
+    check("list 下发后台模式与超时预算",
+          listed_on["llm_assist"]["async_mode"] is True
+          and listed_on["llm_assist"]["timeout_seconds"] == module.LLM_DRAFT_TIMEOUT_SECONDS
+          and listed_on["llm_assist"]["poll_interval_ms"] == 2000,
+          str(listed_on["llm_assist"])[:200])
 
     too_long = await plugin.api_lorebook_draft(document="夜" * 1501)
     check("超长文档在调模型前被拒", too_long.get("ok") is False and host.calls_of("llm.generate") == [],
@@ -397,8 +425,23 @@ async def run_smoke(module: types.ModuleType) -> None:
         {"title": "编造的爱好", "content": "小镜会开飞机。", "keys": ["飞机"],
          "source_excerpt": "小镜持有商用飞行执照。"},
     ], ensure_ascii=False)
-    drafted = await plugin.api_lorebook_draft(document=doc)
-    check("拆解成功返回草稿", drafted.get("ok") and len(drafted["drafts"]) == 1, str(drafted)[:220])
+    # v1.7.0：提交必须**立即**返回 job_id，此时还没调模型
+    submitted = await plugin.api_lorebook_draft(document=doc)
+    check("提交立即返回 job_id", submitted.get("ok") and submitted.get("job_id")
+          and submitted.get("state") == "running", str(submitted)[:200])
+    check("提交时还没烧 token（后台才调模型）", host.calls_of("llm.generate") == [],
+          str(host.calls_of("llm.generate"))[:160])
+    check("短文档条数自适应（31 字 → 1 条）", submitted.get("max_entries") == 1,
+          str(submitted.get("max_entries")))
+    # 并发护栏：在**确实 running 时**再提交必须被拒（job 已结束后再提交是合法的，
+    # 所以这条断言必须夹在轮询之前，不能事后补测）
+    concurrent = await plugin.api_lorebook_draft(document=doc)
+    check("同时只允许 1 个 job", concurrent.get("ok") is False and concurrent.get("reason") == "busy",
+          str(concurrent)[:180])
+    # 接着轮询**同一个** job
+    drafted = await poll_draft(plugin, submitted["job_id"])
+    check("取件拿到草稿", drafted.get("ok") and drafted.get("state") == "done"
+          and len(drafted["drafts"]) == 1, str(drafted)[:220])
     check("编造摘录被丢弃", drafted.get("rejected") == 1, str(drafted.get("rejected")))
     check("草稿带原文摘录", drafted["drafts"][0]["source_excerpt"] == "小镜在便利店上夜班。",
           str(drafted["drafts"][0])[:200])
@@ -406,26 +449,47 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("管理链路才调 llm.generate（1 次）", len(host.calls_of("llm.generate")) == 1,
           f"实际 {len(host.calls_of('llm.generate'))}")
     call_args = host.calls_of("llm.generate")[0]
-    check("拆解传 temperature/max_tokens", call_args.get("temperature") == 0.2
-          and call_args.get("max_tokens") == 2000, str(call_args)[:200])
+    # v1.7.0：max_tokens 按条数自适应（1 条 → 120 + 110 = 230），不再是固定 2000
+    expected_tokens = module.draft_si.suggest_max_tokens(submitted["max_entries"])
+    check("拆解传 temperature + 自适应 max_tokens",
+          call_args.get("temperature") == 0.2 and call_args.get("max_tokens") == expected_tokens,
+          f"{call_args.get('max_tokens')} 期望 {expected_tokens}")
+    check("自适应预算远小于旧固定 2000", expected_tokens < 2000, str(expected_tokens))
     check("prompt 用 document 围栏", "<document>" in str(call_args.get("prompt", "")), str(call_args)[:160])
+    # 取件 API 必须零 LLM（否则会重新撞上宿主 10s 硬墙）
+    calls_before_status = len(host.calls_of("llm.generate"))
+    again = await plugin.api_lorebook_draft_status(job_id=submitted["job_id"])
+    check("结果可重复取件", again.get("ok") and again.get("state") == "done", str(again)[:160])
+    check("取件 API 零 llm 调用", len(host.calls_of("llm.generate")) == calls_before_status,
+          f"{calls_before_status} → {len(host.calls_of('llm.generate'))}")
+    unknown = await plugin.api_lorebook_draft_status(job_id="draft-99999")
+    check("未知 job_id 可读报错", unknown.get("ok") is False, str(unknown)[:160])
     check("拆解零新增写盘", not (host.paths.data_dir / "drafts.json").exists()
           and not list(host.paths.data_dir.glob("*draft*")), str(list(host.paths.data_dir.iterdir()))[:200])
     check("草稿未落进世界书", not any(e["title"] == "夜班" for e in (await plugin.api_lorebook_list())["entries"]),
           "拆解 API 不应写 lorebook.json")
 
     host.llm_reply = "这不是 JSON"
-    twice_bad = await plugin.api_lorebook_draft(document=doc)
+    twice_bad = await run_draft(plugin, doc)
     check("坏 JSON 报错带 reason", twice_bad.get("ok") is False and twice_bad.get("reason") == "parse_failed",
           str(twice_bad)[:200])
     check("坏 JSON 只补跑 1 次（共 2 次）", len(host.calls_of("llm.generate")) == 3,
           f"实际 {len(host.calls_of('llm.generate'))}")
 
+    # v1.7.0：超时预算由 worker 参数决定（配置层收敛 10~300）。
+    # 这里直接驱动 worker 传 1 秒预算，避开配置层把短预算抬回 10 秒。
     host.llm_reply = "[]"
-    host.llm_delay = 9.0
-    slow = await plugin.api_lorebook_draft(document=doc)
+    host.llm_delay = 3.0
+    job_id = "draft-smoke-timeout"
+    plugin._draft_jobs[job_id] = {
+        "state": "running", "created": module.time.monotonic(), "finished": None,
+        "payload": {}, "task": None, "chars": len(doc),
+    }
+    await plugin._draft_worker(job_id, doc, 1, 1)
+    slow = await plugin.api_lorebook_draft_status(job_id=job_id)
     check("超时返回结构化失败", slow.get("ok") is False and slow.get("reason") == "timeout", str(slow)[:200])
-    check("超时文案可操作", "删减" in slow.get("error", "") or "1500" in slow.get("error", ""), str(slow)[:200])
+    check("超时文案可操作", "timeout_seconds" in slow.get("error", "") or "删减" in slow.get("error", "")
+          or "时限" in slow.get("error", ""), str(slow)[:220])
     host.llm_delay = 0.0
 
     diag_llm = (await plugin.api_diagnostics())["llm_assist"]
@@ -447,6 +511,14 @@ async def run_smoke(module: types.ModuleType) -> None:
     gallery = await plugin.api_gallery_list(page=1)
     check("api 图库列表带缩略图", gallery.get("ok") and gallery["total"] == 2
           and all(i["thumb"].startswith("data:image/") for i in gallery["images"]), str(gallery)[:180])
+    # v1.7.0：缩略图按返回体预算编码，失败必须报原因（不再静默丢弃）
+    thumb_budget = module.webui_thumb_char_budget(module.WEBUI_GALLERY_PAGE_SIZE)
+    check("缩略图都在单张配额内", all(len(i["thumb"]) <= thumb_budget for i in gallery["images"]),
+          str([len(i["thumb"]) for i in gallery["images"]]))
+    check("缩略图无失败原因", gallery.get("thumb_notes") == [], str(gallery.get("thumb_notes")))
+    check("整页返回体进宿主 512KiB 预算",
+          len(json.dumps(gallery, ensure_ascii=False).encode("utf-8")) <= module.WEBUI_PAYLOAD_BUDGET_BYTES,
+          str(len(json.dumps(gallery, ensure_ascii=False).encode("utf-8"))))
     target = gallery["images"][0]
     retagged = await plugin.api_gallery_retag(image_id=target["id"], tags="制服,默认")
     check("api 改标签重命名", retagged.get("ok") and retagged["name"] == "persona_0#制服,默认.png",
@@ -469,6 +541,57 @@ async def run_smoke(module: types.ModuleType) -> None:
                                               (await plugin.api_gallery_list(page=1))["images"][-1]["id"])
     check("api 删图", deleted.get("ok"), str(deleted)[:160])
 
+    # ---- ★ v1.7.0 真机缺陷回归：真实立绘（高频细节）必须出缩略图
+    # 上面用的是 16×16 纯色小图，它对「缩略图被静默丢弃」这个缺陷完全盲视。
+    # 这里造一张渐变+色块+逐像素扰动的图，复刻动漫立绘的 PNG 难压形态。
+    try:
+        import random as _random
+
+        from PIL import Image as _Image, ImageDraw as _Draw, ImageFilter as _Filter
+
+        real_dir = tmp_root / "images_real"
+        real_dir.mkdir(parents=True, exist_ok=True)
+        _rnd = _random.Random(1)
+        _w, _h = 768, 1152
+        _img = _Image.new("RGB", (_w, _h))
+        _d = _Draw.Draw(_img)
+        for _y in range(_h):
+            _t = _y / (_h - 1)
+            _d.line([(0, _y), (_w, _y)], fill=(int(40 + 120 * _t), int(90 + 60 * _t), int(160 - 40 * _t)))
+        for _ in range(200):
+            _x, _y = _rnd.randrange(_w), _rnd.randrange(_h)
+            _r = _rnd.randrange(6, 50)
+            _d.ellipse([_x - _r, _y - _r, _x + _r, _y + _r],
+                       fill=(_rnd.randrange(256), _rnd.randrange(256), _rnd.randrange(256)))
+        _px = _img.load()
+        for _y in range(_h):
+            for _x in range(_w):
+                if (_x * 7 + _y * 13) % 11 == 0:
+                    _r0, _g0, _b0 = _px[_x, _y]
+                    _px[_x, _y] = (min(255, _r0 + _rnd.randrange(28)), _g0, min(255, _b0 + _rnd.randrange(28)))
+        _img.filter(_Filter.SMOOTH).save(real_dir / "立绘#默认.png", format="PNG")
+
+        real_config = default_config(module, tmp_root)
+        real_config["identity_image"]["image_dir"] = str(real_dir)
+        plugin.set_plugin_config(real_config)
+        await plugin.on_config_update("test", {}, "")
+        real_listed = await plugin.api_gallery_list(page=1)
+        check("真实立绘也出缩略图（非纯色小图）",
+              real_listed.get("ok") and real_listed["images"]
+              and all(i["thumb"] for i in real_listed["images"]),
+              str([{k: v for k, v in i.items() if k != "thumb"} for i in real_listed.get("images", [])])[:220])
+        check("真实立绘缩略图在配额内",
+              all(len(i["thumb"]) <= real_listed["thumb_char_budget"] for i in real_listed["images"]),
+              str([len(i["thumb"]) for i in real_listed["images"]]))
+        # 反向对照：旧口径（磁盘 512px PNG 直接转 data URL）确实超 24000
+        _rec = plugin._gallery[0]
+        if _rec.thumbnail_path is not None:
+            _raw = module.imageio_si.read_image_file(_rec.thumbnail_path)
+            _old_len = len(f"data:{module.imageio_si.mime_type(_raw[0])};base64,{_raw[1]}")
+            check("反向对照：旧口径 data URL 超 24000（证明用例有判别力）", _old_len > 24000, str(_old_len))
+    except ImportError:
+        check("真实立绘用例跳过（Pillow 缺失）", True)
+
     # ---- WebUI 声明：必须能被宿主真实校验器接受
     schema_path = PLUGIN_DIR / "webui.json"
     check("webui.json 存在", schema_path.is_file())
@@ -480,6 +603,21 @@ async def run_smoke(module: types.ModuleType) -> None:
     bound = {b["api"] for p in declaration["pages"]
              for b in list((p.get("queries") or {}).values()) + list((p.get("actions") or {}).values())}
     check("webui 绑定的 API 全部已注册", bound <= api_names, f"缺失 {sorted(bound - api_names)}")
+
+    # ★ v1.7.0：宿主 iframe sandbox 无 allow-modals ⇒ alert/confirm/prompt 静默失效
+    import re as _re
+
+    modal_offenders: List[str] = []
+    for html_path in sorted((PLUGIN_DIR / "webui").glob("*.html")):
+        for block in _re.findall(r"<script[^>]*>(.*?)</script>",
+                                 html_path.read_text(encoding="utf-8"), _re.S):
+            for match in _re.finditer(r"(?<![\w.])(?:window\.)?(alert|confirm|prompt)\s*\(", block):
+                line_start = block.rfind("\n", 0, match.start()) + 1
+                line = block[line_start : block.find("\n", match.start())].strip()
+                if line.startswith("//") or line.startswith("*"):
+                    continue
+                modal_offenders.append(f"{html_path.name}:{match.group(1)}")
+    check("WebUI 零浏览器弹窗（iframe 无 allow-modals）", not modal_offenders, str(modal_offenders))
 
     # ---- 配置热重载：换目录后 on_config_update 真重载
     new_image_dir = tmp_root / "images2"
@@ -496,16 +634,16 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("图库/配置段落零新增 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_rest,
           f"{llm_calls_before_rest} → {len(host.calls_of('llm.generate'))}")
 
-    # ---- 组件注册（v1.6.0：5 Tool + 4 Command + 11 API = 20）
+    # ---- 组件注册（v1.7.0：5 Tool + 4 Command + 12 API = 21）
     components = plugin.get_components()
     names = {c.get("name") for c in components}
     expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                       "verify_self_claim"}
     expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     expected_apis = {"lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "lorebook_draft", "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload",
-                     "diagnostics"}
-    check("组件数=20", len(components) == 20, f"实际 {len(components)}：{sorted(names)}")
+                     "lorebook_draft", "lorebook_draft_status", "gallery_list", "gallery_delete",
+                     "gallery_retag", "gallery_upload", "diagnostics"}
+    check("组件数=21", len(components) == 21, f"实际 {len(components)}：{sorted(names)}")
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
     # 同名会互相覆盖 ⇒ 组件名必须跨类型全局唯一。
     check("组件名全局唯一（宿主 handler 映射不覆盖）", len(names) == len(components),

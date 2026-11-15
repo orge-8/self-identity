@@ -12,6 +12,7 @@ import importlib.util
 import json
 import logging
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -305,6 +306,28 @@ def _reply(items: List[Dict[str, Any]], **usage: int) -> Dict[str, Any]:
     return payload
 
 
+def _run_draft(plugin: Any, document: str = DOC, *, poll_limit: int = 400) -> Dict[str, Any]:
+    """提交 + 轮询取件（v1.7.0 异步语义），在**同一个事件循环**里跑完。
+
+    ⚠ 必须单循环：后台任务由 ``asyncio.create_task`` 创建，
+    分多次 ``asyncio.run`` 会让任务挂在已关闭的循环上。
+    """
+
+    async def _flow() -> Dict[str, Any]:
+        submitted = await plugin.api_lorebook_draft(document=document)
+        if not submitted.get("ok"):
+            return submitted
+        job_id = submitted["job_id"]
+        for _ in range(poll_limit):
+            status = await plugin.api_lorebook_draft_status(job_id=job_id)
+            if status.get("state") != "running":
+                return status
+            await asyncio.sleep(0.01)
+        raise AssertionError("后台任务在轮询上限内没结束")
+
+    return asyncio.run(_flow())
+
+
 def test_api_disabled_by_default_returns_readable_error(tmp_path: Path):
     plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])], enabled=False)
     result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
@@ -323,37 +346,70 @@ def test_api_rejects_overlong_document(tmp_path: Path):
     plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])])
     result = asyncio.run(plugin.api_lorebook_draft(document="设" * 1501))
     assert result["ok"] is False
-    assert "1500" in result["error"] and "10 秒" in result["error"]
+    assert "1500" in result["error"]
     assert not llm.calls, "超限必须在调模型前拒绝，不能白烧 token"
+
+
+def test_submit_returns_immediately_without_waiting_model(tmp_path: Path):
+    """★ v1.7.0 核心：提交必须毫秒级返回，不等模型（否则又撞 10s 硬墙）。"""
+    plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=1.0)
+
+    async def _flow():
+        start = time.monotonic()
+        submitted = await plugin.api_lorebook_draft(document=DOC)
+        elapsed = time.monotonic() - start
+        assert submitted["ok"] is True and submitted["state"] == "running"
+        assert elapsed < 0.5, f"提交耗时 {elapsed:.2f}s，不该等模型"
+        assert llm.calls == [] or len(llm.calls) <= 1
+        # 提交后立刻查：应仍是 running（模型要 1 秒）
+        status = await plugin.api_lorebook_draft_status(job_id=submitted["job_id"])
+        assert status["state"] == "running"
+        assert status["poll_interval_ms"] == 2000
+        await plugin._cancel_draft_jobs("测试清理")
+        return submitted
+
+    asyncio.run(_flow())
 
 
 def test_api_happy_path_returns_drafts_and_usage(tmp_path: Path):
     plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
-    assert result["ok"] is True
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["state"] == "done"
     assert len(result["drafts"]) == 1
     assert result["usage"]["total_tokens"] == 150
     assert result["attempts"] == 1
     assert len(llm.calls) == 1
     call = llm.calls[0]
-    assert call["max_tokens"] == draft_si.DEFAULT_MAX_TOKENS
+    # v1.7.0：max_tokens 按条数自适应，不再是固定 2000
+    assert call["max_tokens"] == draft_si.suggest_max_tokens(result["max_entries"])
+    assert call["max_tokens"] < 2000
     assert call["temperature"] == draft_si.DEFAULT_TEMPERATURE
     assert call["task_name"] == "utils"
 
 
+def test_short_document_gets_small_entry_limit(tmp_path: Path):
+    """★ 用户报「161 字都超时」的根因修复：短文档不该要求 12 条输出。"""
+    short = "小镜在便利店上夜班，喜欢草莓蛋糕。"  # 18 字
+    plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])])
+    result = _run_draft(plugin, short)
+    assert result["ok"] is True
+    assert result["max_entries"] <= 2, f"18 字文档不该要求 {result['max_entries']} 条"
+    assert llm.calls[0]["max_tokens"] <= 400
+
+
 def test_api_does_not_write_any_file(tmp_path: Path):
-    """★ Q5：零新增写盘路径——拆解只返回草稿，不碰磁盘。"""
+    """★ Q5：零新增写盘路径——job 表只在内存，草稿不碰磁盘。"""
     plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
     data_dir = tmp_path / "data"
     before = sorted(p.name for p in data_dir.rglob("*")) if data_dir.exists() else []
-    asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    _run_draft(plugin)
     after = sorted(p.name for p in data_dir.rglob("*")) if data_dir.exists() else []
     assert before == after, f"拆解产生了新文件：{set(after) - set(before)}"
 
 
 def test_api_retries_once_on_bad_json(tmp_path: Path):
     plugin, llm = _draft_plugin(tmp_path, [{"success": True, "response": "不是 JSON"}, _reply([_item()])])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert result["ok"] is True
     assert result["attempts"] == 2
     assert len(llm.calls) == 2
@@ -362,42 +418,56 @@ def test_api_retries_once_on_bad_json(tmp_path: Path):
 
 def test_api_fails_after_two_bad_replies(tmp_path: Path):
     plugin, llm = _draft_plugin(tmp_path, [{"success": True, "response": " garbage "}])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert result["ok"] is False and result["reason"] == "parse_failed"
+    assert result["state"] == "failed"
     assert len(llm.calls) == 2, "最多补跑 1 次，不能无限重试"
 
 
 def test_api_timeout_returns_structured_error(tmp_path: Path):
-    """8.5s 自我了断 → 结构化失败而不是让宿主抛 504。"""
+    """后台预算耗尽 → 结构化 timeout 失败，文案指向「调大时限/删减/换模型」。
+
+    直接驱动 ``_draft_worker`` 并传 1 秒预算：``_draft_generate`` 内部
+    ``max(10, ...)`` 会把**配置值**收敛到 ≥10，但这里绕过配置层直接给
+    worker 传参，用于在单测里快速触发超时分支（真实路径最小 10 秒）。
+    """
     plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=5.0)
-    original = MODULE.LLM_DRAFT_TIMEOUT_MS
-    try:
-        MODULE.LLM_DRAFT_TIMEOUT_MS = 150  # 缩短以便测试
-        result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
-    finally:
-        MODULE.LLM_DRAFT_TIMEOUT_MS = original
+
+    async def _flow():
+        job_id = "draft-timeout"
+        plugin._draft_jobs[job_id] = {
+            "state": "running", "created": time.monotonic(), "finished": 0.0,
+            "payload": None, "chars": len(DOC), "max_entries": 3,
+            "timeout_seconds": 1, "task": None,
+        }
+        # 预算 1 秒 < 模型 5 秒延迟 ⇒ 必然走 TimeoutError 分支
+        await plugin._draft_worker(job_id, DOC, 3, 1)
+        return await plugin.api_lorebook_draft_status(job_id=job_id)
+
+    result = asyncio.run(_flow())
     assert result["ok"] is False and result["reason"] == "timeout"
-    assert "删减" in result["error"]
+    assert result["state"] == "failed"
+    assert "时限" in result["error"]
     assert plugin._llm_draft_stats["timeouts"] == 1
 
 
 def test_api_reports_model_failure(tmp_path: Path):
     plugin, _llm = _draft_plugin(tmp_path, [{"success": False, "error": "模型未配置"}])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert result["ok"] is False
     assert "模型未配置" in result["error"]
 
 
 def test_api_reports_exception(tmp_path: Path):
     plugin, _llm = _draft_plugin(tmp_path, [RuntimeError("连接断了")])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert result["ok"] is False and "连接断了" in result["error"]
 
 
 def test_api_all_drafts_rejected_gives_actionable_error(tmp_path: Path):
     bad = _item(source_excerpt="原文里没有这句话")
     plugin, _llm = _draft_plugin(tmp_path, [_reply([bad])])
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert result["ok"] is True  # 调用本身成功
     assert result["drafts"] == []
     assert "对不上原文" in result["error"]
@@ -408,19 +478,164 @@ def test_api_honours_configured_model_and_limits(tmp_path: Path):
     plugin, llm = _draft_plugin(
         tmp_path, [_reply([_item()])], model_name="fast-model", task_name="reply", max_entries=3
     )
-    result = asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    result = _run_draft(plugin)
     assert llm.calls[0]["model_name"] == "fast-model"
     assert llm.calls[0]["task_name"] == "reply"
-    assert result["max_entries"] == 3
-    assert "最多 3 条" in llm.calls[0]["prompt"]
+    assert result["max_entries"] <= 3
+    assert f"最多 {result['max_entries']} 条" in llm.calls[0]["prompt"]
 
 
 def test_api_accumulates_token_stats(tmp_path: Path):
     plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
-    asyncio.run(plugin.api_lorebook_draft(document=DOC))
-    asyncio.run(plugin.api_lorebook_draft(document=DOC))
+    _run_draft(plugin)
+    _run_draft(plugin)
     stats = plugin._llm_draft_stats
     assert stats["calls"] == 2 and stats["total_tokens"] == 300
+
+
+# ══════════════════════════════════════════════════════════════ 后台 job 表
+
+
+def test_only_one_job_runs_at_a_time(tmp_path: Path):
+    """并发保护：同时只允许一个拆解，防止用户狂点烧 token。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=1.0)
+
+    async def _flow():
+        first = await plugin.api_lorebook_draft(document=DOC)
+        assert first["ok"] is True
+        second = await plugin.api_lorebook_draft(document=DOC)
+        assert second["ok"] is False and second["reason"] == "busy"
+        assert second["job_id"] == first["job_id"]
+        await plugin._cancel_draft_jobs("测试清理")
+
+    asyncio.run(_flow())
+
+
+def test_status_rejects_unknown_and_missing_job(tmp_path: Path):
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
+
+    async def _flow():
+        missing = await plugin.api_lorebook_draft_status(job_id="")
+        assert missing["ok"] is False
+        unknown = await plugin.api_lorebook_draft_status(job_id="draft-999")
+        assert unknown["ok"] is False and unknown["reason"] == "not_found"
+        assert "5 分钟" in unknown["error"] or "重启" in unknown["error"]
+
+    asyncio.run(_flow())
+
+
+def test_result_can_be_fetched_twice(tmp_path: Path):
+    """取件后不立刻删除：那一次响应丢了不必重烧 token。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
+
+    async def _flow():
+        submitted = await plugin.api_lorebook_draft(document=DOC)
+        job_id = submitted["job_id"]
+        for _ in range(200):
+            status = await plugin.api_lorebook_draft_status(job_id=job_id)
+            if status.get("state") != "running":
+                break
+            await asyncio.sleep(0.01)
+        assert status["state"] == "done"
+        again = await plugin.api_lorebook_draft_status(job_id=job_id)
+        assert again["ok"] is True and len(again["drafts"]) == 1
+
+    asyncio.run(_flow())
+
+
+def test_cancel_stops_running_job(tmp_path: Path):
+    plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=5.0)
+
+    async def _flow():
+        submitted = await plugin.api_lorebook_draft(document=DOC)
+        job_id = submitted["job_id"]
+        cancelled = await plugin.api_lorebook_draft_status(job_id=job_id, cancel=True)
+        assert cancelled["ok"] is True and cancelled["state"] == "cancelling"
+        await asyncio.sleep(0.05)
+        assert plugin._llm_draft_stats["cancelled"] == 1
+        assert plugin._running_draft_job() is None
+
+    asyncio.run(_flow())
+
+
+def test_expired_jobs_are_pruned(tmp_path: Path):
+    """TTL 过期清理，且绝不淘汰正在跑的 job。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
+
+    async def _flow():
+        _run = await plugin.api_lorebook_draft(document=DOC)
+        job_id = _run["job_id"]
+        for _ in range(200):
+            status = await plugin.api_lorebook_draft_status(job_id=job_id)
+            if status.get("state") != "running":
+                break
+            await asyncio.sleep(0.01)
+        # 人为把结束时间推到 TTL 之外
+        plugin._draft_jobs[job_id]["finished"] -= MODULE.LLM_DRAFT_JOB_TTL_SECONDS + 1
+        plugin._prune_draft_jobs()
+        assert job_id not in plugin._draft_jobs
+
+    asyncio.run(_flow())
+
+
+def test_job_slots_are_bounded(tmp_path: Path):
+    """job 表容量有界，防内存无界增长。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])])
+
+    async def _flow():
+        for _ in range(MODULE.LLM_DRAFT_JOB_SLOTS + 3):
+            submitted = await plugin.api_lorebook_draft(document=DOC)
+            job_id = submitted["job_id"]
+            for _ in range(200):
+                status = await plugin.api_lorebook_draft_status(job_id=job_id)
+                if status.get("state") != "running":
+                    break
+                await asyncio.sleep(0.01)
+        assert len(plugin._draft_jobs) <= MODULE.LLM_DRAFT_JOB_SLOTS
+
+    asyncio.run(_flow())
+
+
+def test_unload_cancels_running_job(tmp_path: Path):
+    """卸载必须掐掉后台任务，否则卸载后还在烧 token。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=5.0)
+
+    async def _flow():
+        await plugin.api_lorebook_draft(document=DOC)
+        assert plugin._running_draft_job() is not None
+        await plugin.on_unload()
+        assert plugin._draft_jobs == {}
+        assert plugin._running_draft_job() is None
+
+    asyncio.run(_flow())
+
+
+def test_disabling_switch_cancels_running_job(tmp_path: Path):
+    """配置里关掉开关 → 立刻取消在跑任务（否则开关形同虚设）。"""
+    plugin, _llm = _draft_plugin(tmp_path, [_reply([_item()])], delay=5.0)
+
+    async def _flow():
+        await plugin.api_lorebook_draft(document=DOC)
+        assert plugin._running_draft_job() is not None
+        plugin.set_plugin_config({
+            "plugin": {"config_version": MODULE.SUPPORTED_CONFIG_VERSION},
+            "llm": {"enabled": False},
+        })
+        await plugin.on_config_update("test", {}, "")
+        assert plugin._running_draft_job() is None
+
+    asyncio.run(_flow())
+
+
+def test_status_api_never_calls_llm(tmp_path: Path):
+    """取件 API 只查内存，绝不调模型（否则又会被 10s 硬墙掐死）。"""
+    plugin, llm = _draft_plugin(tmp_path, [_reply([_item()])])
+
+    async def _flow():
+        await plugin.api_lorebook_draft_status(job_id="draft-1")
+        assert llm.calls == []
+
+    asyncio.run(_flow())
 
 
 def test_list_exposes_llm_switch(tmp_path: Path):
@@ -430,6 +645,8 @@ def test_list_exposes_llm_switch(tmp_path: Path):
     assert listed["ok"] is True
     assert listed["llm_assist"]["enabled"] is False
     assert listed["llm_assist"]["max_input_chars"] == 1500
+    assert listed["llm_assist"]["async_mode"] is True
+    assert listed["llm_assist"]["poll_interval_ms"] == 2000
 
 
 def test_diagnostics_exposes_llm_scope(tmp_path: Path):
@@ -441,7 +658,8 @@ def test_diagnostics_exposes_llm_scope(tmp_path: Path):
     assert report["ok"] is True
     assist = report["llm_assist"]
     assert assist["scope"] == "management_only"
-    assert assist["timeout_ms"] == MODULE.LLM_DRAFT_TIMEOUT_MS
+    assert assist["timeout_seconds"] == MODULE.LLM_DRAFT_TIMEOUT_SECONDS
+    assert assist["async_mode"] is True
     assert "stats" in assist
 
 

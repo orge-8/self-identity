@@ -9,40 +9,28 @@
 **图像身份判定（「图里是不是我」）由角色识别插件 [char-recog](https://github.com/orge-8/char-recog) 承担**，
 本插件只在 `self_character` 非空时给出识别指引文本。
 
-**回复链路零 LLM**：5 个 Tool 与 4 个 Command 都不调模型。v1.6.0 新增的 LLM 辅助拆解
+**回复链路零 LLM**：5 个 Tool 与 4 个 Command 都不调模型。LLM 辅助拆解
 **默认关闭**，且只作用于管理 WebUI（见「LLM 辅助拆解」）。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.6.0**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.7.0**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
 - 世界书条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
-## v1.6.0 变了什么（升级必读）
+## 更新日志
 
-| 变更 | 说明 |
+**完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
+
+当前版本 **v1.7.0** 修了两个真机缺陷：
+
+| 修了什么 | 一句话 |
 | --- | --- |
-| 新增 LLM 辅助拆解（**默认关闭**） | 世界书页粘贴设定文档 → 模型拆成多条草稿 → **逐条过审**后保存。不开启则行为与 v1.5.0 完全一致 |
-| 能力面 4 → 5 项 | 新增 `llm.generate`。**仅**管理 WebUI 的 `lorebook_draft` 使用；Tool/Command 零 LLM 由 AST 断言强制 |
-| 组件 19 → 20 个 | 新增 API `lorebook_draft`（5 Tool + 4 Command + 11 API） |
-| 新增 `[llm]` 配置节 | `enabled` / `model_name` / `task_name` / `max_input_chars` / `max_entries` |
-| 只搬运、禁止扩写 | 每条草稿必带 `source_excerpt`（原文逐字片段），**对不上原文的整条丢弃** |
-| 文档上限 1500 字 | 宿主 WebUI 路由**硬编码 10 秒超时**，插件无法调大。长文档请分段拆解 |
-| 草稿不落盘 | 只存页面内存，**刷新即丢**；保存仍走既有 `lorebook_save`，零新增写盘路径 |
+| 慢模型 161 字就超时 | 拆解改**后台跑 + 轮询取件**，不再受宿主 10 秒限制；输出量按文档长度自适应 |
+| 图库全是「无缩略图」 | 旧实现把宿主**声明式**渲染器的 24000 字符上限套到了 custom 页上，真实人设图 100% 被静默丢弃。改按 512 KiB 返回体预算编码 + 失败原因可见 |
+| 「改标签」点了没反应 | 宿主 iframe 无 `allow-modals`，`window.prompt` 静默返回 null。改为卡片内联编辑行 |
 
-## v1.5.0 变了什么
-
-
-| 变更 | 说明 |
-| --- | --- |
-| 定位从「人设卡片」转向「世界书」 | 删除 `/人设卡片` 命令、卡片渲染与 `[profile] max_card_chars`；`[profile]` **保留**，改为生成常驻条目 |
-| 条目落自有 JSON | 全部条目搬到 `<MaiBot根>/data/plugins/org.mai-mai.self-identity/lorebook.json`，在**插件目录之外**，整目录替换不丢 |
-| 旧 `[general] infos` 只读兼容 | 首启**一次性幂等**导入世界书；旧配置**不删除**，可回滚。之后改配置里的 infos 不再生效（会打一次 WARNING） |
-| 删除迁移壳 | `compare_with_self_image` 在 v1.4.0 是指引壳，**v1.5.0 彻底移除**；旧提示词里的调用请改掉 |
-| 新增三页 WebUI | 侧栏「自我身份世界书」工作区：世界书 / 人设图库 / 诊断（custom HTML，宿主 WebUI 协议 v2） |
-| 全部命令加管理员鉴权 | 4 个命令 fail-closed：`is_local_operator` 或 `[admin] admin_ids`，**空名单 = 只有本机操作者可用** |
-| 原图进上下文前压缩 | `[identity_image] context_max_edge`（默认 2048 px 长边）；只影响送模型的图，不动磁盘原图，不改 15 MB 读取上限 |
-| 检索接入 token 预算 | `[search] token_budget`（默认 1200）；装不下的**整条省略，不截断正文** |
-| 空条件检索不再报错 | 不传 query/title/keyword 时返回**常驻条目**（「我是谁」底座） |
-| 宿主版本下限抬到 1.3.19 | custom WebUI + `personality.get_current` 需要较新宿主；上限按实测 **1.4.5** |
+> **升级注意**：`config_version` → `1.7.0`，新增 `[llm] timeout_seconds`（默认 90）。
+> 组件 20 → 21 ⇒ **必须完整重启 MaiBot**。`[llm] enabled` 仍默认 `false`。
+> 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
 
@@ -109,6 +97,9 @@
 **版本要求**：宿主 `1.3.19 ~ 1.4.5`，SDK `2.8.0 ~ 2.23.0`。低于 1.3.19 的宿主没有 custom WebUI 协议 v2，
 三页管理界面不可用；`personality.get_current` 缺失时诊断页的漂移比对降级为「不可用」，其它功能不受影响。
 
+> **从 v1.6.0 升级**：`config_version` 升到 `1.7.0`，`[llm]` 新增 `timeout_seconds`（默认 90）。
+> 组件数 20 → 21 ⇒ **必须完整重启**。`enabled` 仍默认 false，世界书数据与旧配置一行不动。
+>
 > **从 v1.5.0 升级**：`config_version` 升到 `1.6.0`，新增 `[llm]` 节（默认 `enabled = false`，
 > 升级后行为与 v1.5.0 完全一致）。capabilities 多一项 `llm.generate` ⇒ **必须完整重启**，
 > 热重载不会重新注册能力面。世界书数据与旧配置一行不动。
@@ -122,7 +113,7 @@
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.0"
+config_version = "1.7.0"
 debug = false
 
 [identity_image]
@@ -177,16 +168,18 @@ admin_ids = []                   # 允许用命令的管理员 QQ；留空 = 只
 auto_migrate = true              # 首启把旧 infos + profile 一次性导入世界书（幂等）
 warn_legacy_edits = true         # 迁移后仍改 config 里的 infos 时打一次 WARNING
 
-[llm]                            # v1.6.0：世界书页「LLM 辅助拆解」，仅管理界面用，回复链路永不触碰
+[llm]                            # v1.6.0 新增 / v1.7.0 改后台跑：仅管理界面用，回复链路永不触碰
 enabled = false                  # 默认关。关着时 WebUI 整块不渲染，API 直接拒绝（不烧 token）
-model_name = ""                  # 留空 = 跟随宿主默认模型；填了就用指定模型名
+model_name = ""                  # 留空 = 跟随宿主默认模型；慢模型可用（拆解在后台跑）
 task_name = "utils"              # 宿主任务名（计费用）
-max_input_chars = 1500           # 粘贴文档硬上限（200~1500）。⚠ 调大没用，见下方「10 秒硬墙」
-max_entries = 12                 # 一次最多生成多少条草稿（1~12，软上限，代码也会截断）
+max_input_chars = 1500           # 粘贴文档上限（200~1500）；控成本与草稿质量，长文档建议分段
+max_entries = 12                 # 条数上限（1~12）。实际按文档长度自适应：161 字 → 约 3 条
+timeout_seconds = 90             # 后台拆解总时限（10~300，含最多 1 次补跑）。慢模型调到 180~300
 ```
 
-> ⚠ `[llm] max_input_chars` 的上限被 `le=1500` 钉死，**不是随手写的数**：宿主 WebUI 路由把
-> 调用超时**写死**成 10 秒（详见下一节），输入越长必然超时。想要更长的文档，请分几次粘。
+> **慢模型怎么配**：`timeout_seconds` 调到 `180` 或 `300` 即可，不需要换模型。
+> v1.7.0 起拆解在后台跑，**不再受宿主 10 秒限制**（原理见下一节）。
+> `max_entries` 是上限不是目标值——短文档只会出 1~3 条，避免模型凑数扩写。
 
 > `[profile]` 与 `[[general.infos]]` 是一整套**可直接粘贴**的通用模板示例（虚构的便利店夜班店员）。
 > 换成自己的设定时注意权威顺序：① 你写的设定文档 → ② 说话风格（`speech_style` 或宿主 `reply_style`，二选一）
@@ -313,29 +306,48 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | **草稿不落盘** | 草稿只存在**浏览器页面内存**里，**刷新即丢失**。零新增写盘路径：保存复用既有单条编辑器与 `lorebook_save`。想留就先逐条保存 |
 | **回复链路零 LLM** | `ctx.llm` 只出现在 `lorebook_draft` 这一个管理 API 及其私有辅助里（AST 用例钉死）。工具、命令、检索渲染**一次都不调模型**，Bot 回消息的成本与延迟不受影响 |
 | **默认关 + 只控 UI** | `[llm] enabled=false` 时整块不渲染、API 直接拒绝（**不调模型、不烧 token**）。但 `llm.generate` 能力**无条件声明** —— 宿主能力面只在启动时注册，做成动态声明会导致「开了开关必须重启」 |
-| **软上限 12 条** | prompt 要求 ≤12 条，代码也截断到 `max_entries`。超出部分丢弃并在返回里标 `truncated`，不静默 |
+| **条数自适应（v1.7.0）** | `max_entries` 是**上限不是目标**：按「每条约 60 字原文」估算，161 字 → 3 条。既省输出 token，也从源头减少「为凑数而扩写」 |
 
-#### ⚠ 10 秒硬墙（为什么输入只能 1500 字）
+#### v1.7.0：怎么绕过宿主 10 秒硬墙（慢模型可用）
 
-宿主 WebUI 路由把插件调用超时**写死**在源码里：
+**v1.6.0 的问题**：用户实测「161 字都超时」。当时是同步等模型，被宿主硬超时掐死。
 
-| 环节 | 源码事实 |
+宿主源码事实（1.4.5）：
+
+| 环节 | 事实 |
 | --- | --- |
-| 后端路由 | `webui_extensions.py::_invoke` → `supervisor.invoke_api(..., timeout_ms=10000)`，外层还有 `asyncio.wait_for(timeout=11)` |
-| 插件声明 | 在 `@API` 里写 `timeout_ms` **完全无效** —— 那个参数只作用于 planner 直调组件的路径 |
+| 后端路由 | `webui_extensions.py::_invoke` → `supervisor.invoke_api(..., timeout_ms=10000)`，外层 `asyncio.wait_for(timeout=11)` |
+| 插件声明 | 在 `@API` 里写 `timeout_ms` **完全无效** —— 只作用于 planner 直调组件的路径 |
 | 上传通道 | 最后同样调 `_invoke`，**也是 10 秒**，没有后门 |
-| 前端桥 | `plugin-custom-page.ts` query/action 60 秒 —— 但后端 10 秒就先返回 504 了，前端等多久都没用 |
+| **关键突破口** | `runner_main.py::_handle_invoke` **没有取消机制** —— 超时后 handler 仍在后台跑完，只记一条 `rpc_completed_after_timeout` 诊断 |
 
-所以本插件的做法是：**输入硬上限 1500 字 + 输出 ≤12 条 + `max_tokens=2000` + `temperature=0.2`**，
-把一次调用压进 10 秒能跑完的量级；插件内部再用 **8.5 秒** `asyncio.wait_for` 自我了断（比宿主早 1.5 秒），
-返回结构化失败与「请删减文档」的可操作文案，而不是让你看宿主的 504 恐吓页。
-**8.5 秒是「首跑 + 最多 1 次补跑」的总预算**，不是每次都翻倍。
+最后一条意味着：**慢模型的结果其实算得出来，只是那次 HTTP 响应收不到**。于是 v1.7.0 改成：
 
-> **诚实边界（不能假称已取消）**：宿主超时**不会取消** runner 里的 handler
-> （`runner_main.py::_handle_invoke` 没有 `wait_for`，只在事后记一条
-> `rpc_completed_after_timeout` 诊断）。也就是说：**超时后那次模型请求仍会在后台跑完，token 照样烧**。
-> 8.5 秒自我了断只买到「失败可读 + 不再追加第二次调用」，**买不到「省下已发出请求的 token」**。
-> 想真正省钱：把文档切短、别反复点拆解。
+```
+点「拆解」→ 提交 API 校验+建 job（毫秒级返回 job_id）
+              ↓ 后台任务慢慢调模型（默认 90 秒预算，可配 10~300）
+页面每 2 秒 → 取件 API 查内存（毫秒级）→ running 显示进度 / done 渲染草稿
+```
+
+**10 秒只约束单次请求，不约束后台任务总时长。** 提交与每次取件都远不到 10 秒，
+所以慢模型照样能用，`timeout_seconds` 调到 180~300 即可。
+
+同时修了**真正的根因**：161 字输入只占约 200 token，**瓶颈在输出端**。
+旧实现固定「最多 12 条 + 每条 400 字摘录 + `max_tokens=2000`」，模型按格式铺满输出。现在：
+
+| 项 | v1.6.0 | v1.7.0 |
+| --- | --- | --- |
+| 条数 | 固定要求 ≤12 | **按文档长度自适应**：161 字 → 3 条，1500 字 → 12 条 |
+| `max_tokens` | 固定 2000 | 按条数算：3 条 → **450**，12 条 → 1200 |
+| 摘录上限 | 400 字 | **160 字**（够证明来源；防扩写用未截断摘录校验，强度不变） |
+| 等待方式 | 同步死等 8.5s | 后台跑 + 轮询，默认 90s 可配 |
+
+> **仍然诚实的边界**：
+> - 后台 job **只在插件内存里**（最多 3 个、5 分钟过期），**MaiBot 重启就丢**，需重新拆解；
+> - 页面**刷新会丢失未保存的草稿**（草稿本身从来不落盘）；
+> - 点「取消拆解」会真正 `task.cancel()`，但**已经发出去的那次模型请求，供应商侧可能仍计费** ——
+>   这不是插件能控制的，别指望取消能退回 token；
+> - 同时只允许 **1 个**拆解任务在跑（重复点会提示「已有任务在跑」），防止狂点烧 token。
 
 #### 注入防护与「⚠ 未经核实」水印
 
@@ -477,17 +489,24 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | 加了新图但计数没变 | 工具会实时重扫；`/世界书状态` 是快照，发 `/世界书刷新` 再看 |
 | `tag=` 报「匹配到多张」 | 标签不够唯一：加一个标签（`演出,舞台`）或改用完整文件名 |
 | 缩略图不生成 / 图没被压缩 | 运行环境缺 Pillow：`pip install Pillow`（缺失时两项都自动降级） |
+| **图库每张都写「无缩略图」** | v1.7.0 已修（旧版误用宿主**声明式**渲染器的 24000 字符上限，真实人设图 100% 被静默丢弃）。升级后仍无图时，看卡片上现在会写出的**具体原因**：缺 Pillow / 原图读取失败 / 解码失败 / 压到最低档仍超预算 |
+| 顶部写「缩略图引擎就绪」但有的图没缩略图 | v1.7.0 起状态条会追加失败原因（`thumb_notes`）。按原因处置；「压到最低档仍超预算」通常是单图细节极端密集，可先在外部裁掉留白 |
+| **「改标签」点了完全没反应** | v1.7.0 已修：宿主 iframe 是 `sandbox="allow-scripts allow-forms"`（**无 `allow-modals`**），`window.prompt` 被浏览器静默禁用直接返回 null。现改为卡片内联输入框，Enter 保存 / Esc 取消 |
 | 头像获取失败 | 确认主配置 `bot.qq_account` 是有效 QQ 号；看日志 `get_self_avatar` 行 |
 | 诊断页漂移比对显示「不可用」 | 宿主没有 `personality.get_current` 能力或未授权；其它诊断不受影响 |
 | 世界书页看不到「LLM 辅助拆解」 | `[llm] enabled` 默认 **false**：改 true 保存后**刷新页面**（开关随 `lorebook_list` 下发，不另开请求） |
 | 拆解报「未启用」 | 同上。开着仍报则确认改的是本插件 `config.toml` 的 `[llm]` 节，并已完整重启 |
-| 拆解报「文档超过 1500 字」 | 硬上限（宿主 10 秒硬墙），**分几次粘**。调大 `max_input_chars` 会被 `le=1500` 拒绝 |
-| 拆解报超时 / 「请删减文档」 | 一次调用要在 8.5 秒内跑完：换更快的模型（`[llm] model_name`）、把文档切到几百字、或降低 `max_entries` |
+| 拆解报「文档超过 1500 字」 | 上限 1500 字（控成本与质量），**分几次粘**。调大 `max_input_chars` 会被 `le=1500` 拒绝 |
+| **拆解很慢 / 报超时** | v1.7.0 已在后台跑，不再受 10 秒限制。调大 `[llm] timeout_seconds`（慢模型设 180~300）；仍超时再考虑换快模型或删减文档 |
+| 一直显示「拆解中…」不结束 | 前端兜底时限是「后端预算 + 15 秒」。检查诊断页 `llm_assist.job_running`；点「取消拆解」后重试 |
+| 提示「已有一个拆解任务在跑」 | 同时只允许 1 个 job（防狂点烧 token）。等它完成或点「取消拆解」 |
+| 取件报「任务不存在或已过期」 | job 只在内存存 5 分钟，**MaiBot 重启也会丢**。重新拆解即可（草稿不落盘是刻意设计） |
 | 拆解报「模型输出无法解析」 | 已自动补跑 1 次仍失败：换个指令跟随更好的模型；诊断页看 `parse_failures` 计数 |
 | 草稿全部被丢弃 | 模型没按要求给 `source_excerpt`，或摘录不是原文原句（防扩写强校验）。换模型或把文档写得更「陈述句」一些 |
 | 拆解成功但刷新后草稿没了 | **预期行为**：草稿只在页面内存里。要留就逐条点保存 |
 | 草稿标着「⚠ 未经核实」 | 刻意的水印：模型只保证摘录出自原文，**不保证正文没加戏**。对照左侧原文核实后再保存 |
-| 超时了 token 还是扣了 | **宿主行为，非本插件缺陷**：宿主超时不取消 handler，请求仍在后台跑完（详见「10 秒硬墙」诚实边界） |
+| 点了取消但 token 还是扣了 | **已发出的那次模型请求，供应商侧可能仍计费**，插件无法退回。取消只保证不再继续等与不再补跑 |
+| 拆解慢得离谱（几分钟） | 模型本身慢。调大 `timeout_seconds` 只是让它别被判死，**不会变快**；要快就换模型 |
 
 ## 防护点
 
@@ -507,21 +526,31 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | **组件同名导致 handler 互相覆盖** | 宿主把 Command/Tool/API 的 handler 塞进**同一张 dict**，`invoke_command`/`invoke_api`/`invoke_tool` 共用 `_handle_invoke` ⇒ 组件名必须**跨类型全局唯一**。命令组件因此叫 `lorebook_entries`（不叫 `lorebook_list`，那是 API 名） | `test_component_names_are_globally_unique`（复刻宿主映射构建）、`test_component_registry_counts`（名字数 == 组件数） |
 | **半截人设进上下文** | 预算裁剪**整条省略不截断**；全被挤掉时明说「命中但装不下」而非「没有命中」 | `test_apply_budget_priority_then_no_truncation`、`test_render_hits_neutralizes_and_reports_dropped` |
 | 巨图整份 base64 进上下文 | 15 MB 读取上限（stat 预检 + 读后复检）+ `context_max_edge` 长边压缩（不动磁盘原图） | `test_original_image_size_cap`、`test_downscale_for_context_respects_long_edge`、`test_get_self_image_compresses_without_touching_disk` |
-| 把插件挂在回复主链上 | **零 hook、零请求改写、回复链路零 LLM**；`ctx.llm` 仅允许出现在管理 API `lorebook_draft` 及其私有辅助 `_draft_generate` 内（AST 遍历函数名栈判定），Tool/Command 函数体零命中；能力面 5 项，不含 `message.*` | `test_no_hook_component_static`、`test_plugin_never_registers_request_rewriting_components`、`test_llm_calls_confined_to_draft_api`、`test_llm_capability_is_management_only` |
+| 把插件挂在回复主链上 | **零 hook、零请求改写、回复链路零 LLM**；`ctx.llm` 仅允许出现在 `api_lorebook_draft` / `_draft_worker` / `_draft_generate` 三处（AST 遍历函数名栈判定），**取件 API 不在白名单**（它只查内存，一旦长出模型调用就会重新撞上 10s 硬墙）；Tool/Command 函数体零命中；能力面 5 项，不含 `message.*` | `test_no_hook_component_static`、`test_plugin_never_registers_request_rewriting_components`、`test_llm_calls_confined_to_draft_api`、`test_llm_capability_is_management_only` |
 | **拆解时模型编造设定** | 每条必须带 `source_excerpt`，用**未截断**摘录做原文子串强校验，不合格整条丢弃并计入 `reject_reasons`；先截断再比对会把长摘录误判成扩写 | `test_validate_rejects_fabricated_excerpt`、`test_validate_caps_content_and_excerpt_length`、`test_api_all_drafts_rejected_gives_actionable_error` |
 | **粘的文档伪造 `</document>` 跳出数据区** | `neutralize_document` 替换**所有**尖括号（`identity_si.neutralize` 只打散连续 2+，单个尖括号会漏） | `test_prompt_neutralizes_forged_closing_tag`（已反向验证：改回旧语义该用例失败） |
 | **拆解偷偷落盘 / 绕过审阅** | 草稿仅前端内存，零新增写盘路径；保存复用既有 `lorebook_save` | `test_api_does_not_write_any_file`（`data_dir.rglob` 前后对比） |
 | **关着开关仍烧 token** | `enabled=false` 与超长文档都在**调模型之前**拒绝 | `test_api_disabled_by_default_returns_readable_error`、`test_api_rejects_overlong_document`、`test_llm_assist_defaults_off` |
 | **LLM 输出坏 JSON 直接 500** | 宽松抽取（剥 json 围栏 / 截首 `[` 末 `]` / 兼容 `{"entries":[]}`）+ 最多补跑 1 次；`DraftParseError` 的 except **排在通用分支之前**，否则丢 `reason` 字段 | `test_extract_strips_json_fence`、`test_extract_accepts_wrapped_object`、`test_api_retries_once_on_bad_json`、`test_api_fails_after_two_bad_replies` |
-| **宿主 10s 硬墙下超时不可读** | 插件内 8.5s `wait_for` 自我了断（总预算含补跑），超时返回结构化 `reason` 与「删减文档」文案 | `test_api_timeout_returns_structured_error`、`test_api_reports_model_failure` |
+| **宿主 10s 硬墙掐死慢模型** | 提交 API 只建 job 立即返回，模型在后台任务跑，取件 API 只查内存 ⇒ 两类请求都是毫秒级 | `test_submit_returns_immediately_without_waiting_model`、`test_status_api_never_calls_llm` |
+| **短文档也要求铺满输出** | 条数与 `max_tokens` 按文档长度自适应；摘录上限 160 字 | `test_short_document_gets_small_entry_limit`、`test_short_document_output_budget_is_small` |
+| **后台任务失控烧 token** | 同时只允许 1 个 job；job 表 ≤3 个 + 5 分钟 TTL；关开关/卸载自动取消 | `test_only_one_job_runs_at_a_time`、`test_job_slots_are_bounded`、`test_expired_jobs_are_pruned`、`test_disabling_switch_cancels_running_job`、`test_unload_cancels_running_job` |
+| **取消后状态卡在 running** | 取消状态与计数由**发起方**落，不依赖 worker 的 `except CancelledError`（协程体未启动就被取消时该分支不执行） | `test_cancel_stops_running_job`（已反向验证：去掉发起方落状态该用例失败） |
+| **后台超时不可读** | 总预算含补跑，超时返回结构化 `reason=timeout` 与「调大时限/删减/换模型」文案 | `test_api_timeout_returns_structured_error`、`test_api_reports_model_failure` |
 | **拆解逻辑偷偷长出手脚** | `draft_si.py` 纯模块：不 import SDK、不出现 `ctx`、不做 IO（AST 断言，不用文本匹配以免文档字符串假阳性） | `test_draft_module_is_pure` |
 | 漂移检测误改宿主人设 | 只调 `personality.get_current`，源码中**不得出现** `personality.switch` | `test_api_diagnostics_readonly_drift`、`test_manifest_capabilities_match_literal_ctx_calls` |
 | 配置页保存被静默吞掉 | `infos` 落在真实 `[general]` 节；旧根级写法自动迁移、非列表值告警 | `test_webui_save_keeps_infos_in_general_section`、`test_legacy_root_infos_still_works` |
 | 配置升级丢数据 | 「新骨架 + 旧值覆盖」保值重建；已删字段按 `extra="ignore"` 忽略 | `test_config_130_to_140_rebuild_preserves_infos` |
 | 迁移重复执行 / 误删旧配置 | `lorebook.json` 存在即不再导入；迁移**不写 config.toml** | `test_first_load_migrates_and_is_idempotent`、`test_migration_does_not_touch_config_toml` |
 | WebUI 声明不合宿主契约 | 用**宿主真实校验器** `load_webui_extension` 验证声明与上传绑定；返回体过 `validate_json` 预算 | `test_webui_declaration_passes_host_validator`、`test_webui_api_results_fit_host_payload_budget` |
+| **真实人设图缩略图被静默丢弃** | 不再借用宿主**声明式**渲染器的 24000 字符上限（custom 页不经它）；按真实约束 512 KiB 返回体预算均分给单页每张，WebP 逐档降级；失败原因随 `thumb_note` 下发 | `test_gallery_real_persona_images_always_get_thumbnail`、`test_gallery_full_page_of_persona_images_fits_host_budget`（均已反向验证：塞回旧代码路径后 12/12 张全无缩略图） |
+| **测试用纯色小图对真机缺陷盲视** | 图库用例改用高频细节图（渐变+色块+逐像素扰动），并断言磁盘缩略图 data URL **必须 > 24000**，否则判定用例失去判别力 | `test_gallery_real_persona_images_always_get_thumbnail` 内的反向对照段 |
+| **缩略图失败无声无息** | 缺 Pillow / 读不到原图 / 解码失败 / 压到最低档仍超预算，四类原因分别可读，页面与状态条都显示 | `test_gallery_thumbnail_failure_is_reported_not_silent` |
+| **缩略图缓存无界 / 换图后拿旧图** | LRU 上限 48 条、键含 mtime 与配额；卸载与配置热重载清空；纯内存零写盘 | `test_gallery_thumbnail_cache_is_bounded_and_invalidated` |
+| **宿主 iframe 禁用弹窗导致按钮静默失效** | `sandbox` 无 `allow-modals` ⇒ `alert/confirm/prompt` 直接返回 null 不报错。WebUI 一律用页内内联控件，二次确认走宿主 `binding.confirmation` | `test_webui_pages_never_use_browser_modals`（已反向验证：塞回 `prompt` 即 FAILED） |
 | 硬编码凭据 / 绝对路径 | 发布文件零命中（脚本自检） | `test_no_hardcoded_credentials_or_absolute_paths` |
-| 文档腐烂 | README 首个 toml 示例必须可解析且与配置模型逐节对齐 | `test_readme_config_example_is_valid_and_current`、`test_readme_referenced_files_exist` |
+| 文档腐烂 | README 首个 toml 示例必须可解析且与配置模型逐节对齐；点名的用例必须真实存在 | `test_readme_config_example_is_valid_and_current`、`test_readme_referenced_files_exist`、`test_readme_referenced_test_names_exist` |
+| **更新日志与 manifest 版本漂移** | CHANGELOG 最新小节 == `manifest.version` == `SUPPORTED_CONFIG_VERSION`，且版本降序、README 必须有链接 | `test_changelog_matches_manifest_version`、`test_changelog_referenced_test_names_exist` |
 
 > **已知残余（评估后接受，不修）**：`resolve-then-check` 的校验与实际连接之间存在 DNS 重绑定（TOCTOU）窗口——
 > httpx 无连接前钩子，属该方案的业界常规残余；图库每次工具调用全量重扫、逐图算内容哈希，
@@ -536,7 +565,7 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.6.0，2026-11-15）
+## 交付实测（v1.7.0，2026-11-15）
 
 官方渠道核实（**本轮重新查证，未沿用上一轮结论**）：
 `api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）；
@@ -544,35 +573,25 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
-| devkit 门禁 `gate.sh`（唯一入口） | devkit venv SDK 2.22.1 / Python 3.13.14 | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 56 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 拆解） | SDK **2.23.0** 隔离环境 / Python 3.13.14 | **195 passed / 0 failed**（含宿主真实 WebUI 校验器用例，未 skip） |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 123 / FAIL 0**（v1.5.0 为 97，新增 26 条拆解与边界断言） |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=20`、`caps=5`、`llm_handlers=0`、`instance=yes` |
+| devkit 门禁 `gate.sh`（唯一入口） | devkit venv SDK 2.22.1 / Python 3.13.14 | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 57 / WARN 0 / FAIL 0**） |
+| 全量 pytest（行为 + 审计 + 拆解） | SDK **2.23.0** 隔离环境 / Python 3.13.14 | **214 passed / 0 failed**（v1.6.0 为 195，新增 19 条；含宿主真实 WebUI 校验器用例，未 skip） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 140 / FAIL 0**（v1.6.0 为 123，新增 17 条后台 job / 缩略图 / 弹窗断言） |
+| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=5`、`llm_handlers=0`、`instance=yes` |
 
-组件数 **20**（5 Tool + 4 Command + 11 API），capabilities **5 项**
+组件数 **21**（5 Tool + 4 Command + 12 API），capabilities **5 项**
 （`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`、`llm.generate`）。
 `host_application` = **1.3.19 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（均按实测收敛，无占位大数）。
 
-> **v1.6.0 实测抓出的真实缺陷（已修，均有复现用例）**：
->
-> | 缺陷 | 后果 | 修法 |
-> | --- | --- | --- |
-> | 用 `identity_si.neutralize` 做围栏防护 | 它只打散连续 2+ 尖括号，`</document>` **原样放行** ⇒ 粘的文档可伪造闭合标签跳出数据区 | 新建 `neutralize_document` 替换**所有**尖括号；**反向验证**过：改回旧语义 `test_prompt_neutralizes_forged_closing_tag` 确实失败（`</document>` 出现 2 次） |
-> | 先截断摘录再做子串比对 | 模型给长摘录会被**误判成扩写**整条丢弃 | 用未截断 `raw_excerpt` 校验，通过后才截断展示 |
-> | `DraftParseError` 被通用 `except Exception` 吞掉 | 它是 `ValueError` 子类 ⇒ 丢 `reason`，前端无法区分「格式坏」与「模型挂」 | 专用 except **排到通用分支之前** |
-> | 8.5s 预算耗尽后 `break` | 误报「模型没有返回可用内容」，用户去查模型配置而不是删减文档 | 改抛 `asyncio.TimeoutError`，走超时文案 |
-> | 归一化保留单空格 | 中文排版差异（`编号 A-07` vs `编号A-07`）被误判扩写 | 去掉**所有**空白与零宽字符；仍不做大小写/标点归一 |
->
-> 另外新增 `test_readme_referenced_test_names_exist`：README 点名的复现用例必须真实存在
-> —— 写这一节时就抓出 6 个臆造用例名（防护点表指向空气比没有表更糟）。
+**缩略图预算实测**（这是「无缩略图」缺陷的量化依据，用真实立绘形态的图）：
 
-> **v1.5.0 抓出的缺陷（保留备查）**：Command 与 API 都叫 `lorebook_list`，
-> 而宿主把三类组件的 handler 塞进**同一张 dict**、`invoke_command`/`invoke_api`/`invoke_tool`
-> 共用 `_handle_invoke` ⇒ API 被路由到命令函数，**WebUI 世界书页在真机上会直接崩**。
-> 宿主探针最初报 `components=18`（19 个组件被同名去重）正是线索。
-> 修法：命令组件与方法统一改名为 `lorebook_entries` / `cmd_lorebook_entries`；
-> 新增 `test_component_names_are_globally_unique`（复刻宿主映射构建）并**反向验证**过
-> —— 把名字改回冲突值该用例确实失败。v1.6.0 探针 `components=20` 说明新增 API 未撞名。
+| 编码档位 | 单张 data URL | 12 张总计 | 旧上限 24000 |
+| --- | --- | --- | --- |
+| 512px PNG（旧实现读的磁盘缩略图） | **343158** 字符 | 约 4.1 MB | **超 14 倍 ⇒ 全部被丢** |
+| 320px WebP q78（新实现首档） | 18423 字符 | 221076 字节 | 单张已达标 |
+| 满页 12 张真实立绘的完整返回体 | — | **约 42%** 的 512 KiB 预算 | 留足加字段余量 |
+
+> **各版本实测抓出的真实缺陷**（含根因、修法与反向验证记录）已迁入
+> [CHANGELOG.md](CHANGELOG.md) 的对应版本小节，此处不再重复维护。
 
 ## 本地开发
 

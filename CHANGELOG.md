@@ -1,0 +1,141 @@
+# 更新日志 · self-identity 自我身份世界书
+
+本文件记录**每个版本改了什么**、**升级要注意什么**，以及**实测抓出的真实缺陷**。
+功能说明与配置参考见 [README.md](README.md)。
+
+版本号与 `_manifest.json` 的 `version`、`plugin.py` 的 `SUPPORTED_CONFIG_VERSION` 三处保持一致
+（由 `test_changelog_matches_manifest_version` 门禁强制）。
+
+---
+
+## v1.7.0（2026-11-15）
+
+**一句话**：修两个真机缺陷——「慢模型 161 字就超时」与「人设图库全是无缩略图 / 改标签点了没反应」。
+
+### 变更
+
+| 变更 | 说明 |
+| --- | --- |
+| **拆解改后台任务** | 提交立即返回 `job_id`，模型在后台跑；页面每 2 秒取件。**慢模型可用**，不用换模型 |
+| 新增 `[llm] timeout_seconds` | 后台总时限，默认 **90** 秒，可调 10~300。慢模型建议 180~300 |
+| **输出量按文档长度自适应** | 真正的根因：161 字输入仅约 200 token，瓶颈在输出。条数 161 字→3 条、`max_tokens`→450（原固定 12 条 / 2000） |
+| 摘录上限 400 → 160 字 | 够证明来源即可。防扩写校验用**未截断**摘录，强度不变 |
+| 组件 20 → 21 个 | 新增取件 API `lorebook_draft_status`（5 Tool + 4 Command + 12 API） |
+| 新增「取消拆解」按钮 | 真正 `task.cancel()`；关掉 `[llm] enabled` 或卸载插件也会自动取消在跑任务 |
+| job 仅内存 | 最多 3 个、5 分钟过期，**重启即丢**；仍是**零新增写盘路径** |
+| **图库缩略图按返回体预算编码** | 修「每张卡都写无缩略图」：改用 WebP 逐档降级 + 内存缓存，实测满页 12 张真实立绘只占 512 KiB 预算的约 42% |
+| **缩略图失败不再静默** | 返回 `thumb_note` / `thumb_notes`，页面显示具体原因（缺 Pillow / 读不到原图 / 解码失败 / 仍超预算） |
+| **「改标签」改内联编辑行** | 宿主 iframe 禁用浏览器弹窗，`window.prompt` 静默返回 null ⇒ 真机「点了没反应」。改为卡片内输入框 + 保存/取消，Enter 保存、Esc 取消 |
+
+### 交付实测（2026-11-15）
+
+官方渠道**当轮重新核实**：MaiBot **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）、SDK **2.23.0**。
+
+| 项目 | 结果 |
+| --- | --- |
+| devkit `gate.sh`（唯一入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 57 / WARN 0 / FAIL 0） |
+| 全量 pytest（SDK 2.23.0 隔离环境） | **214 passed / 0 failed**（v1.6.0 为 195） |
+| 包式加载冒烟 + 真机探针 | **PASS 140 / FAIL 0**（v1.6.0 为 123） |
+| 官方宿主 `PluginLoader` 探针（MaiBot v1.4.5） | **OK**：`loaded=1`、`components=21`、`caps=5`、`llm_handlers=0` |
+
+### 升级注意
+
+- `config_version` → `1.7.0`，新增 `[llm] timeout_seconds`（默认 90）。
+- 组件数 20 → 21 ⇒ **必须完整重启 MaiBot**（热重载不重新注册组件与能力面）。
+- `[llm] enabled` 仍默认 `false`，不开则拆解行为与 v1.6.0 一致（图库与改标签的修复无条件生效）。
+- 世界书数据（`lorebook.json`）与旧配置**一行不动**。
+- 缩略图内存缓存重启即丢，下次打开图库页自动重建；磁盘缩略图目录语义不变。
+
+### 本版实测抓出的真实缺陷（均已修，都有复现用例）
+
+| 缺陷 | 后果 | 修法与证据 |
+| --- | --- | --- |
+| **取消计数漏计**（竞态） | 任务在协程体开始执行前就被 `task.cancel()`，`except CancelledError` 分支**根本不运行** ⇒ 状态卡 `running`、`cancelled` 统计为 0 | 改由**发起取消的一方**落状态与计数（`_mark_draft_cancelled`）。诊断脚本实测 `job state=running` 且 `task.cancelled()=True` 才定位到；已反向验证 |
+| **`WEBUI_THUMB_DATA_URL_LIMIT = 24000` 借用错了对象** | 那个 24000 来自宿主**声明式**渲染器 `plugin-webui-renderer.tsx::imageSource()`；本插件三页都是 `mode: custom`，`plugin-custom-page.tsx` 把结果直接 postMessage，**不经过它**。实测 4/4 张代表性人设图的 512px PNG 缩略图 data URL 长 **34 万~45 万字符**，100% 被静默丢弃 ⇒ 真机每张卡「无缩略图」，顶部却显示「缩略图引擎就绪」 | 改为按宿主真实约束 `MAX_REGISTRATION_BYTES = 512 KiB` 均分给单页每张图，WebP 逐档降级 + 读原图而非磁盘缩略图。新增 `test_gallery_real_persona_images_always_get_thumbnail` 等 4 条用例；**反向验证**：塞回旧代码路径后 12/12 张全部无缩略图 |
+| **图库用例全用 8×8 纯色图** | 纯色图的 512px PNG 缩略图只有 138 字节，无论上限设多少都能过 ⇒ 用例对上一条缺陷**完全盲视**，这是它能漏到真机的原因 | 新增 `_make_illust_image`（渐变底 + 大量色块线条 + 逐像素扰动，复刻动漫立绘形态）。用例内含反向对照：断言磁盘缩略图 data URL **必须 > 24000**，否则判定「测试图不够真实，用例失去判别力」 |
+| **`window.prompt` 在宿主 iframe 里静默失效** | `plugin-custom-page.tsx` 的 iframe 是 `sandbox="allow-scripts allow-forms"`，**无 `allow-modals`** ⇒ `prompt()` 直接返回 null 且不报错，真机表现为「点改标签毫无反应」 | 改页内内联编辑行。本地 pytest 跑不到 iframe，新增静态门禁 `test_webui_pages_never_use_browser_modals` 扫 `webui/*.html`；已反向验证（塞回 prompt 即 FAILED） |
+| `_draft_generate` 里 `max(10, timeout)` 把 1 秒抬回 10 秒 | 超时用例传的短预算被双重抬高，测不到超时分支 | 改 `max(1, ...)`，10~300 的收敛只由配置层负责 |
+
+---
+
+## v1.6.0（2026-11-15）
+
+| 变更 | 说明 |
+| --- | --- |
+| 新增 LLM 辅助拆解（**默认关闭**） | 世界书页粘贴设定文档 → 模型拆成多条草稿 → **逐条过审**后保存。不开启则行为与 v1.5.0 完全一致 |
+| 能力面 4 → 5 项 | 新增 `llm.generate`。**仅**管理 WebUI 的拆解链路使用；Tool/Command 零 LLM 由 AST 断言强制 |
+| 组件 19 → 20 个 | 新增 API `lorebook_draft` |
+| 新增 `[llm]` 配置节 | `enabled` / `model_name` / `task_name` / `max_input_chars` / `max_entries` |
+| 只搬运、禁止扩写 | 每条草稿必带 `source_excerpt`（原文逐字片段），**对不上原文的整条丢弃** |
+| 草稿不落盘 | 只存页面内存，**刷新即丢**；保存仍走既有 `lorebook_save`，零新增写盘路径 |
+
+**升级注意**：`config_version` → `1.6.0`，新增 `[llm]` 节（默认 `enabled = false`）。
+capabilities 多一项 `llm.generate` ⇒ **必须完整重启**，热重载不会重新注册能力面。
+
+### 本版实测抓出的真实缺陷
+
+| 缺陷 | 后果 | 修法 |
+| --- | --- | --- |
+| 用 `identity_si.neutralize` 做围栏防护 | 它只打散连续 2+ 尖括号，`</document>` **原样放行** ⇒ 粘的文档可伪造闭合标签跳出数据区 | 新建 `neutralize_document` 替换**所有**尖括号；**反向验证**过：改回旧语义 `test_prompt_neutralizes_forged_closing_tag` 确实失败（`</document>` 出现 2 次） |
+| 先截断摘录再做子串比对 | 模型给长摘录会被**误判成扩写**整条丢弃 | 用未截断 `raw_excerpt` 校验，通过后才截断展示 |
+| `DraftParseError` 被通用 `except Exception` 吞掉 | 它是 `ValueError` 子类 ⇒ 丢 `reason`，前端无法区分「格式坏」与「模型挂」 | 专用 except **排到通用分支之前** |
+| 8.5s 预算耗尽后 `break` | 误报「模型没有返回可用内容」，用户去查模型配置而不是删减文档 | 改抛 `asyncio.TimeoutError`，走超时文案 |
+| 归一化保留单空格 | 中文排版差异（`编号 A-07` vs `编号A-07`）被误判扩写 | 去掉**所有**空白与零宽字符；仍不做大小写/标点归一 |
+| README 防护点表指向空气 | 表里点名的复现用例有 6 个是**臆造**的，读者按名字搜一无所获 | 逐一改为真实用例名，并新增 `test_readme_referenced_test_names_exist` 门禁 |
+
+---
+
+## v1.5.0（2026-11-15）
+
+| 变更 | 说明 |
+| --- | --- |
+| 定位从「人设卡片」转向「世界书」 | 删除 `/人设卡片` 命令、卡片渲染与 `[profile] max_card_chars`；`[profile]` **保留**，改为生成常驻条目 |
+| 条目落自有 JSON | 全部条目搬到 `<MaiBot根>/data/plugins/org.mai-mai.self-identity/lorebook.json`，在**插件目录之外**，整目录替换不丢 |
+| 旧 `[general] infos` 只读兼容 | 首启**一次性幂等**导入世界书；旧配置**不删除**，可回滚。之后改配置里的 infos 不再生效（会打一次 WARNING） |
+| 删除迁移壳 | `compare_with_self_image` 在 v1.4.0 是指引壳，**v1.5.0 彻底移除**；旧提示词里的调用请改掉 |
+| 新增三页 WebUI | 侧栏「自我身份世界书」工作区：世界书 / 人设图库 / 诊断（custom HTML，宿主 WebUI 协议 v2） |
+| 全部命令加管理员鉴权 | 4 个命令 fail-closed：`is_local_operator` 或 `[admin] admin_ids`，**空名单 = 只有本机操作者可用** |
+| 原图进上下文前压缩 | `[identity_image] context_max_edge`（默认 2048 px 长边）；只影响送模型的图，不动磁盘原图，不改 15 MB 读取上限 |
+| 检索接入 token 预算 | `[search] token_budget`（默认 1200）；装不下的**整条省略，不截断正文** |
+| 空条件检索不再报错 | 不传 query/title/keyword 时返回**常驻条目**（「我是谁」底座） |
+| 宿主版本下限抬到 1.3.19 | custom WebUI + `personality.get_current` 需要较新宿主 |
+
+**升级注意**：`config_version` → `1.5.0`，Runner 按「新默认骨架 + 旧值覆盖」保值重建。
+首次启动把 `[general] infos` 与 `[profile]` 一次性导入 `lorebook.json`（该文件已存在就不再导入）；
+**旧配置一行都不删**，随时可退回旧版本。`max_card_chars` 等已删字段按 `extra="ignore"` 静默忽略。
+
+### 本版实测抓出的真实缺陷
+
+**Command 与 API 同名，宿主 handler 映射互相覆盖**：两者都叫 `lorebook_list`，
+而宿主把三类组件的 handler 塞进**同一张 dict**、`invoke_command`/`invoke_api`/`invoke_tool`
+共用 `_handle_invoke` ⇒ API 被路由到命令函数，**WebUI 世界书页在真机上会直接崩**。
+宿主探针最初报 `components=18`（19 个组件被同名去重）正是线索。
+
+修法：命令组件与方法统一改名为 `lorebook_entries` / `cmd_lorebook_entries`；
+新增 `test_component_names_are_globally_unique`（复刻宿主映射构建）并**反向验证**过
+—— 把名字改回冲突值该用例确实失败。
+
+---
+
+## v1.4.0（2026-11-15）
+
+| 变更 | 说明 |
+| --- | --- |
+| 视觉判定移交 char-recog | 删除 `[vision]` 节与视觉模型调用；「图里是不是我」交给角色识别插件 |
+| 插件零 LLM 依赖 | 移除 `llm.generate` / `message.get_recent` 能力 |
+| `compare_with_self_image` 降级为指引壳 | 只返回「请调用 char-recog」的文本（v1.5.0 已彻底移除） |
+
+---
+
+## v1.3.x 及更早
+
+| 版本 | 变更 |
+| --- | --- |
+| v1.3.3 | `get_self_image` 原图读取加 **15 MB** 体积上限（插件中心审核建议①）；超限提示带压缩建议 |
+| v1.3.2 | 空条目日志报**原始序号**——旧实现用「已保留条数+1」，连续空条目会重复打「第 1 条」 |
+| v1.3.1 | **修静默丢数据**：`infos` 从根级 `[[infos]]` 移进真实存在的 `[general]` 节。旧写法被配置模型丢弃，真机表现为「配置页加了条目、状态永远 0 条」 |
+| v1.3.0 | **移除 hook 注入**。落点冗余（紧邻 `{identity}`）、提示不可执行（replyer 链路没有工具定义）、只活一次请求、把插件永久挂在回复主链上 ⇒ 收益不抵耦合。身份卡改为「插件生成文本、宿主配置承载」 |
+| v1.1.0–v1.2.0 | 曾用 hook 注入身份卡（已于 v1.3.0 移除）；新增 `verify_self_claim` 声明校验 |
+| v1.0.0 | 初版：人设档案 + 多套装扮图库 + QQ 头像 |
+
+> v1.3.2 起本包**不附带任何人设图与设定页**，把自己的图放进 `self_image/` 即可。

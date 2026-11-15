@@ -365,6 +365,35 @@ def test_readme_referenced_files_exist():
     assert (PLUGIN_DIR / "run_gates.py").exists() is False
 
 
+def test_webui_pages_never_use_browser_modals():
+    """★ 真机独有缺陷：宿主 iframe 禁用弹窗，``window.prompt`` 静默返回 null。
+
+    宿主 ``dashboard/src/components/plugin-custom-page.tsx`` 的 iframe 是
+    ``sandbox="allow-scripts allow-forms"`` —— **没有 allow-modals**。
+    浏览器因此禁用 alert/confirm/prompt：``prompt()`` 直接返回 null 且不报错，
+    真机表现为「点『改标签』完全没反应」。本地 pytest 跑不到 iframe，
+    只能靠这条静态断言拦住。
+
+    二次确认要走宿主的 ``binding.confirmation``（宿主自己在顶层弹），
+    文本输入必须用**页内内联控件**。
+    """
+    offenders: List[str] = []
+    for path in sorted((PLUGIN_DIR / "webui").glob("*.html")):
+        text = path.read_text(encoding="utf-8")
+        # 只看 <script> 里的真实调用，避开注释与说明文字
+        for block in re.findall(r"<script[^>]*>(.*?)</script>", text, re.S):
+            for match in re.finditer(r"(?<![\w.])(?:window\.)?(alert|confirm|prompt)\s*\(", block):
+                # 排除注释行里的说明（行首 // 或位于 /* */ 内的粗略判断）
+                line_start = block.rfind("\n", 0, match.start()) + 1
+                line = block[line_start : block.find("\n", match.start())]
+                if line.strip().startswith("//") or line.strip().startswith("*"):
+                    continue
+                offenders.append(f"{path.name}: {match.group(1)}()")
+    assert not offenders, (
+        f"WebUI 不得使用浏览器弹窗（宿主 iframe sandbox 无 allow-modals，会静默失效）：{offenders}"
+    )
+
+
 def test_readme_referenced_test_names_exist():
     """★ README 里点名的复现用例必须真实存在（防「防护点表指向空气」）。
 
@@ -381,6 +410,52 @@ def test_readme_referenced_test_names_exist():
     assert referenced, "README 未点名任何复现用例"
     missing = sorted(referenced - known)
     assert not missing, f"README 引用了不存在的用例：{missing}"
+
+
+def test_changelog_matches_manifest_version():
+    """★ 更新日志抽出为独立文件后的一致性守卫。
+
+    v1.7.0 把版本历史从 README 抽到 CHANGELOG.md。抽文件最容易引入的新问题是
+    **两处版本号漂移**：manifest 发了新版、CHANGELOG 还停在旧版，读者以为没更新。
+    本用例钉三件事：
+    1. CHANGELOG 的**最新**版本小节 == manifest.version == SUPPORTED_CONFIG_VERSION；
+    2. README 必须链接到 CHANGELOG（否则抽出去等于藏起来）；
+    3. 版本小节必须**降序**排列（新版在最上面，符合读者预期）。
+    """
+    changelog_path = PLUGIN_DIR / "CHANGELOG.md"
+    assert changelog_path.is_file(), "CHANGELOG.md 不存在（README 的链接会指向空气）"
+    changelog = changelog_path.read_text(encoding="utf-8")
+    manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
+
+    versions = re.findall(r"^## v(\d+\.\d+\.\d+)", changelog, re.M)
+    assert versions, "CHANGELOG 里找不到 `## vX.Y.Z` 版本小节"
+    assert versions[0] == manifest["version"], (
+        f"CHANGELOG 最新小节 v{versions[0]} 与 manifest {manifest['version']} 不一致"
+    )
+    assert versions[0] == MODULE.SUPPORTED_CONFIG_VERSION, (
+        f"CHANGELOG v{versions[0]} 与 SUPPORTED_CONFIG_VERSION "
+        f"{MODULE.SUPPORTED_CONFIG_VERSION} 不一致"
+    )
+    keys = [tuple(int(part) for part in version.split(".")) for version in versions]
+    assert keys == sorted(keys, reverse=True), f"版本小节不是降序：{versions}"
+
+    readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
+    assert "CHANGELOG.md" in readme, "README 未链接 CHANGELOG.md"
+
+
+def test_changelog_referenced_test_names_exist():
+    """CHANGELOG 里点名的复现用例必须真实存在（与 README 同口径）。
+
+    缺陷记录的价值全在「这条结论有哪个用例钉着」，指向空气比没有记录更糟。
+    """
+    changelog = (PLUGIN_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+    known = set()
+    for path in sorted((PLUGIN_DIR / "tests").glob("test_*.py")):
+        known.update(re.findall(r"^(?:async\s+)?def\s+(test_\w+)", path.read_text(encoding="utf-8"), re.M))
+    referenced = set(re.findall(r"`(test_\w+)`", changelog))
+    assert referenced, "CHANGELOG 未点名任何复现用例"
+    missing = sorted(referenced - known)
+    assert not missing, f"CHANGELOG 引用了不存在的用例：{missing}"
 
 
 def test_no_hardcoded_credentials_or_absolute_paths():
@@ -469,16 +544,19 @@ def test_llm_calls_confined_to_draft_api():
     为什么用 AST 而不是文本匹配：文档字符串与本用例自身都会提到 ``ctx.llm``，
     文本匹配会把注释当成调用（假阳性），也抓不到「换个方法名偷偷调」（假阴性）。
 
-    允许的落点只有两个：
-    - ``api_lorebook_draft``（@API 组件，管理 WebUI 专用）
-    - ``_draft_generate``（它的私有辅助，**不注册为组件**）
+    允许的落点（v1.7.0 后台化后）：
+    - ``api_lorebook_draft``（@API 提交组件，本身不调模型，只建 job）
+    - ``_draft_worker``（后台任务，**不注册为组件**）
+    - ``_draft_generate``（worker 的私有辅助，唯一 ``ctx.llm`` 调用点）
     5 个 Tool 与 4 个 Command 必须零 LLM —— 这是 Q9「回复链路零 LLM」的强制。
+    ⚠ 取件 API ``api_lorebook_draft_status`` **不在**白名单：它只查内存，
+    一旦有人往里加模型调用，就会重新撞上宿主 10s 硬墙，必须被本用例抓住。
     """
     import ast
 
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    allowed = {"api_lorebook_draft", "_draft_generate"}
+    allowed = {"api_lorebook_draft", "_draft_worker", "_draft_generate"}
     offenders: List[str] = []
 
     class _Visitor(ast.NodeVisitor):

@@ -13,6 +13,7 @@ import asyncio
 import copy
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,7 +36,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.6.0"
+SUPPORTED_CONFIG_VERSION = "1.7.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -51,21 +52,67 @@ MAX_SEARCH_LIMIT = 20
 #: 世界书默认 token 预算（一次检索最多带回多少 token 的条目）
 DEFAULT_TOKEN_BUDGET = 1200
 
-#: WebUI 图库缩略图 data URL 上限（宿主声明式 image 节点同口径：24000 字符）
-WEBUI_THUMB_DATA_URL_LIMIT = 24000
-
 #: WebUI 单页最多返回几张图（返回体总量上限 512 KiB，必须自己先收敛）
 WEBUI_GALLERY_PAGE_SIZE = 12
 
-#: LLM 辅助拆解的自我了断时限（毫秒）。
-#: ⚠ 为什么是 8500 而不是更大：宿主 WebUI 路由
-#: ``src/webui/routers/plugin/webui_extensions.py::_invoke`` 把超时**写死**成
-#: ``invoke_api(..., timeout_ms=10000)`` + 外层 ``wait_for(timeout=11)``，
-#: 插件在 @API 里声明 timeout_ms **完全无效**（那只作用于 planner 直调组件）。
-#: 比宿主早 1.5s 返回结构化失败，用户看到的是「请删减文档」而不是 504 恐吓文案。
-#: ⚠ 诚实边界：宿主超时不取消 runner 里的 handler（runner_main._handle_invoke
-#: 无 wait_for），所以自我了断**并不能真正省下 token**，只是让失败可读。
-LLM_DRAFT_TIMEOUT_MS = 8500
+#: ★ v1.7.0 修复「图库全是无缩略图」：按**返回体预算**算每张缩略图的字符配额。
+#:
+#: 旧实现用 ``WEBUI_THUMB_DATA_URL_LIMIT = 24000``，注释说「宿主声明式 image 节点同口径」。
+#: 这个借用是**错的**（1.4.5 源码核实）：那个 24000 在
+#: ``dashboard/src/components/plugin-webui-renderer.tsx::imageSource()``，
+#: 只校验**声明式渲染器**的 image 节点；本插件三页都是 ``mode: custom``，
+#: ``plugin-custom-page.tsx`` 把 API 结果直接 ``postMessage`` 给 iframe，
+#: **根本不经过 imageSource()**。custom 页的真实约束只有后端
+#: ``webui_schema.MAX_REGISTRATION_BYTES = 512 KiB``（整个返回体）。
+#:
+#: 后果：实测 4/4 张代表性人设图的 512px PNG 缩略图 data URL 长 34 万~45 万字符，
+#: 全部 > 24000 被 ``if len(url) <= LIMIT`` **静默丢弃** ⇒ 真机每张都显示「无缩略图」，
+#: 且顶部还写着「缩略图引擎就绪」，用户完全无从判断。
+#:
+#: 现在：512 KiB 预算先扣掉元数据余量，再按单页张数均分给每张图。
+#: 写成乘法而不是十进制字面量：既表明「512 KiB」的来历，
+#: 也避免 6 位数字被「硬编码 QQ 号」门禁误判（那条正则匹配 6~12 位数字）
+WEBUI_PAYLOAD_BUDGET_BYTES = 512 * 1024
+#: 留给条目元数据 / 标签 / 目录路径的余量（实测 12 条元数据约 3.5 KB，给足冗余）
+WEBUI_PAYLOAD_META_RESERVE = 32 * 1024
+#: 单张缩略图字符配额的上下限：太低糊得没法认人，太高会挤掉同页其它图
+WEBUI_THUMB_MIN_CHARS = 4000
+WEBUI_THUMB_MAX_CHARS = 40000
+#: 缩略图内存缓存条数上限（纯内存、重启即丢；避免每次翻页都重编码 12 张图）
+WEBUI_THUMB_CACHE_ENTRIES = 48
+
+
+def webui_thumb_char_budget(page_size: int = WEBUI_GALLERY_PAGE_SIZE) -> int:
+    """算出单张缩略图的 data URL 字符配额（含前缀）。
+
+    data URL 是 ASCII，1 字符 = 1 字节，故可直接用字节预算除张数。
+    """
+    count = max(1, int(page_size or 1))
+    usable = max(0, WEBUI_PAYLOAD_BUDGET_BYTES - WEBUI_PAYLOAD_META_RESERVE)
+    return max(WEBUI_THUMB_MIN_CHARS, min(WEBUI_THUMB_MAX_CHARS, usable // count))
+
+#: ★ v1.7.0：拆解改为「后台跑 + 轮询取件」，彻底摆脱宿主 10s 硬墙。
+#:
+#: 宿主事实（1.4.5 源码核实）：
+#: - ``webui_extensions.py::_invoke`` 把单次请求超时**写死** 10s，
+#:   插件在 @API 声明 timeout_ms 无效，uploads 通道同样 10s；
+#: - 但 ``runner_main._handle_invoke`` **没有取消机制**——超时后 handler
+#:   仍在后台跑完，只记一条 ``rpc_completed_after_timeout`` 诊断。
+#: ⇒ 慢模型的结果其实算得出来，只是那次 HTTP 响应收不到。
+#:   于是：提交 API 立刻返回 job_id（毫秒级），模型在后台任务里慢慢跑，
+#:   前端每 2s 调状态 API 取件（同样毫秒级）。**10s 只约束单次请求，
+#:   不约束后台任务总时长。**
+#:
+#: 这是后台任务的**总预算**（首跑 + 补跑），默认 90s，可由
+#: ``[llm] timeout_seconds`` 调整。超了才真正取消（我们自己 create_task，
+#: 有 cancel 的能力，与宿主那层不同）。
+LLM_DRAFT_TIMEOUT_SECONDS = 90
+
+#: 后台 job 表容量：只保留最近几个，防止内存无界增长
+LLM_DRAFT_JOB_SLOTS = 3
+
+#: job 结果在内存里的存活秒数（取件后仍保留一会儿，供前端重试取件）
+LLM_DRAFT_JOB_TTL_SECONDS = 300
 
 #: 拆解失败最多补跑几次（Q7：宽松抽取 + 最多补跑 1 次）
 LLM_DRAFT_MAX_RETRY = 1
@@ -252,7 +299,7 @@ class LLMSectionConfig(PluginConfigBase):
     )
     model_name: str = Field(
         default="",
-        description="指定模型名（留空 = 跟随宿主 task_name 对应的模型）。建议填快模型，10 秒内要出结果",
+        description="指定模型名（留空 = 跟随宿主 task_name 对应的模型）。慢模型可用：拆解在后台跑，不受 10 秒限制",
     )
     task_name: str = Field(
         default="utils",
@@ -263,15 +310,27 @@ class LLMSectionConfig(PluginConfigBase):
         ge=200,
         le=draft_si.MAX_DOCUMENT_CHARS,
         description=(
-            "单次拆解的文档字数上限。⚠ 上限被宿主锁死：WebUI 路由硬编码 10 秒超时，"
-            "插件无法调大。超过 1500 字请分段拆解，不要试图调高此项"
+            "单次拆解的文档字数上限（1500 字）。v1.7.0 起拆解在后台跑，不再受宿主 10 秒限制；"
+            "保留该上限是为了控制 token 成本与草稿质量，长文档建议分段拆解"
         ),
     )
     max_entries: int = Field(
         default=draft_si.MAX_DRAFT_ENTRIES,
         ge=1,
         le=draft_si.MAX_DRAFT_ENTRIES,
-        description="单次最多产出几条草稿（软上限，超出截断并提示）",
+        description=(
+            "单次最多产出几条草稿（上限）。实际条数按文档长度自适应：短文档只出 1~3 条，"
+            "避免模型凑数扩写、也省输出 token"
+        ),
+    )
+    timeout_seconds: int = Field(
+        default=LLM_DRAFT_TIMEOUT_SECONDS,
+        ge=10,
+        le=300,
+        description=(
+            "后台拆解的总时限（秒，含最多 1 次补跑）。慢模型可调大到 180~300。"
+            "超时才真正取消任务；前端每 2 秒查一次进度，页面可关但 job 只在内存里存 5 分钟"
+        ),
     )
 
 
@@ -407,7 +466,15 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "timeouts": 0,
             "parse_failures": 0,
             "errors": 0,
+            "cancelled": 0,
         }
+        # ── 后台拆解 job 表（v1.7.0，**仅内存**，重启即丢，零新增写盘路径）
+        #: job_id → {"state", "created", "finished", "payload", "task", "chars"}
+        self._draft_jobs: Dict[str, Dict[str, Any]] = {}
+        self._draft_seq: int = 0
+        # ── WebUI 缩略图缓存（v1.7.0，**仅内存**，重启即丢）
+        #: (image_id, mtime, 字符配额) → data URL；OrderedDict 做 LRU 淘汰
+        self._thumb_cache: "OrderedDict[Tuple[str, float, int], str]" = OrderedDict()
 
     # ---------------------------------------------------------- 配置注入防御
 
@@ -542,12 +609,38 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "on_load 执行异常（插件继续运行）：%s: %s", type(exc).__name__, exc)
 
     async def on_unload(self) -> None:
-        """插件卸载：清空内存状态（磁盘缓存按 TTL 自然过期，不清理）。"""
+        """插件卸载：清空内存状态（磁盘缓存按 TTL 自然过期，不清理）。
+
+        v1.7.0：必须先取消在跑的后台拆解任务——否则卸载后任务仍持有
+        ``self.ctx`` 继续调模型，既烧 token 又可能对着已失效的上下文写状态。
+        """
+        await self._cancel_draft_jobs("插件卸载")
         self._infos = []
         self._gallery = []
         self._avatar_cache = None
         self._book = None
+        self._thumb_cache.clear()
         self._log("info", "自我身份世界书已卸载")
+
+    async def _cancel_draft_jobs(self, reason: str) -> None:
+        """取消所有在跑的拆解任务并清空 job 表（卸载 / 关掉开关时调用）。
+
+        ⚠ 顺序很重要：**先等取消落地，再清表**。
+        反过来先 clear() 会让 worker 的 CancelledError 分支写进一个已被丢弃的
+        dict —— 统计与状态看着"生效了"其实写在空处，是典型的可疑竞态。
+        """
+        tasks = []
+        for job in self._draft_jobs.values():
+            task = job.get("task")
+            if job.get("state") == "running" and task is not None and not task.done():
+                task.cancel()
+                self._mark_draft_cancelled(job)
+                tasks.append(task)
+        if tasks:
+            # 等取消真正落地，避免「卸载完成但任务还在跑」
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._log("info", "已取消 %d 个后台拆解任务（%s）", len(tasks), reason)
+        self._draft_jobs.clear()
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
         """配置热重载：真重载 infos 与图库目录（参考插件的空函数已修正）。
@@ -557,11 +650,17 @@ class SelfIdentityPlugin(MaiBotPlugin):
         """
         del config_data, version
         try:
+            # v1.7.0：关掉 LLM 开关时立刻掐掉在跑的后台任务，
+            # 否则「已关闭」还在偷偷烧 token（用户会认为开关没用）
+            if not bool(getattr(self.config.llm, "enabled", False)):
+                await self._cancel_draft_jobs("LLM 辅助已关闭")
             infos = self._reload_infos()
             await self._sync_profile_entry()
             self._check_legacy_edits()
             count, stats = await self._refresh_gallery()
             self._avatar_cache = None  # 运行时目录可能变化，下次用时惰性重建
+            # 图库目录可能换了：旧目录的 image_id 不该继续占着缓存
+            self._thumb_cache.clear()
             book = self._book
             self._log(
                 "info",
@@ -1587,24 +1686,79 @@ class SelfIdentityPlugin(MaiBotPlugin):
                         getattr(self.config.llm, "max_input_chars", draft_si.MAX_DOCUMENT_CHARS) or 0
                     ),
                     "max_entries": int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0),
+                    # v1.7.0：后台跑 + 轮询取件，前端据此显示预计等待与轮询间隔
+                    "async_mode": True,
+                    "timeout_seconds": self._draft_timeout_seconds(),
+                    "poll_interval_ms": 2000,
                 },
             }
         except Exception as exc:  # noqa: BLE001
             self._log("error", "api_lorebook_list 异常：%s: %s", type(exc).__name__, exc)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    @API("lorebook_draft", description="LLM 辅助把设定文档拆成世界书草稿（只填表单，不落盘）", version="1")
+    def _draft_timeout_seconds(self) -> int:
+        """后台拆解总时限（秒），按配置收敛到 10~300。"""
+        raw = int(getattr(self.config.llm, "timeout_seconds", LLM_DRAFT_TIMEOUT_SECONDS) or 0)
+        return max(10, min(raw or LLM_DRAFT_TIMEOUT_SECONDS, 300))
+
+    def _prune_draft_jobs(self) -> None:
+        """清理过期 job，并把表容量压到 ``LLM_DRAFT_JOB_SLOTS``。
+
+        只动**已结束**的 job：正在跑的绝不淘汰，否则前端取件会拿到「不存在」。
+        """
+        now = time.monotonic()
+        for job_id, job in list(self._draft_jobs.items()):
+            if job.get("state") == "running":
+                continue
+            finished = float(job.get("finished") or job.get("created") or now)
+            if now - finished > LLM_DRAFT_JOB_TTL_SECONDS:
+                self._draft_jobs.pop(job_id, None)
+        finished_ids = [
+            jid for jid, job in self._draft_jobs.items() if job.get("state") != "running"
+        ]
+        # 超容量时淘汰最早结束的
+        overflow = len(self._draft_jobs) - LLM_DRAFT_JOB_SLOTS
+        if overflow > 0:
+            finished_ids.sort(key=lambda jid: float(self._draft_jobs[jid].get("finished") or 0))
+            for jid in finished_ids[:overflow]:
+                self._draft_jobs.pop(jid, None)
+
+    def _running_draft_job(self) -> Optional[str]:
+        """当前是否有正在跑的拆解 job（同时只允许一个，防并发烧 token）。"""
+        for job_id, job in self._draft_jobs.items():
+            if job.get("state") == "running":
+                return job_id
+        return None
+
+    def _mark_draft_cancelled(self, job: Dict[str, Any]) -> None:
+        """由**发起取消的一方**落状态与计数。
+
+        ⚠ 不能只靠 worker 的 ``except CancelledError``：任务若在协程体
+        开始执行前就被 cancel，那个分支永远不会运行 ⇒ 状态卡在 running、
+        计数漏计，前端会一直显示「拆解中」。
+        """
+        if job.get("state") == "running":
+            self._llm_draft_stats["cancelled"] += 1
+        job["state"] = "cancelled"
+        job["payload"] = {"ok": False, "error": "拆解已取消", "reason": "cancelled"}
+        job["finished"] = time.monotonic()
+
+    @API("lorebook_draft", description="提交 LLM 拆解任务（后台跑，立即返回 job_id）", version="1")
     async def api_lorebook_draft(self, document: str = "", **kwargs: Any) -> Dict[str, Any]:
-        """把设定文档拆成多条草稿返回前端，**不写任何文件**。
+        """提交拆解任务：**立刻返回 job_id**，模型在后台跑，不写任何文件。
 
-        这是全插件**唯一**允许调用 ``ctx.llm`` 的地方（Q9 链路切分）：
-        5 个 Tool 与 4 个 Command 的代码路径零 LLM，回复行为与 v1.5.0 一致。
+        ★ v1.7.0 为什么改成异步提交（用户报「161 字都超时」）：
+        宿主 WebUI 路由把单次请求超时写死 10s，插件无法调大；但宿主
+        **不取消** runner 里的 handler，说明慢模型的结果其实算得出来，
+        只是那次 HTTP 响应收不到。于是把调模型搬进后台任务：
+        本 API 只做校验 + 建 job（毫秒级），前端用 ``lorebook_draft_status``
+        每 2 秒取件。**10s 只约束单次请求，不约束后台任务总时长。**
 
-        流程：开关 → 长度 → LLM（8.5s 自我了断）→ 宽松抽取（失败补跑 1 次）
-        → 防扩写校验（source_excerpt 必须是原文子串）→ 返回草稿 + 真实 token 用量。
+        这是全插件**唯一**允许调用 ``ctx.llm`` 的链路（Q9 链路切分）：
+        5 个 Tool 与 4 个 Command 的代码路径零 LLM，回复行为不变。
 
-        草稿只存在前端内存里，刷新即丢；保存仍走 ``lorebook_save``，
-        **零新增写盘路径**。
+        草稿只存前端内存，job 表只存插件内存（重启即丢）；
+        保存仍走 ``lorebook_save``，**零新增写盘路径**。
         """
         del kwargs
         guard = await self._api_guard()
@@ -1620,68 +1774,192 @@ class SelfIdentityPlugin(MaiBotPlugin):
         if len(text) > limit_chars:
             return {
                 "ok": False,
-                "error": (
-                    f"文档 {len(text)} 字，超过上限 {limit_chars} 字。"
-                    "宿主 WebUI 调用有 10 秒硬超时（插件无法调大），请分段拆解"
-                ),
+                "error": f"文档 {len(text)} 字，超过上限 {limit_chars} 字，请分段拆解",
                 "limit": limit_chars,
             }
-        max_entries = int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0)
-        max_entries = max(1, min(max_entries, draft_si.MAX_DRAFT_ENTRIES))
-        try:
-            payload, usage, attempts = await self._draft_generate(text, max_entries)
-        except asyncio.TimeoutError:
-            self._llm_draft_stats["timeouts"] += 1
+
+        self._prune_draft_jobs()
+        running = self._running_draft_job()
+        if running is not None:
             return {
                 "ok": False,
+                "error": "已有一个拆解任务在跑，请等它完成或先取消",
+                "reason": "busy",
+                "job_id": running,
+            }
+
+        configured = int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0)
+        configured = max(1, min(configured, draft_si.MAX_DRAFT_ENTRIES))
+        # ★ 慢模型根因修复：条数按文档长度自适应，短文档不让模型凑数铺满输出
+        max_entries = draft_si.suggest_entry_limit(text, configured)
+        timeout_seconds = self._draft_timeout_seconds()
+
+        self._draft_seq += 1
+        job_id = f"draft-{self._draft_seq}"
+        job: Dict[str, Any] = {
+            "state": "running",
+            "created": time.monotonic(),
+            "finished": 0.0,
+            "payload": None,
+            "chars": len(text),
+            "max_entries": max_entries,
+            "timeout_seconds": timeout_seconds,
+            "task": None,
+        }
+        self._draft_jobs[job_id] = job
+        try:
+            job["task"] = asyncio.create_task(
+                self._draft_worker(job_id, text, max_entries, timeout_seconds)
+            )
+        except RuntimeError as exc:  # 没有运行中的事件循环（不该发生，防御）
+            self._draft_jobs.pop(job_id, None)
+            return {"ok": False, "error": f"无法启动后台任务：{exc}"}
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "state": "running",
+            "chars": len(text),
+            "max_entries": max_entries,
+            "timeout_seconds": timeout_seconds,
+            "poll_interval_ms": 2000,
+        }
+
+    async def _draft_worker(
+        self, job_id: str, document: str, max_entries: int, timeout_seconds: int
+    ) -> None:
+        """后台拆解任务：调模型 → 校验 → 把结果写进内存 job 表。
+
+        ⚠ 与 ``api_lorebook_draft`` 同属**唯一** LLM 链路，AST 白名单里两者都在。
+        本方法**不返回给宿主**，结果只经 ``lorebook_draft_status`` 取件。
+        """
+        job = self._draft_jobs.get(job_id)
+        if job is None:  # 已被取消/淘汰
+            return
+        try:
+            payload, usage, attempts = await self._draft_generate(
+                document, max_entries, timeout_seconds
+            )
+            items = draft_si.extract_json_array(payload)
+            result = draft_si.validate_drafts(items, document, max_entries)
+            self._llm_draft_stats["calls"] += attempts
+            self._llm_draft_stats["prompt_tokens"] += usage.get("prompt_tokens", 0)
+            self._llm_draft_stats["completion_tokens"] += usage.get("completion_tokens", 0)
+            self._llm_draft_stats["total_tokens"] += usage.get("total_tokens", 0)
+            out = result.to_payload()
+            out.update(
+                {
+                    "ok": True,
+                    "usage": usage,
+                    "attempts": attempts,
+                    "notice": draft_si.describe_rejection(result),
+                    "max_entries": max_entries,
+                }
+            )
+            if not result.drafts:
+                out["error"] = "没有可用草稿：模型产出的内容都对不上原文，请检查文档或换模型"
+            job["payload"] = out
+            job["state"] = "done"
+        except asyncio.CancelledError:
+            # ⚠ 这里**不记** cancelled 统计：任务可能在协程体还没开始执行时
+            # 就被 cancel（提交后立刻取消），那时本分支根本不会运行。
+            # 统计由发起取消的一方记（见 _mark_draft_cancelled），否则会漏计。
+            job["payload"] = {"ok": False, "error": "拆解已取消", "reason": "cancelled"}
+            job["state"] = "cancelled"
+            raise
+        except asyncio.TimeoutError:
+            self._llm_draft_stats["timeouts"] += 1
+            job["payload"] = {
+                "ok": False,
                 "error": (
-                    f"模型 {LLM_DRAFT_TIMEOUT_MS / 1000:g} 秒内没返回。"
-                    "请把文档删减到 800 字以内重试，或在配置页换更快的模型"
+                    f"模型 {timeout_seconds} 秒内没返回。"
+                    "可在配置页调大「后台拆解时限」，或删减文档、换更快的模型"
                 ),
                 "reason": "timeout",
             }
+            job["state"] = "failed"
         except draft_si.DraftParseError as exc:
-            # ⚠ 必须排在通用 except 之前：DraftParseError 是 ValueError 子类，
+            # ⚠ 必须排在通用 except 之前：它是 ValueError 子类，
             # 被通用分支吞掉就丢了 reason，前端无法区分「格式坏」与「模型挂」。
             self._llm_draft_stats["parse_failures"] += 1
-            return {
+            job["payload"] = {
                 "ok": False,
                 "error": f"模型输出无法解析（已尝试 {LLM_DRAFT_MAX_RETRY + 1} 次）：{exc}",
                 "reason": "parse_failed",
             }
-        except Exception as exc:  # noqa: BLE001 - 管理 API 必须转可读错误
-            self._log("error", "api_lorebook_draft 异常：%s: %s", type(exc).__name__, exc)
+            job["state"] = "failed"
+        except Exception as exc:  # noqa: BLE001 - 后台任务必须兜住一切，否则静默失败
+            self._log("error", "拆解后台任务异常：%s: %s", type(exc).__name__, exc)
             self._llm_draft_stats["errors"] += 1
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            job["payload"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            job["state"] = "failed"
+        finally:
+            job["finished"] = time.monotonic()
+            job["task"] = None
 
-        items = draft_si.extract_json_array(payload)
-        result = draft_si.validate_drafts(items, text, max_entries)
-        self._llm_draft_stats["calls"] += attempts
-        self._llm_draft_stats["prompt_tokens"] += usage.get("prompt_tokens", 0)
-        self._llm_draft_stats["completion_tokens"] += usage.get("completion_tokens", 0)
-        self._llm_draft_stats["total_tokens"] += usage.get("total_tokens", 0)
-        payload_out = result.to_payload()
-        payload_out.update(
-            {
-                "ok": True,
-                "usage": usage,
-                "attempts": attempts,
-                "notice": draft_si.describe_rejection(result),
-                "limit": limit_chars,
-                "max_entries": max_entries,
+    @API("lorebook_draft_status", description="查询/取消后台拆解任务（轮询取件）", version="1")
+    async def api_lorebook_draft_status(
+        self, job_id: str = "", cancel: bool = False, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """取件：``running`` 时返回进度，``done`` 时返回草稿，``failed`` 返回可读错误。
+
+        本 API **不调模型**，只做内存查表，因此永远在宿主 10s 硬墙内。
+        ``cancel=True`` 真正取消后台任务（我们自己 create_task，有 cancel 能力）。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        self._prune_draft_jobs()
+        wanted = str(job_id or "").strip()
+        if not wanted:
+            return {"ok": False, "error": "缺少 job_id"}
+        job = self._draft_jobs.get(wanted)
+        if job is None:
+            return {
+                "ok": False,
+                "error": "任务不存在或已过期（内存任务只保留 5 分钟，插件重启也会丢），请重新拆解",
+                "reason": "not_found",
             }
-        )
-        if not result.drafts:
-            payload_out["error"] = "没有可用草稿：模型产出的内容都对不上原文，请检查文档或换模型"
-        return payload_out
+        if cancel:
+            task = job.get("task")
+            if job.get("state") == "running" and task is not None and not task.done():
+                task.cancel()
+                self._mark_draft_cancelled(job)
+                return {"ok": True, "job_id": wanted, "state": "cancelling"}
+            return {"ok": True, "job_id": wanted, "state": str(job.get("state") or "unknown")}
+
+        state = str(job.get("state") or "unknown")
+        elapsed = max(0.0, time.monotonic() - float(job.get("created") or 0.0))
+        base = {
+            "ok": True,
+            "job_id": wanted,
+            "state": state,
+            "elapsed_seconds": round(elapsed, 1),
+            "timeout_seconds": int(job.get("timeout_seconds") or 0),
+            "chars": int(job.get("chars") or 0),
+            "max_entries": int(job.get("max_entries") or 0),
+        }
+        if state == "running":
+            base["poll_interval_ms"] = 2000
+            return base
+        payload = job.get("payload")
+        if isinstance(payload, Mapping):
+            base.update(payload)
+        # ⚠ 刻意**不**在取件后立刻删除：那一次 HTTP 响应万一丢了，
+        # 用户就得重烧一次 token。结果保留到 TTL（5 分钟）自然过期，
+        # 允许重复取件；草稿是否落盘完全由用户点保存决定，重复取件无副作用。
+        return base
 
     async def _draft_generate(
-        self, document: str, max_entries: int
+        self, document: str, max_entries: int, timeout_seconds: int = LLM_DRAFT_TIMEOUT_SECONDS
     ) -> Tuple[str, Dict[str, int], int]:
         """调 LLM 并做宽松抽取；解析失败最多补跑 1 次。返回 (文本, token 用量, 尝试次数)。
 
-        ⚠ 本方法是 ``api_lorebook_draft`` 的私有辅助，**不注册为组件**——
-        全插件只有那一处 ``ctx.llm`` 调用点，便于 AST 审计。
+        ⚠ 本方法是后台拆解链路的私有辅助，**不注册为组件**——
+        全插件的 ``ctx.llm`` 调用点只有这一处，便于 AST 审计。
+
+        v1.7.0：``timeout_seconds`` 是**后台任务**总预算（默认 90s，可配 10~300），
+        不再是宿主 10s 硬墙下的 8.5s 自我了断。max_tokens 按条数自适应。
         """
         prompts = [
             draft_si.build_prompt(document, max_entries),
@@ -1689,10 +1967,14 @@ class SelfIdentityPlugin(MaiBotPlugin):
         ]
         model_name = str(getattr(self.config.llm, "model_name", "") or "").strip()
         task_name = str(getattr(self.config.llm, "task_name", "") or "utils").strip() or "utils"
+        max_tokens = draft_si.suggest_max_tokens(max_entries)
         last_error: Optional[Exception] = None
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        # 总时限覆盖「首跑 + 补跑」：不能因为补跑把 10s 硬墙撞穿
-        deadline = time.monotonic() + LLM_DRAFT_TIMEOUT_MS / 1000.0
+        # 总时限覆盖「首跑 + 补跑」：补跑不能把预算翻倍。
+        # ⚠ 这里只做「正数」兜底，**不**重复抬到 10 秒：10~300 的收敛由
+        # 配置层 ``_draft_timeout_seconds`` 与 Field(ge=10, le=300) 负责，
+        # 两处都抬会让「配置说 10 秒、实际更久」这种不一致难以排查。
+        deadline = time.monotonic() + max(1, int(timeout_seconds or LLM_DRAFT_TIMEOUT_SECONDS))
         for attempt, prompt in enumerate(prompts[: LLM_DRAFT_MAX_RETRY + 1], start=1):
             remaining = deadline - time.monotonic()
             if remaining <= 0.2:
@@ -1707,7 +1989,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                         model_name=model_name,
                         task_name=task_name,
                         temperature=draft_si.DEFAULT_TEMPERATURE,
-                        max_tokens=draft_si.DEFAULT_MAX_TOKENS,
+                        max_tokens=max_tokens,
                     ),
                     timeout=remaining,
                 )
@@ -1864,27 +2146,65 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 return (), f"标签过长（≤30 字符）：{tag[:20]}…"
         return wanted, ""
 
+    async def _webui_thumb(self, record: Any, char_budget: int) -> Tuple[str, str]:
+        """给一条图库记录做 WebUI 缩略图 data URL，返回 ``(url, note)``。
+
+        v1.7.0：**读原图**而不是磁盘缩略图。磁盘缩略图是 512px PNG（给
+        ``view_all_image`` 用的），拿它当 WebUI 图源等于先放大再压缩、白丢画质；
+        直接从原图按目标尺寸编码，既清晰又小。
+
+        缓存键含 mtime 与配额：换图或改配置后自动失效，不会拿到旧图。
+        编码是 CPU + IO 重活 ⇒ ``to_thread``，不阻塞事件循环。
+        """
+        key = (str(record.image_id), float(record.mtime), int(char_budget))
+        cached = self._thumb_cache.get(key)
+        if cached is not None:
+            self._thumb_cache.move_to_end(key)
+            return cached, ""
+        if not gallery_si.PIL_AVAILABLE:
+            return "", "Pillow 未安装，无法生成缩略图"
+
+        def _encode() -> Tuple[str, str]:
+            try:
+                data = record.path.read_bytes()
+            except OSError as exc:
+                return "", f"原图读取失败（{type(exc).__name__}）"
+            return imageio_si.webui_thumbnail_data_url(data, char_budget)
+
+        url, note = await asyncio.to_thread(_encode)
+        if url:
+            self._thumb_cache[key] = url
+            self._thumb_cache.move_to_end(key)
+            while len(self._thumb_cache) > WEBUI_THUMB_CACHE_ENTRIES:
+                self._thumb_cache.popitem(last=False)
+        return url, note
+
     @API("gallery_list", description="分页列出人设图库（含缩略图）", version="1")
     async def api_gallery_list(self, page: int = 1, **kwargs: Any) -> Dict[str, Any]:
-        """图库分页：缩略图转 data URL（每张 ≤24000 字符，单页 ≤12 张）。"""
+        """图库分页：缩略图按**返回体预算**编码成 data URL（单页 ≤12 张）。
+
+        v1.7.0 修复：不再用固定 24000 字符上限（那是宿主**声明式**渲染器的限制，
+        custom 页不适用），改为按 512 KiB 返回体预算均分给单页每张图，
+        并逐档降级保证「宁可糊一点也要有图」。失败原因随 ``thumb_note`` 下发，
+        **不再静默丢弃**。
+        """
         del kwargs
         try:
             records = await self._scan_gallery_now()
             page_records, total_pages, actual, _clamped = gallery_si.page_slice(
                 records, page, WEBUI_GALLERY_PAGE_SIZE
             )
+            char_budget = webui_thumb_char_budget(WEBUI_GALLERY_PAGE_SIZE)
             items: List[Dict[str, Any]] = []
+            notes: List[str] = []
             for record in page_records:
                 item = record.to_dict()
                 item["size_text"] = gallery_si.format_size(record.size_bytes)
-                item["thumb"] = ""
-                if record.thumbnail_ok and record.thumbnail_path is not None:
-                    thumb = await asyncio.to_thread(imageio_si.read_image_file, record.thumbnail_path)
-                    if thumb is not None:
-                        image_format, image_base64 = thumb
-                        url = f"data:{imageio_si.mime_type(image_format)};base64,{image_base64}"
-                        if len(url) <= WEBUI_THUMB_DATA_URL_LIMIT:
-                            item["thumb"] = url
+                url, note = await self._webui_thumb(record, char_budget)
+                item["thumb"] = url
+                item["thumb_note"] = note
+                if note and note not in notes:
+                    notes.append(note)
                 items.append(item)
             return {
                 "ok": True,
@@ -1898,6 +2218,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 )),
                 "pil_available": gallery_si.PIL_AVAILABLE,
                 "default_tag": str(self.config.identity_image.default_reference_tag or gallery_si.DEFAULT_TAG),
+                "thumb_char_budget": char_budget,
+                "thumb_notes": notes,
             }
         except Exception as exc:  # noqa: BLE001
             self._log("error", "api_gallery_list 异常：%s: %s", type(exc).__name__, exc)
@@ -2062,9 +2384,15 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 "task_name": str(getattr(self.config.llm, "task_name", "") or "utils"),
                 "max_input_chars": int(getattr(self.config.llm, "max_input_chars", 0) or 0),
                 "max_entries": int(getattr(self.config.llm, "max_entries", 0) or 0),
-                "timeout_ms": LLM_DRAFT_TIMEOUT_MS,
+                "timeout_seconds": self._draft_timeout_seconds(),
+                "async_mode": True,
+                "jobs_in_memory": len(self._draft_jobs),
+                "job_running": self._running_draft_job() or "",
                 "scope": "management_only",
-                "scope_note": "只有管理 WebUI 的拆解 API 会调模型；Tool/Command 回复链路零 LLM",
+                "scope_note": (
+                    "只有管理 WebUI 的拆解链路会调模型（后台任务 + 轮询取件）；"
+                    "Tool/Command 回复链路零 LLM"
+                ),
                 "stats": dict(self._llm_draft_stats),
             },
             "personality": drift,

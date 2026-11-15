@@ -71,12 +71,20 @@
     background: var(--si-bg); overflow: hidden; display: flex; flex-direction: column; }
   .si-thumb { width: 100%; aspect-ratio: 1 / 1; object-fit: contain; background: var(--si-soft); display: block; }
   .si-thumb-empty { width: 100%; aspect-ratio: 1 / 1; display: flex; align-items: center;
-    justify-content: center; background: var(--si-soft); color: var(--si-muted); font-size: 12px; }
+    justify-content: center; background: var(--si-soft); color: var(--si-muted); font-size: 12px;
+    /* v1.7.0：占位块要能显示失败原因，长文案必须换行且不溢出卡片 */
+    padding: 8px; box-sizing: border-box; text-align: center; line-height: 1.5;
+    overflow: hidden; word-break: break-word; }
   .si-tile-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
   .si-tile-name { font-size: 12.5px; font-weight: 600; word-break: break-all; }
   .si-tile-meta { font-size: 11px; color: var(--si-muted); font-family: var(--si-font-mono); }
   .si-tile-tags { display: flex; flex-wrap: wrap; gap: 4px; }
   .si-tile-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  /* v1.7.0：内联标签编辑行（宿主 iframe 禁用弹窗，不能用 window.prompt） */
+  .si-tag-editor { display: none; flex-direction: column; gap: 6px; margin-top: 6px;
+    padding-top: 8px; border-top: 1px dashed var(--si-border); }
+  .si-tag-editor.active { display: flex; }
+  .si-tag-editor .si-input { width: 100%; }
   .si-empty { padding: 26px; text-align: center; color: var(--si-muted); font-size: 13px; }
   .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 14px;
     font-size: 12.5px; color: var(--si-muted); }
@@ -154,7 +162,11 @@
     text($('si-count'), '共 ' + data.total + ' 张');
     text($('si-dir'), data.image_dir || '');
     text($('si-tags'), '标签：' + ((data.tags || []).join('、') || '无'));
-    text($('si-pil'), data.pil_available ? '缩略图引擎就绪' : 'Pillow 缺失：无缩略图');
+    // 引擎就绪 ≠ 每张都出图：有失败原因就一并报出来，别让状态条报喜不报忧
+    var thumbNotes = data.thumb_notes || [];
+    text($('si-pil'), data.pil_available
+      ? (thumbNotes.length ? '缩略图引擎就绪，但部分图失败：' + thumbNotes.join('；') : '缩略图引擎就绪')
+      : 'Pillow 缺失：无缩略图');
     text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
     if (!data.images || !data.images.length) {
       var empty = document.createElement('div');
@@ -175,7 +187,10 @@
       } else {
         var placeholder = document.createElement('div');
         placeholder.className = 'si-thumb-empty';
-        placeholder.textContent = '无缩略图';
+        // v1.7.0：把后端给的失败原因显示出来。旧版只写「无缩略图」，
+        // 用户分不清是缺 Pillow、图读不到、还是图太大被丢弃。
+        placeholder.textContent = image.thumb_note ? '无缩略图：' + image.thumb_note : '无缩略图';
+        if (image.thumb_note) { placeholder.title = image.thumb_note; }
         tile.appendChild(placeholder);
       }
       var body = document.createElement('div');
@@ -209,12 +224,65 @@
       actions.className = 'si-tile-actions';
       var retag = document.createElement('button');
       retag.type = 'button'; retag.className = 'si-btn si-btn-sm'; retag.textContent = '改标签';
-      retag.addEventListener('click', function () { doRetag(image); });
       var remove = document.createElement('button');
       remove.type = 'button'; remove.className = 'si-btn si-btn-sm si-btn-danger'; remove.textContent = '删除';
       remove.addEventListener('click', function () { doRemove(image); });
       actions.appendChild(retag); actions.appendChild(remove);
       body.appendChild(actions);
+
+      // ★ v1.7.0：标签编辑行**内联在卡片里**，不用 window.prompt。
+      // 宿主 iframe 是 sandbox="allow-scripts allow-forms"（无 allow-modals），
+      // window.prompt 被浏览器静默禁用并返回 null ⇒ 真机上点「改标签」毫无反应。
+      var editor = document.createElement('div');
+      editor.className = 'si-tag-editor';
+      var tagInput = document.createElement('input');
+      tagInput.className = 'si-input';
+      tagInput.type = 'text';
+      tagInput.maxLength = 200;
+      tagInput.placeholder = '标签，逗号分隔；留空 = 清除全部';
+      tagInput.value = (image.tags || []).join(',');
+      var saveTag = document.createElement('button');
+      saveTag.type = 'button'; saveTag.className = 'si-btn si-btn-sm si-btn-primary';
+      saveTag.textContent = '保存标签';
+      var cancelTag = document.createElement('button');
+      cancelTag.type = 'button'; cancelTag.className = 'si-btn si-btn-sm'; cancelTag.textContent = '取消';
+      var tagRow = document.createElement('div');
+      tagRow.className = 'si-tile-actions';
+      tagRow.appendChild(saveTag); tagRow.appendChild(cancelTag);
+      editor.appendChild(tagInput); editor.appendChild(tagRow);
+      body.appendChild(editor);
+
+      function closeTagEditor() {
+        editor.classList.remove('active');
+        retag.disabled = false;
+      }
+      retag.addEventListener('click', function () {
+        // 同一时刻只开一个编辑行，避免多个输入框混淆
+        Array.prototype.forEach.call(document.querySelectorAll('.si-tag-editor.active'), function (node) {
+          node.classList.remove('active');
+        });
+        Array.prototype.forEach.call(document.querySelectorAll('.si-tile-actions button'), function (node) {
+          if (node.textContent === '改标签') node.disabled = false;
+        });
+        tagInput.value = (image.tags || []).join(',');
+        editor.classList.add('active');
+        retag.disabled = true;
+        tagInput.focus();
+        tagInput.select();
+      });
+      cancelTag.addEventListener('click', closeTagEditor);
+      saveTag.addEventListener('click', function () {
+        saveTag.disabled = true;
+        doRetag(image, tagInput.value).then(function (ok) {
+          saveTag.disabled = false;
+          if (ok) closeTagEditor();
+        });
+      });
+      tagInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); saveTag.click(); }
+        else if (event.key === 'Escape') { event.preventDefault(); closeTagEditor(); }
+      });
+
       tile.appendChild(body);
       grid.appendChild(tile);
     });
@@ -228,14 +296,15 @@
     }).catch(function (error) { fail(error.message || error); });
   }
 
-  function doRetag(image) {
-    var input = window.prompt('新的标签（逗号分隔，留空则清除全部标签）', (image.tags || []).join(','));
-    if (input === null) return;
-    return window.maibot.action('retag', { image_id: image.id, tags: String(input).slice(0, 200) })
+  function doRetag(image, tags) {
+    // ⚠ 绝不用 window.prompt：宿主 iframe sandbox 无 allow-modals，
+    // 弹窗被静默禁用（返回 null），真机上表现为「点了没反应」。
+    clearFail();
+    return window.maibot.action('retag', { image_id: image.id, tags: String(tags || '').slice(0, 200) })
       .then(function (data) {
-        if (!data || !data.ok) { fail((data && data.error) || '改标签失败'); return; }
-        return load();
-      }).catch(function (error) { fail(error.message || error); });
+        if (!data || !data.ok) { fail((data && data.error) || '改标签失败'); return false; }
+        return load().then(function () { return true; });
+      }).catch(function (error) { fail(error.message || error); return false; });
   }
 
   function doRemove(image) {

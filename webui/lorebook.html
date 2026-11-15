@@ -162,7 +162,9 @@
       粘贴一段设定文档，模型会把它拆成多条草稿。<strong>只搬运、不扩写</strong>：每条都附原文摘录，
       对不上原文的会被自动丢弃。<strong>草稿只存在本页面内存里，刷新即丢失</strong>；
       必须点「编辑这条」核对后保存，才会写入世界书。
-      文档上限 <span id="si-draft-limit">1500</span> 字（宿主 WebUI 调用有 10 秒硬超时，无法调大），长文档请分段拆解。
+      文档上限 <span id="si-draft-limit">1500</span> 字，长文档请分段拆解。
+      <strong>拆解在后台跑</strong>（时限 <span id="si-draft-timeout">90</span> 秒），慢模型也能用；
+      期间可以离开本页，但<strong>刷新会丢失未保存的草稿</strong>。
     </div>
     <div class="si-field">
       <label class="si-label" for="si-draft-input">设定文档</label>
@@ -171,6 +173,7 @@
     </div>
     <div class="si-toolbar">
       <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-run">拆解</button>
+      <button type="button" class="si-btn si-btn-sm si-btn-danger" id="si-draft-cancel" style="display:none">取消拆解</button>
       <button type="button" class="si-btn si-btn-sm" id="si-draft-clear">清空草稿</button>
       <span class="si-counter" id="si-draft-count">0 / 1500</span>
       <span class="si-badge" id="si-draft-usage">—</span>
@@ -252,7 +255,12 @@
 
 <script>
 (function () {
-  var state = { page: 1, totalPages: 1, editing: null, groups: [], drafts: [], draftSource: '', draftSeq: 0 };
+  var state = {
+    page: 1, totalPages: 1, editing: null, groups: [],
+    drafts: [], draftSource: '', draftSeq: 0,
+    // v1.7.0 后台拆解：job id / 轮询定时器 / 时限与间隔（均由后端下发）
+    draftJobId: '', draftTimer: 0, draftTimeout: 90, draftPollMs: 2000
+  };
   var $ = function (id) { return document.getElementById(id); };
 
   function fail(message) {
@@ -466,12 +474,17 @@
     var info = config || {};
     if (!info.enabled) {
       $('si-draft').classList.remove('active');
+      // 开关被关掉：后端已取消在跑任务，前端也必须停轮询，否则会一直查不到 job
+      if (state.draftJobId) stopDraftPolling();
       return;
     }
     $('si-draft').classList.add('active');
     var limit = Math.min(Number(info.max_input_chars) || 1500, 1500);
     $('si-draft-input').setAttribute('maxlength', String(limit));
     text($('si-draft-limit'), limit);
+    text($('si-draft-timeout'), Number(info.timeout_seconds) || 90);
+    state.draftTimeout = Number(info.timeout_seconds) || 90;
+    state.draftPollMs = Number(info.poll_interval_ms) || 2000;
     text($('si-draft-model'), info.model_name || ('任务：' + (info.task_name || 'utils')));
     updateDraftCount();
     if (!state.drafts.length) renderDrafts();
@@ -487,7 +500,14 @@
     var node = $('si-draft-count');
     text(node, used + ' / ' + limit);
     if (used > limit) { node.classList.add('over'); } else { node.classList.remove('over'); }
-    $('si-draft-run').disabled = used === 0 || used > limit;
+    // 运行中一律禁用提交：后端同时只允许一个 job，重复点只会拿到 busy
+    $('si-draft-run').disabled = state.draftJobId !== '' || used === 0 || used > limit;
+  }
+
+  function setDraftRunning(running) {
+    $('si-draft-cancel').style.display = running ? '' : 'none';
+    $('si-draft-run').textContent = running ? '拆解中…' : '拆解';
+    updateDraftCount();
   }
 
   function renderDrafts() {
@@ -579,41 +599,109 @@
     renderDrafts();
   }
 
+  // ★ v1.7.0：提交 → 轮询取件。宿主 WebUI 单次请求硬超时 10 秒，
+  // 但后台任务不受此限；提交与每次查询都是毫秒级请求，慢模型照样能用。
+  function stopDraftPolling() {
+    if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = 0; }
+    state.draftJobId = '';
+    setDraftRunning(false);
+  }
+
+  function applyDraftResult(data, documentText) {
+    state.draftSource = documentText;
+    state.drafts = (data.drafts || []).map(function (item, index) {
+      return {
+        seq: index + 1, title: item.title || '', content: item.content || '',
+        keys: item.keys || [], source_excerpt: item.source_excerpt || '',
+        done: false, dropped: false
+      };
+    });
+    renderDrafts();
+    var usage = data.usage || {};
+    text($('si-draft-usage'), '本次 ' + (usage.total_tokens || 0) + ' token（入 '
+      + (usage.prompt_tokens || 0) + ' / 出 ' + (usage.completion_tokens || 0) + '）');
+    if (data.error) fail(data.error);
+    if (data.notice) fail('已丢弃部分产出：' + data.notice);
+  }
+
+  function pollDraft(documentText) {
+    var jobId = state.draftJobId;
+    if (!jobId) return;
+    window.maibot.query('draft_status', { job_id: jobId }).then(function (data) {
+      if (state.draftJobId !== jobId) return;  // 已被取消/替换，丢弃这次回包
+      if (!data || !data.ok) {
+        fail((data && data.error) || '查询拆解进度失败');
+        text($('si-draft-usage'), '—');
+        stopDraftPolling();
+        return;
+      }
+      if (data.state === 'running' || data.state === 'cancelling') {
+        var waited = Math.round(data.elapsed_seconds || 0);
+        var budget = data.timeout_seconds || state.draftTimeout;
+        text($('si-draft-usage'), '拆解中… ' + waited + ' / ' + budget + ' 秒（'
+          + (data.max_entries || 0) + ' 条上限）');
+        // 前端兜底时限：比后端多给 15 秒，避免后端刚要返回就被前端判死
+        if (waited > budget + 15) {
+          fail('等待超过 ' + (budget + 15) + ' 秒，已停止查询。可在配置页调大「后台拆解时限」或换更快的模型');
+          stopDraftPolling();
+          return;
+        }
+        state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
+        return;
+      }
+      stopDraftPolling();
+      if (data.state === 'done') {
+        applyDraftResult(data, documentText);
+      } else {
+        fail(data.error || '拆解失败');
+        text($('si-draft-usage'), '—');
+      }
+    }).catch(function (error) {
+      if (state.draftJobId !== jobId) return;
+      fail(error.message || error);
+      text($('si-draft-usage'), '—');
+      stopDraftPolling();
+    });
+  }
+
   function runDraft() {
     var documentText = $('si-draft-input').value.trim();
     if (!documentText) { fail('请先粘贴设定文档'); return; }
     if (documentText.length > draftLimit()) {
       fail('文档超过 ' + draftLimit() + ' 字上限，请分段拆解'); return;
     }
+    if (state.draftJobId) { fail('已有拆解任务在跑，请先等它完成或取消'); return; }
     clearFail();
-    $('si-draft-run').disabled = true;
-    text($('si-draft-usage'), '拆解中…（最多 8.5 秒）');
+    text($('si-draft-usage'), '提交中…');
     return window.maibot.query('draft', { document: documentText }).then(function (data) {
       if (!data || !data.ok) {
-        fail((data && data.error) || '拆解失败');
+        fail((data && data.error) || '提交拆解失败');
         text($('si-draft-usage'), '—');
+        updateDraftCount();
         return;
       }
-      state.draftSource = documentText;
-      state.drafts = (data.drafts || []).map(function (item, index) {
-        return {
-          seq: index + 1, title: item.title || '', content: item.content || '',
-          keys: item.keys || [], source_excerpt: item.source_excerpt || '',
-          done: false, dropped: false
-        };
-      });
-      renderDrafts();
-      var usage = data.usage || {};
-      text($('si-draft-usage'), '本次 ' + (usage.total_tokens || 0) + ' token（入 '
-        + (usage.prompt_tokens || 0) + ' / 出 ' + (usage.completion_tokens || 0) + '）');
-      if (data.notice) fail('已丢弃部分产出：' + data.notice);
+      state.draftJobId = String(data.job_id || '');
+      state.draftTimeout = Number(data.timeout_seconds) || state.draftTimeout;
+      state.draftPollMs = Number(data.poll_interval_ms) || state.draftPollMs;
+      setDraftRunning(true);
+      text($('si-draft-usage'), '拆解中… 0 / ' + state.draftTimeout + ' 秒（'
+        + (data.max_entries || 0) + ' 条上限）');
+      state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
     }).catch(function (error) {
       fail(error.message || error);
       text($('si-draft-usage'), '—');
-    }).then(function () { updateDraftCount(); });
+      updateDraftCount();
+    });
   }
 
   $('si-draft-run').addEventListener('click', runDraft);
+  $('si-draft-cancel').addEventListener('click', function () {
+    var jobId = state.draftJobId;
+    if (!jobId) return;
+    window.maibot.query('draft_status', { job_id: jobId, cancel: true }).catch(function () {});
+    stopDraftPolling();
+    text($('si-draft-usage'), '已取消');
+  });
   $('si-draft-clear').addEventListener('click', function () {
     state.drafts = []; state.draftSeq = 0; renderDrafts(); text($('si-draft-usage'), '—');
   });

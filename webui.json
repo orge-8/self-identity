@@ -35,6 +35,14 @@
           "parameters": {
             "document": { "type": "string", "required": true, "max_length": 1500 }
           }
+        },
+        "draft_status": {
+          "api": "lorebook_draft_status",
+          "version": "1",
+          "parameters": {
+            "job_id": { "type": "string", "required": true, "max_length": 32 },
+            "cancel": { "type": "boolean" }
+          }
         }
       },
       "actions": {

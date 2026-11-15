@@ -11,6 +11,13 @@ v1.5.0：新增 ``downscale_for_context`` —— **原图进模型上下文前�
 读取上限 ``MAX_IMAGE_BYTES`` 不变（仍是 15 MB 的「能不能读」闸门），
 压缩解决的是另一件事：一张 4000×6000 的立绘 base64 进上下文会吃掉大量 token，
 而模型看清人设根本不需要那个分辨率。Pillow 缺失时原样返回（功能降级，不报错）。
+
+v1.7.0：新增 ``webui_thumbnail_data_url`` —— **WebUI 图库专用**的有界缩略图。
+与上面两个函数解决的是不同问题：磁盘缩略图（gallery_si，512px PNG）是给
+``view_all_image`` 之类看的，而 WebUI 要把图塞进**一次 JSON 返回体**，
+受宿主 ``MAX_REGISTRATION_BYTES = 512 KiB`` 约束。实测一张真实人设图的
+512px PNG 缩略图 data URL 有 34 万~45 万字符，单张就吃掉整个返回体预算。
+故这里按「每张字符预算」逐档降级重编码，**纯内存、不落盘**。
 """
 
 from __future__ import annotations
@@ -39,6 +46,18 @@ DEFAULT_CONTEXT_MAX_EDGE = 2048
 
 #: 压缩后重编码的 JPEG 质量
 CONTEXT_JPEG_QUALITY = 88
+
+#: WebUI 图库缩略图的降级阶梯 ``(长边像素, 格式, 质量)``。
+#: 卡片显示区约 210 CSS px（2 倍屏 420 px），320px 已足够清晰；
+#: 后面几档只为「极端高频细节图」兜底，宁可糊一点也不要变成「无缩略图」。
+WEBUI_THUMB_LADDER: Tuple[Tuple[int, str, int], ...] = (
+    (320, "WEBP", 78),
+    (288, "WEBP", 72),
+    (256, "WEBP", 66),
+    (224, "JPEG", 72),
+    (192, "JPEG", 62),
+    (160, "JPEG", 55),
+)
 
 #: 各格式的文件头魔数
 _JPEG_MAGIC = b"\xff\xd8\xff"
@@ -147,6 +166,65 @@ def downscale_for_context(
         return data, out_format, True
     except Exception:  # noqa: BLE001 - 压缩失败一律降级为原图
         return image_bytes, original_format, False
+
+
+def webui_thumbnail_data_url(image_bytes: bytes, max_chars: int) -> Tuple[str, str]:
+    """把原图编码成**有界**的 WebUI 缩略图 data URL（纯内存，不落盘）。
+
+    Args:
+        image_bytes: 原图字节（也可以传磁盘缩略图字节）。
+        max_chars: 单张 data URL 的字符预算（含 ``data:...;base64,`` 前缀）。
+
+    Returns:
+        ``(data_url, note)``。成功时 ``note`` 为空串；失败时 ``data_url`` 为空串、
+        ``note`` 是**可展示的原因**（Pillow 缺失 / 解码失败 / 降到最低档仍超限）。
+        ⚠ 绝不静默返回空：v1.7.0 之前正是因为静默丢弃，真机上只显示「无缩略图」，
+        用户无从判断是缺 Pillow 还是图太大。
+
+    按 ``WEBUI_THUMB_LADDER`` 逐档降级，第一个满足预算的就返回。
+    WebP 优先（同画质体积约为 JPEG 的 2/3）；老 Pillow 不支持 WebP 时自动落到 JPEG 档。
+    """
+    if not image_bytes:
+        return "", "图片为空"
+    if not PIL_AVAILABLE:
+        return "", "Pillow 未安装，无法生成缩略图"
+    budget = max(256, int(max_chars or 0))
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            source.load()
+            # GIF 只取首帧：动图重编码会丢帧，但缩略图只需要一张静态预览
+            base = source.convert("RGBA") if source.mode in {"RGBA", "LA", "P"} else source.convert("RGB")
+    except Exception as exc:  # noqa: BLE001 - 解码失败要报出原因，不能装作没图
+        return "", f"图片解码失败（{type(exc).__name__}）"
+
+    last_size = 0
+    for edge, image_format, quality in WEBUI_THUMB_LADDER:
+        try:
+            canvas = base.copy()
+            canvas.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            if image_format == "WEBP":
+                canvas.save(buffer, format="WEBP", quality=quality, method=4)
+                out_format = "webp"
+            else:
+                # JPEG 不支持透明：铺白底，避免透明区变黑块
+                flat = Image.new("RGB", canvas.size, (255, 255, 255))
+                if canvas.mode == "RGBA":
+                    flat.paste(canvas, mask=canvas.split()[-1])
+                else:
+                    flat.paste(canvas)
+                flat.save(buffer, format="JPEG", quality=quality, optimize=True)
+                out_format = "jpeg"
+            data = buffer.getvalue()
+        except Exception:  # noqa: BLE001 - 该档编码器不可用（如老 Pillow 无 WebP）→ 试下一档
+            continue
+        url = f"data:{mime_type(out_format)};base64,{to_base64(data)}"
+        last_size = len(url)
+        if len(url) <= budget:
+            return url, ""
+    if last_size:
+        return "", f"缩略图压到最低档仍有 {last_size} 字符，超出单张预算 {budget}"
+    return "", "没有可用的图片编码器（WebP / JPEG 均失败）"
 
 
 def read_image_file(image_path: Path) -> Optional[Tuple[str, str]]:

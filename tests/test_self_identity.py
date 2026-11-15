@@ -193,6 +193,48 @@ def _make_real_image(path: Path, color_index: int = 0) -> Path:
     return path
 
 
+def _make_illust_image(path: Path, seed: int = 1, size: tuple = (1024, 1536)) -> Path:
+    """★ 生成**真实人设图形态**的测试图：高频细节、PNG 极难压缩。
+
+    为什么必须有这个：v1.7.0 之前所有图库用例都用 ``_make_real_image``
+    的 8×8 纯色图，它的 512px PNG 缩略图只有 138 字节 ⇒ 无论上限设成
+    24000 还是别的什么都能过，**用例完全看不见真机缺陷**。
+    真机放的是动漫立绘：实测 512px PNG 缩略图 data URL 有 34 万~45 万字符。
+    本函数复刻那种「渐变底 + 大量色块线条 + 逐像素扰动」的形态。
+    """
+    import random
+
+    from PIL import Image, ImageDraw, ImageFilter
+
+    rnd = random.Random(seed)
+    width, height = size
+    image = Image.new("RGB", (width, height))
+    draw = ImageDraw.Draw(image)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        draw.line([(0, y), (width, y)],
+                  fill=(int(40 + 120 * t), int(90 + 60 * t), int(160 - 40 * t)))
+    for _ in range(260):
+        x, y = rnd.randrange(width), rnd.randrange(height)
+        radius = rnd.randrange(6, 60)
+        draw.ellipse([x - radius, y - radius, x + radius, y + radius],
+                     fill=(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)))
+    for _ in range(180):
+        x, y = rnd.randrange(width), rnd.randrange(height)
+        draw.line([(x, y), (x + rnd.randrange(-200, 200), y + rnd.randrange(-200, 200))],
+                  fill=(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)), width=2)
+    pixels = image.load()
+    for y in range(height):
+        for x in range(width):
+            if (x * 7 + y * 13) % 11 == 0:
+                red, green, blue = pixels[x, y]
+                pixels[x, y] = (min(255, red + rnd.randrange(28)), green,
+                                min(255, blue + rnd.randrange(28)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.filter(ImageFilter.SMOOTH).save(path, format="PNG")
+    return path
+
+
 @pytest.mark.skipif(not gallery_si.PIL_AVAILABLE, reason="Pillow 未安装")
 def test_scan_gallery_generates_thumbnails(tmp_path: Path):
     image_dir = tmp_path / "images"
@@ -615,7 +657,7 @@ def test_decorator_pairing_static():
     # 新增 lorebook_entries 命令与 10 个 WebUI API。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 11
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 12
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
@@ -623,7 +665,7 @@ def test_decorator_pairing_static():
     assert {p[1] for p in commands} == {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     assert {p[1] for p in apis} == {
         "lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-        "lorebook_draft",
+        "lorebook_draft", "lorebook_draft_status",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
     for _deco, comp_name, fn_name in pairs:
@@ -659,9 +701,9 @@ def test_component_registry_counts():
                      "persona_status", "persona_refresh", "persona_gallery", "lorebook_entries",
                      "lorebook_list",
                      "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "lorebook_draft",
+                     "lorebook_draft", "lorebook_draft_status",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 20  # 5 Tool + 4 Command + 11 API（v1.6.0 增 lorebook_draft）
+    assert len(components) == 21  # 5 Tool + 4 Command + 12 API（v1.7.0 增 lorebook_draft_status）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 世界书页因此被路由到命令函数。唯一性另见
@@ -1119,8 +1161,32 @@ def test_llm_assist_defaults_off():
     assert plugin.config.llm.max_entries == MODULE.draft_si.MAX_DRAFT_ENTRIES == 12
     assert plugin.config.llm.task_name == "utils"
     assert plugin.config.llm.model_name == ""
-    # 自我了断必须早于宿主 WebUI 路由的 10s 硬超时
-    assert MODULE.LLM_DRAFT_TIMEOUT_MS < 10000
+    # v1.7.0：改为后台任务 + 轮询取件，预算**远大于**宿主 10s 硬墙才有意义
+    # （提交与取件都是毫秒级请求，模型在后台慢慢跑）
+    assert plugin.config.llm.timeout_seconds == MODULE.LLM_DRAFT_TIMEOUT_SECONDS == 90
+    assert MODULE.LLM_DRAFT_TIMEOUT_SECONDS > 10, "后台预算必须大于宿主单次请求硬超时"
+    assert MODULE.LLM_DRAFT_JOB_SLOTS >= 1 and MODULE.LLM_DRAFT_JOB_TTL_SECONDS > 0
+
+
+def test_short_document_output_budget_is_small():
+    """★ v1.7.0 根因：用户「161 字都超时」——瓶颈在输出端，不在输入端。
+
+    旧实现固定「最多 12 条 + max_tokens=2000 + 每条 400 字摘录」，
+    161 字文档也要求模型铺满输出 ⇒ 慢模型必超时。
+    """
+    draft_si = MODULE.draft_si
+    doc161 = "设" * 161
+    limit = draft_si.suggest_entry_limit(doc161)
+    assert limit <= 3, f"161 字文档建议 {limit} 条，应 ≤3"
+    assert draft_si.suggest_max_tokens(limit) <= 500
+    # 长文档仍能拿到完整额度，但不再超过 1200
+    assert draft_si.suggest_entry_limit("设" * 1500) == 12
+    assert draft_si.suggest_max_tokens(12) == draft_si.DEFAULT_MAX_TOKENS == 1200
+    # 摘录上限下调（防扩写用未截断摘录校验，强度不受影响）
+    assert draft_si.MAX_EXCERPT_CHARS == 160
+    # 配置上限仍然是硬约束
+    assert draft_si.suggest_entry_limit(doc161, 2) <= 2
+    assert draft_si.suggest_entry_limit("", 12) == 1
 
 
 # ══════════════════════════════════════════════════════════════ v1.5.0：世界书纯模块
@@ -1744,7 +1810,8 @@ def test_api_gallery_list_retag_delete(tmp_path: Path):
     listed = asyncio.run(plugin.api_gallery_list())
     assert listed["ok"] and listed["total"] == 2
     assert all(item["thumb"].startswith("data:image/") for item in listed["images"])
-    assert all(len(item["thumb"]) <= MODULE.WEBUI_THUMB_DATA_URL_LIMIT for item in listed["images"])
+    budget = MODULE.webui_thumb_char_budget(MODULE.WEBUI_GALLERY_PAGE_SIZE)
+    assert all(len(item["thumb"]) <= budget for item in listed["images"])
     target = next(item for item in listed["images"] if item["name"] == "小镜#夏日.png")
 
     retagged = asyncio.run(plugin.api_gallery_retag(image_id=target["id"], tags="女仆,舞台"))
@@ -1761,6 +1828,149 @@ def test_api_gallery_list_retag_delete(tmp_path: Path):
     assert deleted["ok"] and asyncio.run(plugin.api_gallery_list())["total"] == 1
     # 不存在的 id → 可读错误
     assert asyncio.run(plugin.api_gallery_delete(image_id="deadbeef"))["ok"] is False
+
+
+@pytest.mark.skipif(not gallery_si.PIL_AVAILABLE, reason="Pillow 未安装")
+def test_gallery_real_persona_images_always_get_thumbnail(tmp_path: Path):
+    """★ 真机缺陷回归：真实人设图**必须**出缩略图，不能被静默丢弃。
+
+    v1.7.0 之前 ``api_gallery_list`` 用固定 ``WEBUI_THUMB_DATA_URL_LIMIT = 24000``
+    过滤 data URL。那个 24000 来自宿主**声明式**渲染器
+    （``plugin-webui-renderer.tsx::imageSource()``），而本插件三页都是
+    ``mode: custom`` —— ``plugin-custom-page.tsx`` 把结果直接 postMessage，
+    **不经过 imageSource()**。于是限制借用错了对象：
+    实测真实人设图的 512px PNG 缩略图 data URL 长 34 万~45 万字符，
+    100% 被丢 ⇒ 真机每张卡都写「无缩略图」，顶部却显示「缩略图引擎就绪」。
+
+    本用例用 ``_make_illust_image``（高频细节）而不是 8×8 纯色图，
+    否则和旧用例一样完全看不见这个缺陷。
+    """
+    image_dir = tmp_path / "images"
+    for index in range(3):
+        _make_illust_image(image_dir / f"小镜#套装{index}.png", seed=index + 1)
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    asyncio.run(plugin.on_load())
+
+    listed = asyncio.run(plugin.api_gallery_list(page=1))
+    assert listed["ok"] and listed["total"] == 3
+    budget = listed["thumb_char_budget"]
+    for item in listed["images"]:
+        assert item["thumb"], (
+            f"{item['name']} 没有缩略图（{item['thumb_note']}）—— 真机「无缩略图」缺陷回归了"
+        )
+        assert item["thumb"].startswith("data:image/")
+        assert len(item["thumb"]) <= budget, f"{item['name']} 缩略图 {len(item['thumb'])} > 配额 {budget}"
+        assert item["thumb_note"] == ""
+    assert listed["thumb_notes"] == [], f"不该有失败原因：{listed['thumb_notes']}"
+
+    # 整页返回体必须真的进宿主 512 KiB 预算（不是只看单张）
+    payload = len(json.dumps(listed, ensure_ascii=False).encode("utf-8"))
+    assert payload <= MODULE.WEBUI_PAYLOAD_BUDGET_BYTES, f"整页 {payload} 字节超宿主预算"
+
+    # 反向确认：旧口径（磁盘 512px PNG 缩略图直接转 data URL）确实会超预算，
+    # 证明本用例有判别力，而不是"随便什么图都能过"。
+    record = plugin._gallery[0]
+    assert record.thumbnail_path is not None, "磁盘缩略图没生成，反向对照前提不成立"
+    raw = imageio_si.read_image_file(record.thumbnail_path)
+    assert raw is not None
+    old_url = f"data:{imageio_si.mime_type(raw[0])};base64,{raw[1]}"
+    assert len(old_url) > 24000, (
+        f"磁盘缩略图 data URL 只有 {len(old_url)} 字符 —— 测试图不够真实，用例失去判别力"
+    )
+
+
+@pytest.mark.skipif(not gallery_si.PIL_AVAILABLE, reason="Pillow 未安装")
+def test_gallery_full_page_of_persona_images_fits_host_budget(tmp_path: Path):
+    """满页 12 张真实人设图：单张配额之和 + 元数据必须仍在 512 KiB 内。
+
+    单张过了不代表整页过了 —— 这是「按预算均分」这套算法的正确性守卫。
+    """
+    image_dir = tmp_path / "images"
+    for index in range(MODULE.WEBUI_GALLERY_PAGE_SIZE):
+        _make_illust_image(image_dir / f"立绘{index:02d}#默认.png", seed=index + 1, size=(768, 1152))
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    asyncio.run(plugin.on_load())
+
+    listed = asyncio.run(plugin.api_gallery_list(page=1))
+    assert listed["ok"] and len(listed["images"]) == MODULE.WEBUI_GALLERY_PAGE_SIZE
+    assert all(item["thumb"] for item in listed["images"]), \
+        f"满页里有图没出缩略图：{[i['name'] for i in listed['images'] if not i['thumb']]}"
+    payload = len(json.dumps(listed, ensure_ascii=False).encode("utf-8"))
+    assert payload <= MODULE.WEBUI_PAYLOAD_BUDGET_BYTES, f"满页 {payload} 字节超 512 KiB"
+    # 留够余量：贴着上限跑等于下次加个字段就 502
+    assert payload <= MODULE.WEBUI_PAYLOAD_BUDGET_BYTES * 0.85, \
+        f"满页 {payload} 字节太贴上限（>85%），没有加字段的余量"
+
+
+@pytest.mark.skipif(not gallery_si.PIL_AVAILABLE, reason="Pillow 未安装")
+def test_gallery_thumbnail_failure_is_reported_not_silent(tmp_path: Path):
+    """缩略图失败必须**说出原因**，不能只留一个空 thumb。
+
+    真机上「无缩略图」四个字不足以定位问题：缺 Pillow / 读不到原图 /
+    解码失败 / 压到最低档仍超限，修法完全不同。
+    """
+    image_dir = tmp_path / "images"
+    _make_illust_image(image_dir / "小镜#默认.png", seed=7, size=(512, 768))
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    asyncio.run(plugin.on_load())
+
+    # 把配额压到连最低档都装不下 → 必须给出可读原因
+    listed = asyncio.run(plugin.api_gallery_list(page=1))
+    assert listed["ok"] and listed["images"][0]["thumb"], "前提不成立：正常配额下应当出图"
+
+    tiny_budget = 300
+    url, note = imageio_si.webui_thumbnail_data_url(
+        plugin._gallery[0].path.read_bytes(), tiny_budget
+    )
+    assert url == "" and note, "超限却没给原因 ⇒ 又回到静默丢弃"
+    assert "预算" in note, f"原因不可操作：{note!r}"
+
+    # 解码失败也要报出来
+    url, note = imageio_si.webui_thumbnail_data_url(b"this is not an image", 20000)
+    assert url == "" and "解码失败" in note, f"坏图原因缺失：{note!r}"
+
+    # Pillow 缺失路径（monkeypatch，不依赖真机环境）
+    original = imageio_si.PIL_AVAILABLE
+    try:
+        imageio_si.PIL_AVAILABLE = False
+        url, note = imageio_si.webui_thumbnail_data_url(b"whatever", 20000)
+        assert url == "" and "Pillow" in note
+    finally:
+        imageio_si.PIL_AVAILABLE = original
+
+
+@pytest.mark.skipif(not gallery_si.PIL_AVAILABLE, reason="Pillow 未安装")
+def test_gallery_thumbnail_cache_is_bounded_and_invalidated(tmp_path: Path):
+    """缩略图缓存：有界、按 mtime 失效、卸载/换目录清空（纯内存不写盘）。"""
+    image_dir = tmp_path / "images"
+    for index in range(4):
+        _make_illust_image(image_dir / f"图{index}.png", seed=index + 1, size=(384, 576))
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    asyncio.run(plugin.on_load())
+
+    asyncio.run(plugin.api_gallery_list(page=1))
+    assert len(plugin._thumb_cache) == 4, f"首次应缓存 4 张：{len(plugin._thumb_cache)}"
+    before = dict(plugin._thumb_cache)
+    asyncio.run(plugin.api_gallery_list(page=1))
+    assert dict(plugin._thumb_cache) == before, "二次翻页应命中缓存，不该重编码"
+
+    # 上限：缓存条数不得超过声明值
+    assert len(plugin._thumb_cache) <= MODULE.WEBUI_THUMB_CACHE_ENTRIES
+
+    # mtime 变了必须失效（换图后不能拿旧缩略图）
+    target = image_dir / "图0.png"
+    stat = target.stat()
+    import os
+
+    os.utime(target, (stat.st_atime, stat.st_mtime + 10))
+    asyncio.run(plugin.api_gallery_list(page=1))
+    keys = [key for key in plugin._thumb_cache if key[1] != stat.st_mtime]
+    assert keys, "改图后缓存没失效"
+
+    # 零新增写盘：缓存只在内存
+    assert not list((tmp_path / "data").rglob("*thumb_cache*"))
+    asyncio.run(plugin.on_unload())
+    assert len(plugin._thumb_cache) == 0, "卸载没清缩略图缓存"
 
 
 def test_api_gallery_retag_rejects_illegal_tags(tmp_path: Path):
