@@ -78,14 +78,16 @@ class FakePaths:
 
 
 class FakeHost:
-    """模拟 Host：send.* 捕获、config.get 返回 bot.qq_account、llm/message 可配置。"""
+    """模拟 Host：send.* 捕获、config.get 返回 bot.qq_account。
 
-    def __init__(self, qq_account: str = "123456789", llm_response: str = "", recent_messages: Optional[list] = None) -> None:
+    v1.4.0：插件零 LLM 依赖，FakeHost 不再提供 llm/message 桩——
+    若插件误调这两类能力会落到兜底分支并被「零 LLM 调用」断言抓住。
+    """
+
+    def __init__(self, qq_account: str = "123456789") -> None:
         self.root = Path(tempfile.mkdtemp(prefix="self-identity-fake-"))
         self.paths = FakePaths(self.root)
         self.qq_account = qq_account
-        self.llm_response = llm_response
-        self.recent_messages = recent_messages or []
         self.calls: List[tuple] = []
 
     async def rpc_call(self, method: str, plugin_id: str = "", payload: Optional[dict] = None, **kw: Any) -> Any:
@@ -97,10 +99,6 @@ class FakeHost:
             if str(args.get("key") or "") == "bot.qq_account":
                 return {"success": True, "value": self.qq_account}
             return {"success": True, "value": None}
-        if capability == "llm.generate":
-            return {"success": True, "response": self.llm_response, "model": "fake-vlm"}
-        if capability == "message.get_recent":
-            return {"success": True, "messages": self.recent_messages}
         if capability.startswith("send."):
             return True
         return {"success": True, "result": None}
@@ -126,7 +124,8 @@ def default_config(module: types.ModuleType, tmp_root: Path) -> Dict[str, Any]:
             "image_dir": str(tmp_root / "images"),
             "thumbnail_dir": str(tmp_root / "thumbs"),
         },
-        "profile": {"name": "小镜", "appearance": "浅蓝长发，金黄色瞳孔", "personality": "活泼温柔又敬业"},
+        "profile": {"name": "小镜", "appearance": "浅蓝长发，金黄色瞳孔", "personality": "活泼温柔又敬业",
+                    "self_character": "小镜"},
         "infos": [
             {"title": "名字", "keywords": ["名字", "称呼"], "full_information": "大家叫我小镜"},
             {"title": "喜欢的食物", "keywords": ["食物", "喜好"], "full_information": "喜欢草莓蛋糕"},
@@ -141,7 +140,7 @@ _MIN_PNG = base64.b64decode(
 
 
 def seed_png_bytes() -> bytes:
-    """最小合法 PNG 字节（VisionOutput/比对用例用）。"""
+    """最小合法 PNG 字节（图库兜底用）。"""
     return _MIN_PNG
 
 
@@ -236,37 +235,28 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.verify_self_claim(claim="我叫雪见")
     check("verify_self_claim 名字冲突", result.get("state") == "冲突", str(result)[:160])
 
-    # ---- Tool：compare_with_self_image（v1.1.0，VLM 打桩）
-    host.llm_response = (
-        '{"same_person": true, "verdict": "符合", "confidence": 0.77, '
-        '"similarities": ["浅蓝长发", "发型一致"], "differences": ["服装不同"]}'
-    )
+    # ---- Tool：compare_with_self_image（v1.4.0 迁移指引壳，零 LLM 调用）
     png_b64 = base64.b64encode(seed_png_bytes()).decode()
     result = await plugin.compare_with_self_image(image_base64=png_b64, image_index=1)
-    check("compare_with_self_image 成功", result.get("success") and result.get("verdict") == "符合", str(result)[:180])
-    check("compare 返回依据", "发型一致" in str(result.get("similarities")), str(result.get("similarities")))
-    check("compare 传了 task_name", any(
-        args.get("task_name") == "vlm" for args in host.calls_of("llm.generate")
-    ), str(host.calls_of("llm.generate"))[:160])
-    check("compare 运行期抬升 max_tokens", all(
-        int(args.get("max_tokens") or 0) >= module.compare_si.VISION_MAX_TOKENS_FLOOR
-        for args in host.calls_of("llm.generate")
-    ))
-    host.llm_response = "这张图挺好看的"
-    result = await plugin.compare_with_self_image(image_base64=png_b64, image_index=1)
-    check("compare 跑偏输出报错可读", not result.get("success") and "JSON" in result.get("content", ""), str(result)[:160])
+    check("compare 壳返回迁移说明", result.get("migrated") is True and not result.get("success"), str(result)[:180])
+    check("compare 壳指向替代工具", result.get("replacement_tool") == "recognize_character_image", str(result)[:160])
+    check("compare 壳带 self_character 指引", "小镜" in result.get("content", ""), str(result.get("content"))[:160])
+    check("全程零 llm.generate 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
+    check("全程零 message.get_recent 调用", host.calls_of("message.get_recent") == [], str(host.calls_of("message.get_recent"))[:160])
 
     # ---- Command：四条命令（带 stream_id → 拦截级别 2 + send.text 已捕获）
     ok, text, level = await plugin.cmd_persona_status(stream_id="fake-stream")
     check("/人设状态 拦截级别=2", ok and level == 2, f"ok={ok} level={level}")
     check("/人设状态 文本完整", "档案条目" in text and "人设图库" in text, text[:160])
     check("/人设状态 报被动模式", "运行模式：被动" in text, text[:200])
+    check("/人设状态 报联动对象", "图像判定：联动角色识别插件" in text and "小镜" in text, text[-260:])
     ok, text, level = await plugin.cmd_persona_refresh(stream_id="fake-stream")
     check("/人设刷新 成功", ok and "已刷新" in text and level == 2, text[:160])
     ok, text, level = await plugin.cmd_persona_gallery(stream_id="fake-stream")
     check("/人设图库 清单", ok and "persona_0.png" in text and level == 2, text[:200])
     ok, text, level = await plugin.cmd_persona_card(stream_id="fake-stream")
     check("/人设卡片 输出可粘贴卡片", ok and "我是小镜" in text and "behavior_style" in text and level == 2, text[:200])
+    check("/人设卡片 附识别指引", "图像身份判定" in text and "recognize_character_image" in text, text[-260:])
     check("send.text 已捕获 4 次", len(host.sent_texts) == 4, f"实际 {len(host.sent_texts)}")
     # 无 stream_id：放行不拦截
     ok, _text, level = await plugin.cmd_persona_status()

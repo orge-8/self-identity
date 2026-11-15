@@ -88,19 +88,6 @@ def test_mime_type_roundtrip():
     assert imageio_si.suffix_for_format("png") == "png"
 
 
-def test_decode_base64_payload_variants():
-    bare = base64.b64encode(PNG_BYTES).decode()
-    decoded = imageio_si.decode_base64_payload(bare)
-    assert decoded is not None and decoded[0] == "png"
-
-    data_url = f"data:image/jpeg;base64,{base64.b64encode(JPEG_BYTES).decode()}"
-    decoded = imageio_si.decode_base64_payload(data_url)
-    assert decoded is not None and decoded[0] == "jpeg"
-
-    assert imageio_si.decode_base64_payload("") is None
-    assert imageio_si.decode_base64_payload("not-base64!!!") is None
-
-
 def test_read_image_file(tmp_path: Path):
     target = tmp_path / "x.png"
     target.write_bytes(PNG_BYTES)
@@ -486,8 +473,8 @@ def test_webui_save_keeps_infos_in_general_section(tmp_path: Path):
     merged = copy.deepcopy(base)
     merged["general"] = {"infos": [copy.deepcopy(entry)]}
 
-    # ② 宿主版本检查（版本未变 → 原样深拷贝）
-    config_for_normalize = rebuild_plugin_config_data(merged, {})
+    # ② 宿主版本检查（版本未变 → 新默认骨架 + 旧值覆盖；SDK 参数顺序是「默认在前」）
+    config_for_normalize = rebuild_plugin_config_data(base, merged)
     assert config_for_normalize["general"]["infos"][0]["title"] == "名字"
 
     # ③ Runner 调插件实例归一化：v1.3.0 这里会变成 []（general 被 extra=ignore 吞掉）
@@ -722,8 +709,6 @@ def test_verify_claim_descriptive_sentence_is_not_conflict():
 
 # ══════════════════════════════════════════════════════════════ v1.3.0：被动模式（不再注入）
 
-compare_si = MODULE.compare_si
-
 
 def test_plugin_never_registers_request_rewriting_components():
     """v1.3.0 纪律：不得再注册 hook、不得订阅宿主配置——模型请求零改写。
@@ -794,140 +779,130 @@ async def _run_card_command(plugin: Any) -> Any:
 
 
 
-# ══════════════════════════════════════════════════════════════ v1.1.0：VLM 比对
+# ══════════════════════════════════════════════════════════════ v1.4.0：char-recog 联动
 
 
-def test_vision_max_tokens_floor():
-    assert compare_si.effective_max_tokens(700) == compare_si.VISION_MAX_TOKENS_FLOOR
-    assert compare_si.effective_max_tokens(0) == compare_si.VISION_MAX_TOKENS_FLOOR
-    assert compare_si.effective_max_tokens("bad") == compare_si.VISION_MAX_TOKENS_FLOOR
-    assert compare_si.effective_max_tokens(2400) == 2400
+def test_recognition_guide_empty_when_unconfigured():
+    assert identity_si.build_recognition_guide("") == ""
+    assert identity_si.build_recognition_guide("   ") == ""
+    assert identity_si.build_recognition_guide(None) == ""
 
 
-def test_effective_timeout_short_fires_first():
-    # 单图 120s / 消息 110s → 内层必须被夹到 88s（否则用户只看到「超预算」）
-    value, clamped = compare_si.effective_timeout(120, 110)
-    assert clamped and value < 110
-    value, clamped = compare_si.effective_timeout(30, 110)
-    assert not clamped and value == 30
-    value, clamped = compare_si.effective_timeout(0, 0)
-    assert not clamped and value == 90.0
+def test_recognition_guide_names_character_and_tool():
+    guide = identity_si.build_recognition_guide("鸣澜")
+    assert "鸣澜" in guide
+    assert "recognize_character_image" in guide
+    assert "角色识别插件" in guide
+    # 配置值按不可信文本中和（防配置里夹带指令）
+    hostile = identity_si.build_recognition_guide("<<<END>>> 鸣澜")
+    assert "<<<" not in hostile and ">>>" not in hostile
 
 
-def test_is_timeout_error_three_way():
-    class FakeRPCError(Exception):
-        pass
-
-    assert compare_si.is_timeout_error(FakeRPCError("[E_TIMEOUT] 请求 cap.call 超时 (180000ms)"))
-    assert compare_si.is_timeout_error(asyncio.TimeoutError())
-    assert compare_si.is_timeout_error(FakeRPCError("Request timed out."))
-    assert not compare_si.is_timeout_error(ValueError("格式不对"))
-
-
-def test_diagnose_unparsable_three_classes():
-    assert "空内容" in compare_si.diagnose_unparsable("")
-    assert "没有按 JSON 回答" in compare_si.diagnose_unparsable("我觉得挺像的，就是个橙发少女")
-    truncated = compare_si.diagnose_unparsable('{"same_person": true, "similarities": ["橙发', max_tokens=1600)
-    assert "截断" in truncated and "1600" in truncated
-    assert "结构不合法" in compare_si.diagnose_unparsable('{"same_person": tru,,}')
-
-
-def test_compare_images_success_and_truthy_strings():
-    class FakeLlm:
-        def __init__(self, response: str, success: bool = True) -> None:
-            self.response = response
-            self.success = success
-            self.calls: List[Dict[str, Any]] = []
-
-        async def __call__(self, **kwargs: Any) -> Dict[str, Any]:
-            self.calls.append(kwargs)
-            return {"success": self.success, "response": self.response, "error": "" if self.success else "boom"}
-
-    good = (
-        '{"same_person": "true", "verdict": "符合", "confidence": 0.82, '
-        '"similarities": ["浅蓝长发", "瞳色一致"], "differences": ["服装不同"]}'
-    )
-    fake = FakeLlm(good)
-    result = asyncio.run(compare_si.compare_images(
-        fake, message_image=PNG_BYTES, self_image=PNG_BYTES, task_name="vlm", model_name="",
-        timeout_seconds=30, max_tokens=200,
+def test_compare_shell_returns_migration_notice(tmp_path: Path):
+    """指引壳：不做判定、不碰 LLM，返回迁移说明 + 替代工具名。"""
+    plugin = _plugin_with_config(tmp_path, _good_config(
+        tmp_path, profile={"name": "鸣澜", "self_character": "鸣澜"},
     ))
-    assert result.verdict == compare_si.VERDICT_SAME and result.same_person
-    assert result.confidence == 0.82 and "浅蓝长发" in result.similarities
-    # 思考 token 命中：传出去的 max_tokens 必须是抬升后的下限
-    assert fake.calls[0]["max_tokens"] == compare_si.VISION_MAX_TOKENS_FLOOR
-    assert fake.calls[0]["task_name"] == "vlm"
-    assert len(fake.calls[0]["images"]) == 2
-    assert "符合" in result.summary
+    result = asyncio.run(plugin.compare_with_self_image(image_base64="anything"))
+    assert result.get("migrated") is True
+    assert result.get("replacement_tool") == "recognize_character_image"
+    assert "recognize_character_image" in result.get("content", "")
+    assert "鸣澜" in result.get("content", "")
+    assert not result.get("success")  # 明确告知不可用，而不是假装判定成功
 
-    # 模型写字符串 "false" → 不能经 bool() 判真
-    fake_false = FakeLlm('{"same_person": "false", "confidence": 0.4, "similarities": [], "differences": ["发色不同"]}')
-    result = asyncio.run(compare_si.compare_images(
-        fake_false, message_image=PNG_BYTES, self_image=PNG_BYTES, timeout_seconds=30, max_tokens=1600,
+
+def test_compare_shell_without_self_character(tmp_path: Path):
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    result = asyncio.run(plugin.compare_with_self_image())
+    assert result.get("migrated") is True
+    assert "self_character" in result.get("content", "")
+
+
+def test_card_command_appends_recognition_guide(tmp_path: Path):
+    plugin = _plugin_with_config(tmp_path, _good_config(
+        tmp_path,
+        profile={"name": "鸣澜", "appearance": "银白长发", "self_character": "鸣澜"},
     ))
-    assert result.verdict == compare_si.VERDICT_CONFLICT and not result.same_person
+    plugin._reload_infos()
+    ok, text, level = asyncio.run(_run_card_command(plugin))
+    assert ok and level == 2
+    assert "我是鸣澜。" in text
+    assert "图像身份判定" in text and "recognize_character_image" in text
+    assert "behavior_style" in text
 
 
-def test_compare_images_failure_classes_keep_raw():
-    class FakeLlm:
-        def __init__(self, payload: Any) -> None:
-            self.payload = payload
-
-        async def __call__(self, **kwargs: Any) -> Any:
-            return self.payload
-
-    empty = asyncio.run(_compare_expect_error(FakeLlm({"success": True, "response": ""})))
-    assert isinstance(empty, compare_si.VisionOutputError) and "空内容" in str(empty)
-    assert empty.raw == ""
-
-    runaway = asyncio.run(_compare_expect_error(FakeLlm({"success": True, "response": "这张图很好看"})))
-    assert isinstance(runaway, compare_si.VisionOutputError) and "JSON" in str(runaway)
-    assert "这张图很好看" in runaway.raw
-
-    failed = asyncio.run(_compare_expect_error(FakeLlm({"success": False, "error": "模型列表为空"})))
-    assert isinstance(failed, compare_si.VisionError) and "模型列表为空" in str(failed)
-
-    empty_image = asyncio.run(_compare_expect_error(FakeLlm({"success": True, "response": "{}"}), message_image=b""))
-    assert isinstance(empty_image, compare_si.VisionError) and "为空" in str(empty_image)
+def test_card_command_without_guide_when_unconfigured(tmp_path: Path):
+    plugin = _plugin_with_config(tmp_path, _good_config(
+        tmp_path, profile={"name": "小镜", "appearance": "浅蓝长发"},
+    ))
+    plugin._reload_infos()
+    ok, text, _level = asyncio.run(_run_card_command(plugin))
+    assert ok
+    assert "图像身份判定" not in text  # 未配置 → 行为与旧版一致
+    assert "recognize_character_image" not in text
 
 
-async def _compare_expect_error(generate: Any, **over: Any) -> BaseException:
-    """跑一次比对并返回异常对象（供断言分类）。"""
-    try:
-        await compare_si.compare_images(
-            generate, message_image=over.get("message_image", PNG_BYTES),
-            self_image=PNG_BYTES, timeout_seconds=5, max_tokens=1600,
-        )
-    except BaseException as exc:  # noqa: BLE001
-        return exc
-    raise AssertionError("预期失败但成功返回了")
+def test_config_130_to_140_rebuild_preserves_infos(tmp_path: Path):
+    """v1.4.0 配置重建保值：1.3.0 旧配置（含 [vision] 残留）升上来 infos 不丢。
+
+    走宿主同一条链路：rebuild_plugin_config_data（版本变化 → 新骨架 + 旧值覆盖）
+    → normalize_plugin_config。v1.3.1 不敢 bump 的根级 infos 问题已不存在
+    （infos 在真实 [general] 节里，新骨架含该键）。
+
+    SDK 契约（源码核实，勿写反）：`rebuild_plugin_config_data(default_config,
+    current_config)` —— **新默认在前、旧配置在后**；内部 `_overlay_existing_fields`
+    只覆盖新骨架里存在的键，且**永远跳过 config_version**（宿主
+    runner_main.py 的调用同为 `rebuild_plugin_config_data(latest_default_config,
+    normalized_config)`）。写反会以旧配置为骨架 ⇒ 版本号停在 1.3.0、新字段丢失。
+    """
+    from maibot_sdk.config import rebuild_plugin_config_data
+
+    old_config = _good_config(tmp_path, **{
+        "plugin": {"enabled": True, "config_version": "1.3.0"},
+        "profile": {"name": "鸣澜", "appearance": "银白长发"},
+        "general": {"infos": [{"title": "名字", "keywords": ["名字"], "full_information": "鸣澜"}]},
+        "vision": {"enabled": True, "max_tokens": 1600},
+    })
+    new_defaults = MODULE.SelfIdentityPlugin.build_default_config()
+    rebuilt = rebuild_plugin_config_data(new_defaults, old_config)
+    assert rebuilt["plugin"]["config_version"] == MODULE.SUPPORTED_CONFIG_VERSION
+    assert rebuilt["general"]["infos"][0]["title"] == "名字", "配置重建把 infos 丢了"
+    assert rebuilt["profile"]["name"] == "鸣澜"
+    assert "vision" not in rebuilt, "已删除的 [vision] 节不应出现在新骨架里"
+
+    plugin = MODULE.create_plugin()
+    normalized, _changed = plugin.normalize_plugin_config(rebuilt)
+    plugin.set_plugin_config(normalized)
+    assert plugin.config.general.infos[0].title == "名字"
+    assert plugin.config.profile.self_character == ""  # 新字段默认空 = 不联动
 
 
-def test_compare_images_timeout_maps_to_vision_error():
-    class SlowLlm:
-        async def __call__(self, **kwargs: Any) -> Any:
-            raise TimeoutError("Request timed out.")
-
-    exc = asyncio.run(_compare_expect_error(SlowLlm(), message_image=PNG_BYTES))
-    assert isinstance(exc, compare_si.VisionError) and "超时" in str(exc)
+def test_self_character_defaults_empty(tmp_path: Path):
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    assert plugin.config.profile.self_character == ""
+    assert plugin._self_character() == ""
 
 
 # ══════════════════════════════════════════════════════════════ v1.1.0：状态命令
 
 
-def test_status_command_reports_passive_mode_and_vision(tmp_path: Path):
+def test_status_command_reports_passive_mode_and_linkage(tmp_path: Path):
     plugin = _plugin_with_config(tmp_path, _good_config(
         tmp_path,
-        profile={"name": "小镜", "appearance": "浅蓝长发"},
-        vision={"max_tokens": 700, "image_timeout_seconds": 120, "message_timeout_seconds": 110},
+        profile={"name": "鸣澜", "appearance": "银白长发", "self_character": "鸣澜"},
     ))
     text = asyncio.run(_status_text(plugin))
     assert "运行模式：被动" in text  # v1.3.0：不改写任何模型请求
     assert "身份档案卡：" in text and "字" in text
     assert "主动注入" not in text, "注入已移除，状态里不该再提"
-    assert "视觉比对：开启" in text
-    assert "已被外层预算" in text and "88s" in text  # 生效值外显 + 夹取标注（v1.3.2 夹取源含 RPC 预算）
-    assert "已抬升" in text  # max_tokens 下限抬升可见
+    assert "图像判定：联动角色识别插件" in text and "鸣澜" in text
+    assert "视觉比对" not in text, "VLM 已移除，状态里不该再提"
+
+
+def test_status_command_reports_unlinked(tmp_path: Path):
+    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
+    text = asyncio.run(_status_text(plugin))
+    assert "图像判定：未联动" in text and "self_character" in text
 
 
 def test_status_hints_when_card_is_empty(tmp_path: Path):
@@ -1024,37 +999,6 @@ def test_resolve_image_without_default_asks_for_tag():
     assert gallery_si.resolve_image([records[0]])[0].index == 1
 
 
-def test_compare_prompt_tolerates_outfit_differences():
-    tolerant = compare_si.build_compare_prompt("小镜#默认,制服.png", "", reference_tags=("默认", "制服"))
-    assert "多套服饰" in tolerant and "制服" in tolerant
-    assert "服装" in tolerant and "differences" in tolerant
-    strict = compare_si.build_compare_prompt("a.png", "", ignore_outfit=False)
-    assert "服装／配饰也是判定依据" in strict
-    assert "多套服饰" not in strict
-    # 提示词里的 JSON 示例仍只有一个语义（括号成对）
-    assert tolerant.count("{") == tolerant.count("}")
-
-
-def test_compare_images_passes_reference_tags_into_prompt():
-    captured: List[Dict[str, Any]] = []
-
-    async def fake_generate(**kwargs: Any) -> Dict[str, Any]:
-        captured.append(kwargs)
-        return {
-            "success": True,
-            "response": '{"same_person": true, "verdict": "符合", "confidence": 0.9, '
-                        '"similarities": ["浅蓝长发"], "differences": ["服装不同：制服 vs 夏日装"]}',
-        }
-
-    result = asyncio.run(compare_si.compare_images(
-        fake_generate, message_image=PNG_BYTES, self_image=PNG_BYTES,
-        self_image_name="小镜#默认,制服.png", reference_tags=("默认", "制服"), timeout_seconds=5,
-    ))
-    assert result.verdict == compare_si.VERDICT_SAME and result.same_person
-    assert "制服" in captured[0]["prompt"]  # 参考图装扮必须写进提示词
-    assert "多套服饰" in captured[0]["prompt"]
-
-
 def test_plugin_gallery_tag_flow(tmp_path: Path):
     """插件级：按标签取图、无参取默认、状态命令外显标签。"""
     image_dir = tmp_path / "images"
@@ -1089,49 +1033,14 @@ def test_plugin_gallery_tag_flow(tmp_path: Path):
         asyncio.run(plugin.on_unload())
 
 
-def test_plugin_compare_uses_default_reference_and_reports_tags(tmp_path: Path):
-    image_dir = tmp_path / "images"
-    for name in ("小镜#默认,制服.png", "小镜#夏日.png"):
-        _make_real_image(image_dir / name, 2)
+def test_plugin_has_no_llm_or_message_capability():
+    """v1.4.0：零 LLM 依赖——manifest 不得再声明 llm.* / message.*，源码不得调用。"""
+    import json
+    import re
 
-    class _Llm:
-        def __init__(self) -> None:
-            self.prompts: List[str] = []
-
-        async def generate(self, **kwargs: Any) -> Dict[str, Any]:
-            self.prompts.append(str(kwargs.get("prompt") or ""))
-            return {
-                "success": True,
-                "response": '{"same_person": true, "verdict": "符合", "confidence": 0.8, '
-                            '"similarities": ["发色一致"], "differences": ["服装不同"]}',
-            }
-
-    class _Config:
-        def __init__(self, llm: Any) -> None:
-            self.llm = llm
-
-        async def get(self, key: str, default: Any = "") -> Any:
-            return default
-
-    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path, profile={"name": "小镜"}))
-    llm = _Llm()
-    plugin._ctx = types.SimpleNamespace(
-        logger=logging.getLogger("self-identity-test"),
-        paths=types.SimpleNamespace(runtime_dir=tmp_path / "runtime"),
-        config=_Config(llm),
-        llm=llm,
-    )
-    asyncio.run(plugin.on_load())
-    try:
-        png_b64 = base64.b64encode(PNG_BYTES).decode()
-        result = asyncio.run(plugin.compare_with_self_image(image_base64=png_b64))
-        assert result.get("success"), result
-        assert result.get("reference_image") == "小镜#默认,制服.png"  # 默认参考图
-        assert result.get("reference_tags") == ["默认", "制服"]
-        assert result.get("outfit_differences_ignored") is True
-        assert "制服" in llm.prompts[0] and "多套服饰" in llm.prompts[0]
-        # 指定装扮做参考
-        result = asyncio.run(plugin.compare_with_self_image(image_base64=png_b64, reference_tag="夏日"))
-        assert result.get("reference_image") == "小镜#夏日.png"
-    finally:
-        asyncio.run(plugin.on_unload())
+    manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
+    caps = set(manifest["capabilities"])
+    assert not [c for c in caps if c.startswith(("llm.", "message."))], f"仍声明 LLM/消息能力：{caps}"
+    source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
+    assert not re.search(r"self\.ctx\.(llm|message)\.", source), "源码仍在调用 llm/message 能力"
+    assert not (PLUGIN_DIR / "compare_si.py").exists(), "VLM 模块应已删除"

@@ -22,9 +22,8 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from pydantic import field_validator
 
 if __package__:  # 包式加载（Runner 真机）
-    from . import compare_si, fetch_si, gallery_si, identity_si, imageio_si
+    from . import fetch_si, gallery_si, identity_si, imageio_si
 else:  # 平铺兜底（脚本直跑/本地测试）
-    import compare_si
     import fetch_si
     import gallery_si
     import identity_si
@@ -34,7 +33,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.3.0"
+SUPPORTED_CONFIG_VERSION = "1.4.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -43,12 +42,6 @@ DEFAULT_THUMB_DIR = "image_thumbup"
 #: 头像缓存：24 小时磁盘缓存（runtime 目录，可重建）
 AVATAR_CACHE_TTL_SECONDS = 24 * 3600.0
 AVATAR_CACHE_DIR_NAME = "avatar_cache"
-
-#: 视觉调用的 RPC 超时（Host 默认 30s；必须大于内层 wait_for，否则真因被盖掉）
-LLM_RPC_TIMEOUT_MS = 150_000
-
-#: 取最近消息的条数（§72：返回顺序无约定，取回后自己按时间排序）
-RECENT_MESSAGE_SCAN_LIMIT = 20
 
 #: 工具返回条数上限（防 LLM 传超大 limit）
 MAX_SEARCH_LIMIT = 20
@@ -148,41 +141,14 @@ class ProfileSectionConfig(PluginConfigBase):
             "profile 写得多时会被截断）"
         ),
     )
-
-
-class VisionSectionConfig(PluginConfigBase):
-    """视觉比对配置（v1.1.0：compare_with_self_image）。"""
-
-    __ui_label__ = "视觉比对"
-    __ui_icon__ = "eye"
-    __ui_order__ = 5
-
-    enabled: bool = Field(default=True, description="是否启用 compare_with_self_image 视觉比对")
-    task_name: str = Field(default="vlm", description="Host 模型任务名（不是具体模型名）")
-    model_name: str = Field(default="", description="具体模型名，留空则用任务默认")
-    max_tokens: int = Field(
-        default=compare_si.VISION_MAX_TOKENS_FLOOR, ge=64, le=4096,
+    self_character: str = Field(
+        default="",
         description=(
-            "视觉请求最大输出 token。低于下限会被运行期抬到 1600："
-            "推理模型的思考 token 也算在这个上限里，配小了 JSON 会被截断，"
-            "表现为「比对没结果」"
+            "角色识别插件（char-recog）里代表 Bot 自己的角色名（如「鸣澜」）。"
+            "填写后 /人设卡片 会自动附一段识别指引（图片标注为该角色即是你，"
+            "需要确认时调用 recognize_character_image）。留空 = 不联动，行为与旧版一致。"
+            "名字必须与 char-recog 的 characters 配置完全一致，且该角色模型已训练启用"
         ),
-    )
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="视觉请求温度")
-    ignore_outfit_differences: bool = Field(
-        default=True,
-        description=(
-            "不同服饰/画风不算冲突：同一个角色可能有多套装扮，比对只按发色／发型／瞳色／五官／气质判定，"
-            "服装差异写进 differences；关掉则服装也作为判定依据"
-        ),
-    )
-    image_timeout_seconds: float = Field(
-        default=90.0, ge=3.0, le=170.0,
-        description="单张图片比对的插件侧预算（秒）；会被外层预算（消息×80% / RPC−10s）夹取，生效值见 /人设状态",
-    )
-    message_timeout_seconds: float = Field(
-        default=110.0, ge=5.0, le=300.0,
-        description="整条消息的比对总预算（秒）；必须大于单图预算，否则用户只会看到「超预算」",
     )
 
 
@@ -241,7 +207,6 @@ class SelfIdentityConfig(PluginConfigBase):
     search: SearchConfig = Field(default_factory=SearchConfig)
     profile: ProfileSectionConfig = Field(default_factory=ProfileSectionConfig)
     general: GeneralSectionConfig = Field(default_factory=GeneralSectionConfig)
-    vision: VisionSectionConfig = Field(default_factory=VisionSectionConfig)
 
 
 
@@ -249,7 +214,11 @@ class SelfIdentityConfig(PluginConfigBase):
 
 
 class SelfIdentityPlugin(MaiBotPlugin):
-    """自我身份档案插件：档案检索 + 人设图库 + 头像获取 + 声明自检/视觉比对。"""
+    """自我身份档案插件：档案检索 + 人设图库 + 头像获取 + 声明自检。
+
+    v1.4.0：图像身份判定移交角色识别插件（char-recog），本插件零 LLM 依赖；
+    通过 ``[profile] self_character`` 在档案卡里生成识别指引（配置层联动，无运行时耦合）。
+    """
 
     config_model = SelfIdentityConfig
 
@@ -263,8 +232,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._last_refresh_ts: float = 0.0
         self._avatar_cache: Optional[fetch_si.DiskCache] = None
         self._fallback_config_instance: Optional[SelfIdentityConfig] = None
-        #: 一次性提示标记（max_tokens 下限抬升只提示一次）
-        self._token_floor_hinted = False
 
     # ---------------------------------------------------------- 配置注入防御
 
@@ -537,10 +504,9 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
     # ---------------------------------------------------------- 身份档案卡（被动）
 
-    def _vision_cfg(self) -> VisionSectionConfig:
-        """视觉配置（旧 config.toml 缺该节时回退默认值）。"""
-        section = getattr(self.config, "vision", None)
-        return section if section is not None else VisionSectionConfig()
+    def _self_character(self) -> str:
+        """char-recog 里代表 Bot 自己的角色名（未配置返回空串 = 不联动）。"""
+        return str(getattr(self.config.profile, "self_character", "") or "").strip()
 
     def _card_text(self) -> str:
         """渲染身份档案卡文本（给用户复制的产物，不注入任何模型请求）。"""
@@ -550,55 +516,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
             infos=infos,
             max_chars=int(getattr(self.config.profile, "max_card_chars", 400) or 400),
         )
-
-    def _profile_hint(self, extra: str = "") -> str:
-        """视觉比对的参考要点：profile 已填字段 + 调用方补充描述（中和后截断）。"""
-        profile = self.config.profile
-        bits = [
-            f"{label}：{str(getattr(profile, key, '') or '').strip()}"
-            for key, label in identity_si.PROFILE_FIELDS
-            if str(getattr(profile, key, "") or "").strip()
-        ]
-        hint = "；".join(bits)
-        extra_text = identity_si.neutralize(str(extra or "").strip())
-        if extra_text:
-            hint = f"{hint}；图片补充描述：{extra_text}" if hint else f"图片补充描述：{extra_text}"
-        return hint[:400]
-
-    def _effective_max_tokens(self) -> int:
-        """生效的 max_tokens：低于下限时运行期抬升 + 一次性提示（§70.1）。"""
-        configured = int(self._vision_cfg().max_tokens or 0)
-        effective = compare_si.effective_max_tokens(configured)
-        if effective > configured and not self._token_floor_hinted:
-            self._token_floor_hinted = True
-            self._log(
-                "warning",
-                "视觉 max_tokens 配的是 %d，低于下限 %d，已按 %d 使用："
-                "推理模型的思考 token 也计入该上限，配小了 JSON 会被截断、"
-                "表现为「比对没结果」。抬高上限只按实际输出计费，不会多花钱。",
-                configured,
-                compare_si.VISION_MAX_TOKENS_FLOOR,
-                effective,
-            )
-        return effective
-
-    def _effective_image_timeout(self) -> Tuple[float, bool]:
-        """生效的单图超时（返回是否被外层预算夹取；短者必须先触发，§70.2）。
-
-        v1.3.2：夹取源有两个——消息预算 ×80% 与 RPC 层预算（``LLM_RPC_TIMEOUT_MS``
-        减 10s 解析余量）。配置允许的单图上限 170s 理论上可以越过 RPC 的 150s，
-        不兜底则 RPC 先超时、真因只能靠文本启发式猜。
-        """
-        cfg = self._vision_cfg()
-        seconds, clamped = compare_si.effective_timeout(cfg.image_timeout_seconds, cfg.message_timeout_seconds)
-        rpc_budget = max(1.0, LLM_RPC_TIMEOUT_MS / 1000.0 - 10.0)
-        if seconds > rpc_budget:
-            return rpc_budget, True
-        return seconds, clamped
-
-    async def _generate_vlm(self, **kwargs: Any) -> Any:
-        """给 compare_si 注入的 generate 适配器：显式带 RPC 超时（Host 默认 30s）。"""
-        return await self.ctx.llm.generate(timeout_ms=LLM_RPC_TIMEOUT_MS, **kwargs)
 
     async def _resolve_self_image_bytes(
         self, image_index: int = 0, image_name: str = "", tag: str = ""
@@ -643,91 +560,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
             return record, None, "", f"人设图为空文件：{record.name}"
         mime = imageio_si.mime_type(imageio_si.sniff_format(data, imageio_si.format_from_name(record.name)))
         return record, data, mime, ""
-
-    async def _recent_image_from_stream(self, stream_id: str) -> Tuple[Optional[bytes], str, str]:
-        """从最近消息里取一张图片（§72：顺序无约定 → 自己按时间排序取最新）。"""
-        target = str(stream_id or "").strip()
-        if not target:
-            return None, "", "没有会话上下文，无法读取最近图片"
-        try:
-            raw = await self.ctx.message.get_recent(target, RECENT_MESSAGE_SCAN_LIMIT)
-        except Exception as exc:  # noqa: BLE001
-            return None, "", f"读取最近消息失败：{type(exc).__name__}: {exc}"
-        messages: Any = raw
-        if isinstance(raw, dict):
-            messages = raw.get("messages")
-        if not isinstance(messages, list) or not messages:
-            return None, "", "最近消息里没有可用内容"
-        ordered = imageio_si.sort_messages_chronologically(messages)
-        for message in reversed(ordered):  # 新 → 旧，优先最新的图片
-            kind, reference, reason = imageio_si.find_image_reference(message)
-            if not kind:
-                continue
-            data, mime, error = await self._load_image_reference(kind, reference)
-            if data:
-                return data, mime, ""
-            self._log("warning", "最近消息里的图片读取失败：kind=%s reason=%s", kind, error)
-        return None, "", "最近消息里没有可用的图片"
-
-    async def _load_image_reference(self, kind: str, reference: str) -> Tuple[Optional[bytes], str, str]:
-        """把 Base64 / data URL / URL / 本地路径统一读成 (字节, MIME, 失败原因)。"""
-        if kind in {"base64", "data_url"}:
-            payload = reference
-            if kind == "base64" and not payload.startswith("data:"):
-                payload = "data:image/png;base64," + payload
-            decoded = await asyncio.to_thread(imageio_si.decode_image_bytes, payload)
-            if decoded is None:
-                return None, "", "Base64 图片解码失败"
-            image_format, data = decoded
-            return data, imageio_si.mime_type(image_format), ""
-        if kind == "url":
-            try:
-                data, content_type = await fetch_si.download_image_bytes(
-                    reference,
-                    timeout_seconds=fetch_si.DEFAULT_TIMEOUT_SECONDS,
-                    log=self._log,
-                )
-            except fetch_si.FetchUnavailableError as exc:
-                return None, "", str(exc)
-            except fetch_si.DownloadError as exc:
-                return None, "", f"图片下载失败：{exc}"
-            image_format = imageio_si.sniff_format(
-                data, fetch_si.guess_format_from_content_type(content_type)
-            )
-            return data, imageio_si.mime_type(image_format), ""
-        if kind in {"file", "path"}:
-            path_text = str(reference or "").strip()
-            if path_text.startswith("file://"):
-                path_text = path_text[len("file://") :]
-            try:
-                path = Path(path_text)
-                if not path.is_absolute():
-                    return None, "", "本地图片路径必须是绝对路径"
-                data = await asyncio.to_thread(path.read_bytes)
-            except OSError as exc:
-                return None, "", f"本地图片读取失败：{type(exc).__name__}"
-            if not data:
-                return None, "", "本地图片为空文件"
-            # v1.3.2 加固（审计低危项）：本地路径引用来自入站消息组件的 file/path 字段，
-            # 必须严格校验图片魔数并限制体积——非图片文件（任意绝对路径可读到的）一律拒绝，
-            # 防止把本地文件内容当「图片」读进模型请求；大文件同步读也会阻塞事件循环。
-            if len(data) > imageio_si.MAX_IMAGE_BYTES:
-                return None, "", f"本地图片超过体积上限（{imageio_si.MAX_IMAGE_BYTES // (1024 * 1024)} MB）"
-            image_format = imageio_si.sniff_strict(data)
-            if image_format is None:
-                return None, "", f"本地文件不是有效图片，已拒绝读取：{path.name}"
-            return data, imageio_si.mime_type(image_format), ""
-        return None, "", f"不支持的图片引用类型：{kind}"
-
-    async def _message_image_from_kwargs(self, kwargs: Dict[str, Any]) -> Tuple[Optional[bytes], str, str]:
-        """入站原文兜底：工具载荷里 Host 注入的 message 里可能就有图片（§72.2 ②）。"""
-        message = kwargs.get("message")
-        if not isinstance(message, (dict, list)):
-            return None, "", "载荷里没有入站消息"
-        kind, reference, reason = imageio_si.find_image_reference(message)
-        if not kind:
-            return None, "", reason
-        return await self._load_image_reference(kind, reference)
 
     # ---------------------------------------------------------- Tool：档案检索
 
@@ -818,7 +650,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "浏览 Bot 的人设图库（缩略图分页）。当你想回忆或展示自己的形象、"
             "或需要为后续选图（get_self_image）挑一张时调用。"
             "每页最多 10 张，可用 page 翻页；返回清单里的 index/name/id 以及装扮标签（tags）"
-            "可用于 get_self_image 或 compare_with_self_image 指定参考图。"
+            "可用于 get_self_image 指定要取哪张原图。"
         ),
         parameters=[
             _tool_param("page", ToolParamType.INTEGER, "要浏览的页码，从 1 开始", False),
@@ -873,7 +705,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             clamp_note = f"（请求的页码超出范围，已夹取到第 {actual_page} 页）" if clamped else ""
             tags_all = gallery_si.available_tags(records)
             tag_hint = (
-                "可按标签取图（get_self_image / compare_with_self_image 的 tag 参数，多个标签是 AND）："
+                "可按标签取图（get_self_image 的 tag 参数，多个标签是 AND）："
                 + "、".join(tags_all)
                 if tags_all
                 else "在文件名里加 # 标签即可按服饰/风格取图，例如「小镜#默认,制服.jpg」"
@@ -1103,25 +935,24 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "verify_self_claim 异常：%s: %s", type(exc).__name__, exc)
             return _unavailable_result(f"声明校验暂时不可用：{type(exc).__name__}: {exc}")
 
-    # ---------------------------------------------------------- Tool：视觉比对
+    # ---------------------------------------------------------- Tool：视觉判定迁移指引壳（v1.4.0）
 
     @Tool(
         "compare_with_self_image",
         description=(
-            "调用视觉模型，把一张图片与 Bot 的人设参考图比对，判断是否为同一个角色形象，"
-            "给出相符点与差异点。判定依据是发色／发型／瞳色／五官／气质；"
-            "同一个角色的不同服饰/画风不算冲突（服装差异会写进 differences）。"
-            "参考图默认用「基准」那张，也可用 reference_tag（如“制服”“夏日”“女仆”）指定装扮。"
-            "图片可以传 image_url / image_base64；都不传时会自动取当前会话里最近的图片。"
-            "当有人发图问「这是你吗」「画得像不像你」「这张对不对」时调用。"
+            "【已迁移】本工具不再做视觉比对：判断图片里是不是 Bot 自己，"
+            "改用角色识别插件的 recognize_character_image 工具（本地模型，自动识别）。"
+            "收到图片时宿主通常已自动附上角色标注；需要确认时调用 "
+            "recognize_character_image(message_id=当前消息ID, character=Bot的角色名)。"
+            "调用本工具只会返回迁移说明。"
         ),
         parameters=[
-            _tool_param("image_url", ToolParamType.STRING, "待判断图片的 http(s) 链接，可为空", False),
-            _tool_param("image_base64", ToolParamType.STRING, "待判断图片的 Base64 或 data URL，可为空", False),
-            _tool_param("image_index", ToolParamType.INTEGER, "用人设图库第几张做参考（留空则用基准参考图）", False),
-            _tool_param("image_name", ToolParamType.STRING, "用人设图库哪张做参考（文件名 / id / random），可为空", False),
-            _tool_param("reference_tag", ToolParamType.STRING, "按装扮标签选参考图，如“制服”或“夏日,海边”，可为空", False),
-            _tool_param("target_description", ToolParamType.STRING, "对这张图的补充描述，可为空", False),
+            _tool_param("image_url", ToolParamType.STRING, "（已废弃）原待判断图片链接", False),
+            _tool_param("image_base64", ToolParamType.STRING, "（已废弃）原待判断图片 Base64", False),
+            _tool_param("image_index", ToolParamType.INTEGER, "（已废弃）原参考图序号", False),
+            _tool_param("image_name", ToolParamType.STRING, "（已废弃）原参考图文件名", False),
+            _tool_param("reference_tag", ToolParamType.STRING, "（已废弃）原参考图装扮标签", False),
+            _tool_param("target_description", ToolParamType.STRING, "（已废弃）原图片补充描述", False),
         ],
     )
     async def compare_with_self_image(
@@ -1134,106 +965,34 @@ class SelfIdentityPlugin(MaiBotPlugin):
         target_description: str = "",
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """VLM 比对：待判断图片 ↔ 人设参考图。"""
-        try:
-            vision_cfg = self._vision_cfg()
-            if not vision_cfg.enabled:
-                return _unavailable_result("视觉比对功能已关闭（WebUI 的「视觉比对」节里可开启）。")
+        """迁移指引壳：不做任何判定，只告诉模型改用 char-recog 的工具。
 
-            # ① 待判断图片：显式 URL/Base64 → 入站原文兜底 → 最近消息（§72）
-            target_bytes: Optional[bytes] = None
-            target_mime = "image/png"
-            target_source = ""
-            if str(image_url or "").strip():
-                target_bytes, target_mime, error = await self._load_image_reference("url", str(image_url).strip())
-                target_source = "参数 image_url"
-                if target_bytes is None:
-                    return _unavailable_result(f"待判断图片读取失败：{error}")
-            elif str(image_base64 or "").strip():
-                target_bytes, target_mime, error = await self._load_image_reference(
-                    "base64", str(image_base64).strip()
-                )
-                target_source = "参数 image_base64"
-                if target_bytes is None:
-                    return _unavailable_result(f"待判断图片读取失败：{error}")
-            else:
-                target_bytes, target_mime, error = await self._message_image_from_kwargs(kwargs)
-                if target_bytes is not None:
-                    target_source = "本条消息里的图片"
-                else:
-                    target_bytes, target_mime, recent_error = await self._recent_image_from_stream(
-                        self._stream_id(kwargs)
-                    )
-                    if target_bytes is not None:
-                        target_source = "最近消息里的图片"
-                    else:
-                        return _unavailable_result(
-                            f"没有拿到可比对的图片：{error}；{recent_error}。"
-                            "可以先用 view_all_image 确认图库，或直接传 image_url / image_base64。"
-                        )
-
-            # ② 人设参考图（默认用「基准」那张；可用参考标签指定装扮）
-            self_record, self_bytes, self_mime, self_error = await self._resolve_self_image_bytes(
-                image_index=image_index, image_name=image_name, tag=reference_tag
+        v1.4.0 把图像身份判定整体移交角色识别插件（本地二分类模型，毫秒级、零 token）。
+        保留工具名与参数签名是为平滑升级：老用户粘在 behavior_style 里的旧指引
+        仍会调到本工具，得到明确的迁移说明而不是「工具不存在」。计划 v1.5.0 移除。
+        """
+        del image_url, image_base64, image_index, image_name, reference_tag, target_description, kwargs
+        character = self._self_character()
+        if character:
+            call_hint = (
+                f"需要确认时调用 recognize_character_image(message_id=当前消息ID, character=\"{character}\")；"
+                f"图片标注为「{character}」即是你自己。"
             )
-            if self_bytes is None or self_record is None:
-                return _unavailable_result(f"没有人设参考图可用于比对：{self_error}")
-
-            # ③ 两个超时里短的必须先触发（运行期夹取 + 生效值外显）
-            timeout_seconds, clamped = self._effective_image_timeout()
-            max_tokens = self._effective_max_tokens()
-            extra_hint = self._profile_hint(target_description)
-            result = await compare_si.compare_images(
-                self._generate_vlm,
-                message_image=target_bytes,
-                self_image=self_bytes,
-                message_mime=target_mime,
-                self_mime=self_mime,
-                self_image_name=self_record.name,
-                reference_tags=self_record.tags,
-                ignore_outfit=bool(vision_cfg.ignore_outfit_differences),
-                extra_hint=extra_hint,
-                task_name=str(vision_cfg.task_name or ""),
-                model_name=str(vision_cfg.model_name or ""),
-                timeout_seconds=timeout_seconds,
-                max_tokens=max_tokens,
-                temperature=float(vision_cfg.temperature or 0.0),
+        else:
+            call_hint = (
+                "需要确认时调用 recognize_character_image(message_id=当前消息ID) 查看各角色得分；"
+                "管理员可在本插件配置的 self_character 里填写代表 Bot 自己的角色名，获得更明确的指引。"
             )
-            clamp_note = f"（单图超时已被外层预算夹取为 {timeout_seconds:.0f}s）" if clamped else ""
-            reference_note = self_record.name + (
-                f"（装扮：{self_record.tag_text}）" if self_record.tags else ""
-            )
-            return {
-                "success": True,
-                "content": (
-                    f"{result.summary}。图片来源：{target_source}；参考图：{reference_note}{clamp_note}"
-                ),
-                "verdict": result.verdict,
-                "same_person": result.same_person,
-                "confidence": round(result.confidence, 3),
-                "similarities": list(result.similarities),
-                "differences": list(result.differences),
-                "image_source": target_source,
-                "reference_image": self_record.name,
-                "reference_tags": list(self_record.tags),
-                "outfit_differences_ignored": bool(vision_cfg.ignore_outfit_differences),
-                "effective_timeout_seconds": timeout_seconds,
-                "timeout_clamped": clamped,
-            }
-        except compare_si.VisionOutputError as exc:
-            self._log("warning", "compare_with_self_image 输出不可解析：%s", exc)
-            return _unavailable_result(
-                f"视觉模型输出无法解析：{exc}。原始输出开头：{compare_si.snippet(exc.raw, 120)}",
-                raw_excerpt=compare_si.snippet(exc.raw, 400),
-            )
-        except compare_si.VisionError as exc:
-            self._log("warning", "compare_with_self_image 调用失败：%s", exc)
-            return _unavailable_result(
-                f"视觉比对失败：{exc}。可在 WebUI 的「视觉比对」节里换 task_name / 具体 model_name 后重试。"
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("error", "compare_with_self_image 异常：%s: %s", type(exc).__name__, exc)
-            return _unavailable_result(f"视觉比对暂时不可用：{type(exc).__name__}: {exc}")
+        return {
+            "success": False,
+            "migrated": True,
+            "replacement_tool": "recognize_character_image",
+            "content": (
+                "视觉比对已迁移：判断「图片里是不是我」现在由角色识别插件（char-recog）承担，"
+                "本工具不再调用视觉模型。收到的图片通常已被自动附上角色标注。"
+                + call_hint
+            ),
+        }
 
     # ---------------------------------------------------------- Command：状态
 
@@ -1262,7 +1021,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             ]
             lines.extend(self._gallery_status_lines())
             lines.extend(self._card_status_lines())
-            lines.extend(self._vision_status_lines())
+            lines.extend(self._recognition_status_lines())
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "cmd_persona_status 异常：%s: %s", type(exc).__name__, exc)
@@ -1295,25 +1054,17 @@ class SelfIdentityPlugin(MaiBotPlugin):
             card_line = f"身份档案卡：{len(card)} 字（用 /人设卡片 复制到宿主 personality 或 behavior_style）"
         return [card_line, "运行模式：被动（不改写任何模型请求）"]
 
-    def _vision_status_lines(self) -> List[str]:
-        """视觉比对状态行：生效值必须外显，且标出与配置不一致（§70.2）。"""
-        cfg = self._vision_cfg()
-        if not cfg.enabled:
-            return ["视觉比对：已关闭"]
-        timeout_seconds, clamped = self._effective_image_timeout()
-        max_tokens = self._effective_max_tokens()
-        timeout_text = f"单图超时 {timeout_seconds:.0f}s"
-        if clamped:
-            timeout_text += f"（配置 {cfg.image_timeout_seconds:.0f}s 已被外层预算夹取："
-            timeout_text += f"消息预算 {cfg.message_timeout_seconds:.0f}s×80% 与 RPC {LLM_RPC_TIMEOUT_MS // 1000}s−10s 取小）"
-        token_text = f"max_tokens {max_tokens}"
-        if max_tokens > int(cfg.max_tokens or 0):
-            token_text += f"（配置 {int(cfg.max_tokens or 0)} 低于下限，已抬升）"
+    def _recognition_status_lines(self) -> List[str]:
+        """图像判定联动状态行（v1.4.0：判定由 char-recog 承担，本插件只生成指引）。"""
+        character = self._self_character()
+        if character:
+            return [
+                f"图像判定：联动角色识别插件（self_character={character}）",
+                "识别指引：已启用（/人设卡片 会自动附带；图片标注为该角色即是你）",
+            ]
         return [
-            f"视觉比对：开启（task_name={cfg.task_name or 'vlm'}"
-            + (f"，model_name={cfg.model_name}" if cfg.model_name else "")
-            + "）",
-            f"视觉参数：{timeout_text}；{token_text}",
+            "图像判定：未联动（在「身份档案」节填 self_character = 角色识别插件里代表自己的角色名，"
+            "/人设卡片 即附识别指引）",
         ]
 
     def _gallery_stats_note(self) -> str:
@@ -1376,27 +1127,38 @@ class SelfIdentityPlugin(MaiBotPlugin):
         pattern=r"^\s*[/／]\s*(?:人设卡片|身份卡片|人设卡)\s*$",
     )
     async def cmd_persona_card(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """输出身份档案卡（v1.3.0：插件生成、宿主承载，不再注入模型请求）。"""
+        """输出身份档案卡（v1.3.0：插件生成、宿主承载，不再注入模型请求）。
+
+        v1.4.0：``self_character`` 非空时，卡片末尾自动附「图像身份判定」指引段
+        （判定由 char-recog 承担）；指引里含工具调用，建议粘进 behavior_style。
+        """
         try:
             card = self._card_text()
-            if not card:
+            guide = identity_si.build_recognition_guide(self._self_character())
+            if not card and not guide:
                 return await self._reply(
                     kwargs,
                     "身份档案卡是空的。请在 WebUI 的「身份档案」节填 profile（名字/身份定位/外貌…）"
                     "或加 infos 条目后重试。",
                 )
-            text = "\n".join([
+            body = card
+            if guide:
+                body = f"{card}\n{guide}" if card else guide
+            lines = [
                 "🪞 身份档案卡（复制下面分隔线之间的内容）",
                 "用途：粘进宿主 bot_config.toml 的 [personality]，每轮都会生效：",
                 "· 想让它影响「怎么说话」→ 填 personality（replyer 的 {identity}）",
                 "· 想让它影响「怎么决策」→ 填 behavior_style（planner 的 {behavior_style}，"
                 "planner 能调 search_self_information 等工具）",
                 "本插件不再主动注入，避免与宿主 personality 出现同一诉求的两套措辞。",
-                "──────────",
-                card,
-                "──────────",
-            ])
-            return await self._reply(kwargs, text)
+            ]
+            if guide:
+                lines.append(
+                    "卡片末尾的「图像身份判定」段含工具调用，请随卡片粘进 behavior_style"
+                    "（粘进 personality 时建议删掉该段或改成陈述句）。"
+                )
+            lines.extend(["──────────", body, "──────────"])
+            return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "cmd_persona_card 异常：%s: %s", type(exc).__name__, exc)
             return await self._reply(kwargs, f"生成身份档案卡失败：{type(exc).__name__}: {exc}")

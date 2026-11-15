@@ -297,6 +297,27 @@ def build_identity_card(
     return card
 
 
+def build_recognition_guide(self_character: str) -> str:
+    """生成「图像身份判定」指引段（v1.4.0：判定移交角色识别插件 char-recog）。
+
+    两插件之间没有运行时互调通道（工具只能由宿主 planner 调用），联动只能在
+    配置 + 提示词层做：``self_character`` 非空时，``/人设卡片`` 把本段附在卡片后，
+    用户粘进宿主 ``[personality] behavior_style``（planner 能调工具）即每轮生效。
+
+    角色名来自管理员配置，仍按不可信文本中和（防配置里夹带指令）。
+    空串返回空串 = 不联动（行为与旧版一致）。
+    """
+    character = neutralize(str(self_character or "").strip())
+    if not character:
+        return ""
+    return (
+        f"图像身份判定：收到的图片会由角色识别插件自动附上角色标注，"
+        f"标注为「{character}」的图片就是你自己。"
+        f"需要确认某张图时，调用 recognize_character_image(message_id=当前消息ID, character=\"{character}\")；"
+        f"得分达到该角色阈值即命中。不要凭画面印象自行断定图中角色。"
+    )
+
+
 #: 状态常量（与 verify_self_claim 工具返回保持一致）
 CLAIM_MATCH = "符合"
 CLAIM_CONFLICT = "冲突"
