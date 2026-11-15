@@ -36,7 +36,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.8.2"
+SUPPORTED_CONFIG_VERSION = "1.8.3"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -2086,11 +2086,26 @@ class SelfIdentityPlugin(MaiBotPlugin):
                     )
                     raise draft_si.DraftParseError(draft_si.EMPTY_RESPONSE_HINT + detail)
             try:
-                draft_si.extract_json_array(text)
+                items = draft_si.extract_json_array(text)
             except draft_si.DraftParseError as exc:
                 last_error = exc
                 # v1.8.1：补跑叠加思考预算——首跑已证明模型在思考上烧掉了
                 # 正文额度，补跑不加量只会重蹈覆辙。首跑预算保持自适应不变。
+                max_tokens += draft_si.thinking_token_budget(max_tokens)
+                continue
+            # v1.8.3：数组拿到了，但一条对象都没有 ⇒ 形态错，不是成功。
+            # 真机「已丢弃部分产出：不是对象 4 条」就是这里放过去的：
+            # 模型交出 keys 关键词列表（4 个词）当成答案，旧实现判成功，
+            # 校验层逐条 not_object，最终 0 草稿 + 一句无从下手的 notice。
+            # 现在按解析失败同等对待：补跑一次（提示词已强化形态要求），
+            # 补跑仍旧如此则报可操作错误，而不是静默返回空列表。
+            # ⚠ 空数组不在此列：提示词明写「宁少勿滥，短文档只出 1~2 条」，
+            # 模型返回 [] 是合法的「没什么可拆」，仍走既有的零草稿提示，
+            # 不能当形态错去补跑（那会白烧一次 token 并改变既有语义）。
+            if items and not draft_si.has_entry_object(items):
+                last_error = draft_si.DraftParseError(
+                    draft_si.NOT_OBJECT_ARRAY_HINT + f"（本次拿到 {len(items)} 个非对象元素）"
+                )
                 max_tokens += draft_si.thinking_token_budget(max_tokens)
                 continue
             return text, usage_total, attempt

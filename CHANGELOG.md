@@ -8,6 +8,100 @@
 
 ---
 
+## v1.8.3（2026-11-15）
+
+**一句话**：修真机报错「已丢弃部分产出：**不是对象 4 条**」——v1.8.1 的 reasoning 兜底只认「能完整解析的数组」而**不看元素类型**，思考里外层数组被截断时退取内层 `keys` 关键词数组（4 个词），把思考碎片当成最终答案，0 条可用草稿。
+
+### 根因（探针实测复现，不是猜测）
+
+v1.8.2 部署后链路跑通（加量补跑生效），但产出被全量丢弃。构造宿主真实 payload 实测：
+
+| 场景 | 兜底取到的数组 | 校验结果 |
+| --- | --- | --- |
+| reasoning 外层数组**截断** + 内层 keys 4 词完整 | `["身高","多高","厘米","168"]` | **不是对象 4 条** ← 真机现象 |
+| 同上，内层是 `source_paragraphs` | `[2]` | 不是对象 1 条（同源变体） |
+| response 直接是字符串数组 | 4 个字符串 | **不是对象 4 条** |
+| reasoning 只有提示词举例的 keys 数组 | `["词1".."词4"]` | **不是对象 4 条** |
+
+- v1.8.1 的「解析成功后跳过整个数组跨度」**只在外层能完整解析时有效**。外层写到一半不闭合时，`raw_decode` 在外层起点失败后继续往里扫，内层小数组就成了「最后一个能解析的数组」。
+- `_draft_generate` 只校验「能否抽出数组」，**不校验元素形态** ⇒ 字符串数组被判成功，交给校验层逐条 `not_object`，最终 0 草稿 + 一句内部术语 notice，用户无从下手。
+- 本质是**兜底与校验的形态要求不一致**：校验层要求元素是对象，兜底层什么都收。
+
+### 变更
+
+| 变更 | 说明 |
+| --- | --- |
+| **兜底只认对象数组** | `reasoning_fallback_text` 增加形态判据：只接受含至少一个对象元素的数组；纯字符串/数字数组是思考碎片，返回 `""` 走既有耗尽补跑 / 真双空快速失败分支 |
+| **形态错纳入补跑** | `_draft_generate` 抽出数组后若一条对象都没有 → 按解析失败同等对待，补跑一次 + 叠加思考预算；仍不行报 `NOT_OBJECT_ARRAY_HINT`（含非对象元素个数），不再静默返回空列表 |
+| **判据抽成共用函数** | `has_entry_object(items)` 由兜底与补跑**共用**，避免两处判据漂移（本次 bug 的成因正是漂移） |
+| **补跑提示词写死形态** | 两条链路共用 `_RETRY_SHAPE_RULE`：「每个元素必须是一个对象」+「绝不能只输出关键词列表或段号列表」。旧文案只说「不是合法 JSON 数组」，模型照着会再交一次同样的关键词列表 |
+| **notice 文案可读** | 「不是对象」→「不是条目对象（模型输出了关键词或段号列表）」（拆解/摘要两处同步） |
+
+**刻意不改的语义**（都有反向用例钉着）：
+
+- **空数组 `[]` 不判形态错**：提示词明写「宁少勿滥」，模型返回空数组是合法的「没什么可拆」，仍走既有零草稿提示，不补跑（否则白烧 token 且改变既有行为）。
+- **对象 + 脏元素混排不整批判死**：只丢脏的那条，保留合法条目，不触发补跑。
+- 防扩写 / 段号溯源校验强度**一行未动**；最多补跑 1 次的纪律不变。
+
+### 交付实测（2026-11-15）
+
+官方渠道**当轮重新核实**：MaiBot **v1.4.5**（published 2026-11-14）、SDK **2.23.0**（与 v1.8.2 基线一致）。
+
+| 项目 | 结果 |
+| --- | --- |
+| devkit `gate.sh`（唯一入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 59 / WARN 0 / FAIL 0） |
+| 全量 pytest（SDK 2.23.0 隔离环境） | **269 passed / 0 failed**（v1.8.2 为 256，新增 13 条） |
+| 包式加载冒烟 | **PASS 172 / FAIL 0**（v1.8.2 为 165，新增 7 条形态断言） |
+| 官方宿主 `PluginLoader` 探针（MaiBot v1.4.5） | **OK**：`loaded=1`、`components=23`、`caps=5`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.8.3` |
+
+### 本版开发期抓出的问题
+
+| 问题 | 后果 | 修法与证据 |
+| --- | --- | --- |
+| **门禁 basetemp 传 MSYS 路径导致假红** | `gate.sh` 内部 `export MSYS_NO_PATHCONV=1`，此时 `PYTEST_ADDOPTS="--basetemp=/c/..."` 会被原生 Python 解析成 `C:\c\Users\...`（不存在）⇒ 130 errors、gate FAIL，但手工同命令全绿 | basetemp 必须传 **Windows 风格** `C:/...`。教训：gate 假红先比对「手工复刻同命令」的结果，别急着改代码 |
+
+### 反向验证（确认可疑用例真能抓住 bug）
+
+临时把两处修复回退（兜底恢复无条件取值、补跑判据短路），**7 条新用例立刻变红**，失败现象正是真机的 `0 == 1`（0 草稿）：
+
+```
+FAILED test_reasoning_fallback_rejects_truncated_outer_keys_array
+FAILED test_reasoning_fallback_rejects_truncated_outer_paragraphs_array
+FAILED test_reasoning_fallback_rejects_example_keys_array
+FAILED test_api_string_array_response_retries_then_recovers
+FAILED test_api_string_array_twice_fails_with_actionable_error
+FAILED test_summary_api_string_array_response_retries
+FAILED test_api_truncated_reasoning_falls_back_to_exhausted_retry
+```
+
+还原修复后全绿；`REVERT-PROBE` 痕迹已 grep 确认清零。
+
+### 复现与反向验证用例（新增 13 条 + 冒烟 7 条断言）
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_reasoning_fallback_rejects_truncated_outer_keys_array` | ★ 真机复现：外层截断时不得退取内层 keys 4 词 |
+| `test_reasoning_fallback_rejects_truncated_outer_paragraphs_array` | ★ 同源变体：内层 `[2]` 段号数组同样不得取用 |
+| `test_reasoning_fallback_rejects_example_keys_array` | ★ 思考里只有举例关键词数组 → 不得当答案 |
+| `test_reasoning_fallback_still_takes_object_array_after_fragments` | 反向：碎片在前、真答案在后 → 仍取到对象数组 |
+| `test_has_entry_object_judgement` | 判据边界：含对象为真、纯标量/空/非数组为假、混排为真 |
+| `test_retry_prompts_demand_object_elements` | 两条链路补跑提示词都写死「元素必须是对象」 |
+| `test_api_string_array_response_retries_then_recovers` | ★ 字符串数组 → 补跑拿到对象数组（attempts=2、预算叠加、提示词带约束） |
+| `test_api_string_array_twice_fails_with_actionable_error` | ★ 两次形态错 → 明确失败含「4 个非对象元素」，只调 2 次 |
+| `test_summary_api_string_array_response_retries` | 摘要链路同样修复（共享 `_draft_generate`） |
+| `test_api_empty_array_still_means_nothing_to_split` | 反向：`[]` 不补跑、沿用既有零草稿提示（语义不得改） |
+| `test_api_mixed_array_keeps_valid_objects` | 反向：对象 + 脏字符串混排 → 保留合法条目、只丢脏的、不补跑 |
+| `test_api_truncated_reasoning_falls_back_to_exhausted_retry` | ★ 端到端：外层截断 + 烧满预算 → 不取碎片，改走加量补跑并成功 |
+| `test_not_object_notice_is_readable` | notice 不再是内部术语「不是对象」 |
+
+### 升级注意
+
+- `config_version` → `1.8.3`；组件数不变（23），配置结构零变化，世界书数据一行不动。
+- 真机若仍看到「不是条目对象」提示，说明模型**确实**只输出了关键词列表：现在会自动补跑一次并强化约束；两次都如此才报错，此时换非推理模型（搬运任务不需要思考链）。
+- 与 v1.8.2 的关系：v1.8.2 让链路**跑通**，v1.8.3 让产出**可用**——两者叠加后推理模型的常见失败形态都有明确归宿。
+
+---
+
 ## v1.8.2（2026-11-15）
 
 **一句话**：修 v1.8.1 的设计缺口——真机实证「输出 680 token = 预算 680」的**思考耗尽型**被双空快速失败误杀，思考预算（+4096）永远没机会用上。现区分「烧满预算（加量能救）」与「真双空（加量无意义）」。

@@ -1330,3 +1330,173 @@ def test_api_exhausted_retry_reasoning_fallback_still_works(tmp_path: Path):
     result = _run_summary(plugin, SUMMARY_DOC_8)
     assert result["ok"] is True and len(result["drafts"]) == 1
     assert result["attempts"] == 2
+
+
+# ══════════════════════════════════════════════════════════════ v1.8.3 形态判定
+#
+# ★ 真机报错复现（v1.8.2 部署后）：「已丢弃部分产出：不是对象 4 条」。
+# 链路跑通了（v1.8.2 加量补跑生效），但产出被全量丢弃、0 条可用草稿。
+#
+# 取证（探针实测，非猜测）：reasoning_fallback_text 只要求「能完整解析的
+# list」，**不看元素类型**。外层数组在思考里写到一半被截断时根本不闭合，
+# raw_decode 在外层起点失败后继续往里扫，内层 keys（4 个关键词）或
+# source_paragraphs（[2]）就成了「最后一个能解析的数组」——思考碎片被
+# 当成最终答案，校验层逐条判 not_object ⇒ 恰好「不是对象 4 条」。
+#
+# 两层修法：
+#   1. 兜底只接受「含对象元素」的数组（has_entry_object），碎片一律不取；
+#   2. response 直接给字符串数组时（模型把 keys 当答案），_draft_generate
+#      不再判成功，按解析失败补跑一次 + 强化形态约束，仍不行报可操作错误。
+
+#: 外层数组截断、内层 keys 4 词完整——真机「不是对象 4 条」的构造。
+#: ⚠ 关键是外层**不闭合**：闭合时「跳过整个数组跨度」已能防截胡（v1.8.1），
+#: 只有不闭合才会暴露 v1.8.3 这个缺口。
+TRUNCATED_REASONING = (
+    "用户要我拆解人设文档。第一条应该是身高，关键词我选这几个。\n"
+    '[{"title":"身高","content":"鸣澜身高 168 厘米。","keys":["身高","多高","厘米","168"],'
+    '"source_paragraphs":[2]},{"title":"身份","content":"她是电台站娘'
+)
+
+
+def test_reasoning_fallback_rejects_truncated_outer_keys_array():
+    """★ 真机复现：外层截断时**不得**退取内层 keys 数组（4 个关键词）。
+
+    修复前返回 '["身高","多高","厘米","168"]' → 校验层「不是对象 4 条」。
+    """
+    text = draft_si.reasoning_fallback_text(_reasoning_reply(TRUNCATED_REASONING))
+    assert text == "", "思考碎片不是答案，必须返回空串走耗尽/双空分支"
+
+
+def test_reasoning_fallback_rejects_truncated_outer_paragraphs_array():
+    """★ 同源变体：内层 source_paragraphs（[2]）同样不得被取用。
+
+    探针实测这一变体产出「不是对象 1 条」——证明缺口不止 keys 一种。
+    """
+    reasoning = '想好了：\n[{"title":"身高","keys":["身高"],"source_paragraphs":[2]'
+    assert draft_si.reasoning_fallback_text(_reasoning_reply(reasoning)) == ""
+
+
+def test_reasoning_fallback_rejects_example_keys_array():
+    """★ 复现：思考里只有提示词举例的关键词数组 → 不得当答案。"""
+    reasoning = '格式要求 keys 给 2~4 个词，例如 ["词1","词2","词3","词4"]。'
+    assert draft_si.reasoning_fallback_text(_reasoning_reply(reasoning)) == ""
+
+
+def test_reasoning_fallback_still_takes_object_array_after_fragments():
+    """★ 反向（不得误杀）：碎片在前、真答案在后 → 仍取到对象数组。"""
+    final = json.dumps([_item()], ensure_ascii=False)
+    reasoning = f'先想关键词 ["过去","研究所"]，再想段号 [1,2]。最终答案：{final}'
+    text = draft_si.reasoning_fallback_text(_reasoning_reply(reasoning))
+    assert draft_si.extract_json_array(text) == [_item()]
+
+
+def test_has_entry_object_judgement():
+    """形态判据：含对象即真；纯标量/空/非数组为假。"""
+    assert draft_si.has_entry_object([_item()]) is True
+    assert draft_si.has_entry_object(["a", _item()]) is True, "混一个脏元素不该整批判死"
+    assert draft_si.has_entry_object(["身高", "多高", "厘米", "168"]) is False
+    assert draft_si.has_entry_object([2]) is False
+    assert draft_si.has_entry_object([]) is False
+    assert draft_si.has_entry_object({"title": "a"}) is False
+    assert draft_si.has_entry_object(None) is False
+
+
+def test_retry_prompts_demand_object_elements():
+    """两条链路的补跑提示词都必须写死「元素必须是对象」。
+
+    旧文案只说「不是合法 JSON 数组」，模型照着再交一次关键词列表。
+    """
+    for retry in (draft_si.build_retry_prompt(DOC), draft_si.build_summary_retry_prompt(SUMMARY_DOC, 4)):
+        assert "每个元素必须是一个对象" in retry
+        assert "关键词列表" in retry and "段号列表" in retry
+
+
+def test_api_string_array_response_retries_then_recovers(tmp_path: Path):
+    """★ 真机复现（修复后）：response 是字符串数组 → 补跑一次拿到对象数组。
+
+    修复前：判成功 → 0 草稿 + 「不是对象 4 条」，用户无从下手。
+    """
+    bad = {"success": True, "response": '["身高","多高","厘米","168"]', "reasoning": "",
+           "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+    plugin, llm = _draft_plugin(tmp_path, [bad, _reply([_item()])])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["state"] == "done"
+    assert len(result["drafts"]) == 1
+    assert result["attempts"] == 2, "形态错必须补跑，不能静默返回空列表"
+    assert len(llm.calls) == 2
+    base = draft_si.suggest_max_tokens(result["max_entries"])
+    assert llm.calls[1]["max_tokens"] == base + draft_si.thinking_token_budget(base)
+    assert "每个元素必须是一个对象" in llm.calls[1]["prompt"], "补跑须带形态约束"
+
+
+def test_api_string_array_twice_fails_with_actionable_error(tmp_path: Path):
+    """★ 反向：两次都是字符串数组 → 明确失败（不是 0 草稿 + 术语 notice）。"""
+    bad = {"success": True, "response": '["身高","多高","厘米","168"]', "reasoning": "",
+           "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+    plugin, llm = _draft_plugin(tmp_path, [bad, bad])
+    result = _run_draft(plugin)
+    assert result["ok"] is False and result["reason"] == "parse_failed"
+    assert len(llm.calls) == 2, "最多补跑 1 次的纪律不变"
+    assert "没有条目对象" in result["error"]
+    assert "4 个非对象元素" in result["error"], "附形态诊断便于排查"
+    assert "非推理模型" in result["error"] or "删减文档" in result["error"]
+
+
+def test_summary_api_string_array_response_retries(tmp_path: Path):
+    """摘要链路同样修复（共享 _draft_generate）。"""
+    bad = {"success": True, "response": '["身高","多高","厘米","168"]', "reasoning": "",
+           "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+    plugin, llm = _draft_plugin(tmp_path, [bad, _reply([_summary_item()])])
+    result = _run_summary(plugin)
+    assert result["ok"] is True and len(result["drafts"]) == 1
+    assert result["attempts"] == 2
+
+
+def test_api_empty_array_still_means_nothing_to_split(tmp_path: Path):
+    """★ 反向（语义不得改）：[] 是合法的「没什么可拆」，不补跑。
+
+    提示词明写「宁少勿滥」，模型返回空数组是正确行为；把它当形态错
+    去补跑会白烧 token，还改变既有语义。
+    """
+    plugin, llm = _draft_plugin(tmp_path, [_reply([])])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["state"] == "done"
+    assert result["drafts"] == [] and result["rejected"] == 0
+    assert len(llm.calls) == 1, "空数组不是形态错，不该补跑"
+    assert "对不上原文" in result.get("error", ""), "沿用既有零草稿提示"
+
+
+def test_api_mixed_array_keeps_valid_objects(tmp_path: Path):
+    """★ 反向（不得误杀）：对象 + 脏字符串混排 → 保留合法条目，只丢脏的。"""
+    mixed = {"success": True, "response": json.dumps([_item(), "身高"], ensure_ascii=False),
+             "reasoning": "", "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+    plugin, llm = _draft_plugin(tmp_path, [mixed])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and len(result["drafts"]) == 1
+    assert result["attempts"] == 1, "有对象就不该整批补跑"
+    assert result["rejected"] == 1
+    assert "不是条目对象" in result["notice"], "notice 文案须可看懂"
+
+
+def test_api_truncated_reasoning_falls_back_to_exhausted_retry(tmp_path: Path):
+    """★ 端到端：外层截断 + 烧满预算 → 兜底不取碎片，改走加量补跑并成功。
+
+    这是真机最可能的完整路径：思考写一半被预算切断。
+    """
+    limit = draft_si.suggest_entry_limit(DOC)
+    base = draft_si.suggest_max_tokens(limit)
+    truncated = _reasoning_reply(TRUNCATED_REASONING, completion_tokens=base)
+    plugin, llm = _draft_plugin(tmp_path, [truncated, _reply([_item()])])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and len(result["drafts"]) == 1
+    assert result["attempts"] == 2
+    assert llm.calls[1]["max_tokens"] == base + draft_si.thinking_token_budget(base)
+
+
+def test_not_object_notice_is_readable():
+    """notice 文案不再是内部术语「不是对象」。"""
+    result = draft_si.validate_drafts(["身高", "多高", "厘米", "168"], DOC)
+    notice = draft_si.describe_rejection(result)
+    assert "不是条目对象" in notice and "关键词" in notice
+    summary = draft_si.validate_summaries(["身高", "多高", "厘米", "168"], SUMMARY_DOC)
+    assert "不是条目对象" in draft_si.describe_summary_rejection(summary)

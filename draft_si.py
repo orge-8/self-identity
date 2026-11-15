@@ -260,11 +260,12 @@ def build_summary_prompt(document: str, max_entries: int = MAX_SUMMARY_ENTRIES) 
 
 
 def build_summary_retry_prompt(document: str, max_entries: int = MAX_SUMMARY_ENTRIES) -> str:
-    """摘要补跑提示词：追加更强的格式约束（最多补跑 1 次）。"""
-    return build_summary_prompt(document, max_entries) + (
-        "\n\n上一次输出不是合法 JSON 数组。这次**只输出数组本身**，"
-        "第一个字符必须是 [ ，最后一个字符必须是 ] ，不要围栏、不要前后说明。"
-    )
+    """摘要补跑提示词：追加更强的格式与形态约束（最多补跑 1 次）。
+
+    与拆解链路共用 :data:`_RETRY_SHAPE_RULE`——两条链路的失败形态相同
+    （元素全是字符串），约束也该相同，各写一份迟早漂移。
+    """
+    return build_summary_prompt(document, max_entries) + _RETRY_SHAPE_RULE
 
 
 def validate_summaries(
@@ -368,7 +369,8 @@ def describe_summary_rejection(result: DraftResult) -> str:
         "paragraphs_invalid": "来源段号无效（超出文档范围）",
         "paragraph_overlap_low": "与所标段落对不上（疑似编造）",
         "empty": "标题与正文全空",
-        "not_object": "不是对象",
+        # v1.8.3：旧文案「不是对象」是内部术语，管理员看不懂也无从下手
+        "not_object": "不是条目对象（模型输出了关键词或段号列表）",
         "not_array": "整体不是数组",
     }
     parts = [
@@ -490,12 +492,23 @@ def build_prompt(document: str, max_entries: int = MAX_DRAFT_ENTRIES) -> str:
     ).format(limit=limit, excerpt=MAX_EXCERPT_CHARS, document=safe_document)
 
 
+#: v1.8.3：补跑追加的形态约束。旧文案只说「不是合法 JSON 数组」，
+#: 但真机失败形态是**数组合法、元素全是字符串**（模型把 keys 列表当答案），
+#: 照旧文案模型只会再交一次同样的关键词列表。这里把「元素必须是对象」
+#: 和「不要把 keys 单独拿出来」写死。
+_RETRY_SHAPE_RULE = (
+    "\n\n上一次输出不可用（不是合法 JSON 数组，或数组里没有条目对象）。"
+    "这次**只输出数组本身**，第一个字符必须是 [ ，最后一个字符必须是 ] ，"
+    "不要围栏、不要前后说明。\n"
+    "**数组的每个元素必须是一个对象 {{...}}**，含 title / content / keys 等字段；"
+    "绝不能只输出关键词列表（如 [\"身高\",\"多高\"]）或段号列表（如 [1,2]）——"
+    "keys 和 source_paragraphs 只是对象**内部**的字段，不是答案本身。"
+)
+
+
 def build_retry_prompt(document: str, max_entries: int = MAX_DRAFT_ENTRIES) -> str:
-    """补跑提示词：在原提示词后追加一句更强的格式约束（最多补跑 1 次）。"""
-    return build_prompt(document, max_entries) + (
-        "\n\n上一次输出不是合法 JSON 数组。这次**只输出数组本身**，"
-        "第一个字符必须是 [ ，最后一个字符必须是 ] ，不要围栏、不要前后说明。"
-    )
+    """补跑提示词：在原提示词后追加更强的格式与形态约束（最多补跑 1 次）。"""
+    return build_prompt(document, max_entries) + _RETRY_SHAPE_RULE
 
 
 # ══════════════════════════════════════════════════════════════ 宽松抽取
@@ -541,6 +554,33 @@ def extract_json_array(text: str) -> List[Any]:
     raise DraftParseError("模型输出不是 JSON 数组")
 
 
+#: v1.8.3：「数组拿到了但一条对象都没有」的可操作错误文案。
+#: ⚠ 与「输出不是 JSON 数组」性质不同：那是格式坏，这是**形态错**——
+#: 模型把 keys 关键词列表（或段号列表）当成了最终答案，或正文被截断
+#: 只剩碎片。旧实现把它当成功交给校验层，用户只看到
+#: 「已丢弃部分产出：不是对象 4 条」+ 0 条草稿，既不知道为什么也无从下手。
+NOT_OBJECT_ARRAY_HINT = (
+    "模型输出的数组里没有条目对象（元素全是字符串或数字，"
+    "常见于把 keys 关键词列表当成答案、或正文被截断只剩碎片）。"
+    "请重试；仍不行就在配置页换非推理模型，或删减文档后重试"
+)
+
+
+def has_entry_object(items: Any) -> bool:
+    """数组里是否含至少一个条目对象（拆解与摘要共用同一形态要求）。
+
+    ★ 为什么单独抽一个函数：``reasoning_fallback_text`` 用它筛掉思考碎片，
+    ``_draft_generate`` 用它决定要不要补跑——两处判据必须**完全一致**，
+    各写一遍迟早漂移（v1.8.3 的 bug 正是兜底与校验的形态要求不一致）。
+    ★ 为什么是「至少一个」而不是「全部」：模型偶尔在对象数组里混一个
+    字符串元素，那属于个别脏数据，交给校验层逐条丢弃即可，
+    不该因此把整批合法产出判死、白烧一次补跑。
+    """
+    if not isinstance(items, (list, tuple)):
+        return False
+    return any(isinstance(item, Mapping) for item in items)
+
+
 def reasoning_fallback_text(payload: Any) -> str:
     """v1.8.1：response 为空时，从 reasoning 里兜底抠 JSON 数组文本。
 
@@ -559,6 +599,15 @@ def reasoning_fallback_text(payload: Any) -> str:
     逐字符扫描会把它误当成「最后一个数组」。跳过已解析数组的内部，
     嵌套数组就永远不是候选（实测用例 test_reasoning_fallback_extracts_trailing_array
     在修复前正是被 keys 数组截胡）。
+    ★ v1.8.3 为什么必须要求「数组里有对象元素」（真机「不是对象 4 条」根因）：
+    上面的「跳过嵌套」只在**外层数组能完整解析**时有效。思考写到一半被
+    截断时外层根本不闭合，raw_decode 在外层起点失败，扫描继续往里走，
+    于是内层 ``keys``（4 个关键词）或 ``source_paragraphs``（``[2]``）
+    成了「最后一个能解析的数组」——把思考碎片当成最终答案交出去，
+    校验层逐条判 not_object，用户只看到「已丢弃部分产出：不是对象 4 条」，
+    0 条可用草稿且无从下手。条目数组的元素**必然**是对象，
+    故只接受「至少含一个 Mapping 元素」的数组；纯字符串/数字数组一律
+    不是答案，返回 "" 让调用方走既有的耗尽补跑 / 真双空快速失败分支。
     ★ 安全边界：兜底文本与正常 response 走**同一套**后续校验
     （拆解逐字子串 / 摘要段号溯源），reasoning 里的编造内容同样会被拦。
     """
@@ -578,7 +627,9 @@ def reasoning_fallback_text(payload: Any) -> str:
             continue
         if isinstance(value, list):
             # ⚠ end 是相对切片 reasoning[pos:] 的索引，换算回原串要加 pos
-            found = reasoning[pos : pos + end]
+            # v1.8.3：只认「含对象元素」的数组，纯字符串/数字数组是思考碎片
+            if has_entry_object(value):
+                found = reasoning[pos : pos + end]
             pos = reasoning.find("[", pos + end)  # 跳过整个数组，内部嵌套不作候选
         else:
             pos = reasoning.find("[", pos + 1)
@@ -691,7 +742,8 @@ def describe_rejection(result: DraftResult) -> str:
         "excerpt_not_in_document": "原文对不上（疑似模型扩写）",
         "excerpt_missing": "缺原文摘录",
         "empty": "标题与正文全空",
-        "not_object": "不是对象",
+        # v1.8.3：旧文案「不是对象」是内部术语，管理员看不懂也无从下手
+        "not_object": "不是条目对象（模型输出了关键词或段号列表）",
         "not_array": "整体不是数组",
     }
     parts = [
@@ -760,6 +812,9 @@ __all__ = [
     "build_prompt",
     "build_retry_prompt",
     "extract_json_array",
+    # v1.8.3 形态判定（兜底与补跑共用同一判据）
+    "NOT_OBJECT_ARRAY_HINT",
+    "has_entry_object",
     "normalize_for_match",
     "validate_drafts",
     "describe_rejection",

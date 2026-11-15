@@ -658,6 +658,72 @@ async def run_smoke(module: types.ModuleType) -> None:
     host.llm_reply = "[]"
     host.llm_reasoning = ""
 
+    # ---- v1.8.3：形态判定（真机报错「已丢弃部分产出：不是对象 4 条」复现）
+    # ① reasoning 外层数组截断 → 不得退取内层 keys 4 词当答案。
+    #    修复前：兜底交出关键词列表 ⇒ 0 草稿 + 「不是对象 4 条」。
+    host.llm_reply = ""
+    host.llm_reasoning = (
+        "第一条应该是身高，关键词我选这几个。\n"
+        '[{"title":"夜班","content":"小镜在便利店上夜班。","keys":["夜班","工作","便利店","小镜"],'
+        '"source_excerpt":"小镜在便利店上夜班。"},{"title":"身份","content":"她是店员'
+    )
+    host.llm_completion_tokens = 80  # 未烧满 ⇒ 真双空快速失败（不白烧补跑）
+    host.llm_call_seq = 0
+    calls_before_trunc = len(host.calls_of("llm.generate"))
+    trunc_sub = await plugin.api_lorebook_draft(document=doc)
+    trunc_done = await poll_draft(plugin, trunc_sub["job_id"])
+    check("思考碎片（截断外层的内层 keys）不被当成答案",
+          trunc_done.get("ok") is False and trunc_done.get("reason") == "parse_failed"
+          and not trunc_done.get("drafts"),
+          str(trunc_done)[:220])
+    check("碎片场景不再产出「不是对象」notice",
+          "不是对象" not in str(trunc_done.get("notice", ""))
+          and "不是条目对象" not in str(trunc_done.get("notice", "")),
+          str(trunc_done.get("notice"))[:160])
+    check("碎片场景走双空快速失败（只调 1 次）",
+          len(host.calls_of("llm.generate")) == calls_before_trunc + 1,
+          f"{calls_before_trunc} → {len(host.calls_of('llm.generate'))}")
+
+    # ② response 直接给字符串数组（模型把 keys 当答案）→ 补跑一次拿到对象
+    host.llm_reply = '["夜班","工作","便利店","小镜"]'
+    host.llm_reasoning = ""
+    host.llm_reply_retry = reasoning_final
+    host.llm_call_seq = 0
+    calls_before_shape = len(host.calls_of("llm.generate"))
+    shape_sub = await plugin.api_lorebook_draft(document=doc)
+    shape_done = await poll_draft(plugin, shape_sub["job_id"])
+    shape_calls = host.calls_of("llm.generate")[calls_before_shape:]
+    check("字符串数组不再静默零产出：补跑后拿到条目",
+          shape_done.get("ok") and len(shape_done.get("drafts", [])) == 1
+          and shape_done.get("attempts") == 2, str(shape_done)[:220])
+    check("形态错补跑带对象约束 + 叠加思考预算",
+          len(shape_calls) == 2
+          and "每个元素必须是一个对象" in str(shape_calls[1].get("prompt", ""))
+          and shape_calls[1].get("max_tokens", 0) > shape_calls[0].get("max_tokens", 0),
+          str([c.get("max_tokens") for c in shape_calls])[:160])
+    # ③ 反向：两次都是字符串数组 → 明确失败，不是 0 草稿 + 术语 notice
+    host.llm_reply_retry = '["夜班","工作","便利店","小镜"]'
+    host.llm_call_seq = 0
+    twice_sub = await plugin.api_lorebook_draft(document=doc)
+    twice_done = await poll_draft(plugin, twice_sub["job_id"])
+    check("两次形态错报可操作错误（含非对象元素个数）",
+          twice_done.get("ok") is False and twice_done.get("reason") == "parse_failed"
+          and "没有条目对象" in twice_done.get("error", "")
+          and "4 个非对象元素" in twice_done.get("error", ""),
+          str(twice_done)[:240])
+    host.llm_reply_retry = None
+    # ④ 反向：空数组仍是合法的「没什么可拆」，不补跑（语义不得改）
+    host.llm_reply = "[]"
+    host.llm_call_seq = 0
+    calls_before_empty_arr = len(host.calls_of("llm.generate"))
+    empty_arr_sub = await plugin.api_lorebook_draft(document=doc)
+    empty_arr_done = await poll_draft(plugin, empty_arr_sub["job_id"])
+    check("空数组不判形态错（只调 1 次，沿用零草稿提示）",
+          empty_arr_done.get("ok") and empty_arr_done.get("drafts") == []
+          and len(host.calls_of("llm.generate")) == calls_before_empty_arr + 1,
+          str(empty_arr_done)[:220])
+    host.llm_reasoning = ""
+
     # 拆完关掉开关，后续段落回到「零 LLM」基线
     back_off = default_config(module, tmp_root)
     plugin.set_plugin_config(back_off)
