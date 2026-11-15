@@ -109,6 +109,9 @@ class FakeHost:
         }
         #: llm.generate 桩的回复文本（用例可改写成坏 JSON 试补跑）
         self.llm_reply: str = "[]"
+        #: v1.8.1：推理模型的思考内容（宿主 payload 的 reasoning 字段）。
+        #: 默认空；用例置非空 + llm_reply="" 复现「response 空、reasoning 非空」。
+        self.llm_reasoning: str = ""
         #: 每次 llm.generate 的延迟秒数（试超时分支）
         self.llm_delay: float = 0.0
 
@@ -143,7 +146,8 @@ class FakeHost:
             if self.llm_delay:
                 await asyncio.sleep(self.llm_delay)
             return {
-                "success": True, "response": self.llm_reply, "reasoning": "", "model": "fake-model",
+                "success": True, "response": self.llm_reply, "reasoning": self.llm_reasoning,
+                "model": "fake-model",
                 "prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200,
             }
         return {"success": True, "result": None}
@@ -559,6 +563,47 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("批量全非法 id 报错", batch_ghost.get("ok") is False, str(batch_ghost)[:160])
     check("批量操作零 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_batch,
           f"{llm_calls_before_batch} → {len(host.calls_of('llm.generate'))}")
+
+    # ---- v1.8.1：推理模型兼容（真机报错「模型返回空内容」复现）
+    # 宿主对「content 空 + reasoning 非空」返回 success=True（openai_client
+    # 只在三者全空时才抛异常）。旧版只读 response ⇒ 误判空内容并白烧补跑。
+    reasoning_final = json.dumps([
+        {"title": "夜班", "content": "小镜在便利店上夜班。", "keys": ["夜班", "工作"],
+         "source_excerpt": "小镜在便利店上夜班。"},
+    ], ensure_ascii=False)
+    host.llm_reply = ""
+    host.llm_reasoning = "让我想想怎么拆……最终答案：\n" + reasoning_final
+    calls_before_reasoning = len(host.calls_of("llm.generate"))
+    reasoning_sub = await plugin.api_lorebook_draft(document=doc)
+    reasoning_done = await poll_draft(plugin, reasoning_sub["job_id"])
+    check("推理模型 response 空时从 reasoning 兜底成功",
+          reasoning_done.get("ok") and len(reasoning_done.get("drafts", [])) == 1,
+          str(reasoning_done)[:220])
+    check("reasoning 兜底只调 1 次（不白烧补跑）",
+          len(host.calls_of("llm.generate")) == calls_before_reasoning + 1,
+          f"{calls_before_reasoning} → {len(host.calls_of('llm.generate'))}")
+    # 双空：正文与思考都没有可用内容 → 快速失败 + 可操作文案
+    host.llm_reasoning = "我需要分析文档……（思考耗尽预算，没写正文）"
+    calls_before_empty = len(host.calls_of("llm.generate"))
+    empty_sub = await plugin.api_lorebook_draft(document=doc)
+    empty_done = await poll_draft(plugin, empty_sub["job_id"])
+    check("正文与思考皆空快速失败（只调 1 次）",
+          empty_done.get("ok") is False and empty_done.get("reason") == "parse_failed"
+          and len(host.calls_of("llm.generate")) == calls_before_empty + 1,
+          str(empty_done)[:220])
+    check("空回复文案可操作（换非推理模型 + token 诊断）",
+          "非推理模型" in empty_done.get("error", "") and "80" in empty_done.get("error", ""),
+          str(empty_done.get("error"))[:220])
+    # 反向：response 有正文时绝不用 reasoning（哪怕思考里也有数组）
+    host.llm_reply = reasoning_final
+    host.llm_reasoning = '[{"title": "思考里的假条目", "content": "x", "keys": ["x"], "source_excerpt": "小镜在便利店上夜班。"}]'
+    priority_sub = await plugin.api_lorebook_draft(document=doc)
+    priority_done = await poll_draft(plugin, priority_sub["job_id"])
+    check("response 优先于 reasoning",
+          priority_done.get("ok") and priority_done["drafts"][0]["title"] == "夜班",
+          str(priority_done)[:220])
+    host.llm_reply = "[]"
+    host.llm_reasoning = ""
 
     # 拆完关掉开关，后续段落回到「零 LLM」基线
     back_off = default_config(module, tmp_root)

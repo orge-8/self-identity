@@ -92,6 +92,44 @@ _CHARS_PER_ENTRY = 60
 #: 搬运任务不需要创造性
 DEFAULT_TEMPERATURE = 0.2
 
+# ── v1.8.1 推理模型兼容（真机报错「模型返回空内容」根因修复）──────────────
+#
+# ★ 宿主 1.4.5 源码核实（不是猜测）：
+#   - ``openai_client.py`` 非流式/流式两条解析路径都只在
+#     「content、reasoning、tool_calls **三者全空**」时才抛 EmptyResponseException；
+#     content 空而 reasoning 非空时**正常返回 success=True**。
+#   - ``LLMResponseResult.response`` 只拼接 AssistantMessageItem、
+#     ``reasoning`` 只拼接 ReasoningItem，两者完全独立。
+#   ⇒ 推理模型（deepseek-r1 / qwq / glm-z1 等）把 max_tokens 预算全烧在
+#     思考上、或把最终答案写进思考末尾时，payload 就是
+#     ``{"success": True, "response": "", "reasoning": "……"}``。
+#     v1.8.0 只读 response，把这种**成功调用**误判成「模型返回空内容」。
+#
+# 修复分三层（职责分离，见 response_text_from_payload 的注释）：
+#   1. reasoning 里若有可完整解析的 JSON 数组 → 兜底抽取（取最后一个，
+#      思考过程中的举例数组不会被误取）；
+#   2. 补跑时给 max_tokens 叠加思考预算，让正文有足够额度写出来；
+#   3. response 与 reasoning 都没有可用内容 → **不重试**（重试只会重复
+#      烧思考 token），直接报可操作的错误（换非推理模型/调大预算）。
+
+#: 推理模型思考预算（token）。仅在「response 空但 reasoning 非空」后的
+#: 补跑中叠加到正文预算上。4096 覆盖主流推理模型的常见思考量；
+#: 思考特别长的模型仍可能耗尽，此时走第 3 层快速失败并给出换模型建议。
+#: ⚠ 不动首跑预算：v1.7.0 的教训是「固定大额度让慢模型铺满输出必超时」，
+#: 首跑保持按条数自适应的小预算，只有确认撞上推理模型才加量。
+THINKING_TOKEN_BUDGET = 4096
+
+#: 「成功调用但无可用正文」的统一错误文案（可操作，不误导去查格式）。
+EMPTY_RESPONSE_HINT = (
+    "模型没有输出正文（推理模型常见：思考耗尽了输出预算，或答案只写在思考里）。"
+    "请在配置页把 LLM 模型换成非推理模型，或调大输出 token 预算后重试"
+)
+
+
+def thinking_token_budget() -> int:
+    """补跑时叠加的思考预算（独立函数便于测试与将来配置化）。"""
+    return THINKING_TOKEN_BUDGET
+
 # ══════════════════════════════════════════════════════════════ 摘要模式（v1.8.0）
 #
 # ★ 与拆解是**两条独立链路**，刻意不共用校验：
@@ -493,6 +531,50 @@ def extract_json_array(text: str) -> List[Any]:
     raise DraftParseError("模型输出不是 JSON 数组")
 
 
+def reasoning_fallback_text(payload: Any) -> str:
+    """v1.8.1：response 为空时，从 reasoning 里兜底抠 JSON 数组文本。
+
+    推理模型偶尔把最终答案写在思考末尾（而非正式回复）。此时宿主
+    payload 的 ``response`` 为空、``reasoning`` 非空（见模块头部注释）。
+    本函数在 reasoning 里找**最后一个能完整解析的 JSON 数组**并返回其
+    文本；找不到返回 ``""``（调用方据此走快速失败，不做无谓重试）。
+
+    ★ 为什么取「最后一个」而不是第一个：思考过程常含举例数组
+    （「输出形如 [{"title": "示例"}]」），真正的最终答案在思考末尾。
+    ★ 为什么用 JSONDecoder.raw_decode 而不是「首 [ 末 ]」截取：
+    思考文本里若有多个数组，首末截取会把它们之间的散文也圈进来导致
+    解析失败；raw_decode 从每个 ``[`` 尝试完整解析，只认真正闭合的数组。
+    ★ 为什么解析成功后要跳过整个数组跨度：条目内部有嵌套数组
+    （``"keys": ["身高", "多高"]``），它的起始位置比外层数组更靠后，
+    逐字符扫描会把它误当成「最后一个数组」。跳过已解析数组的内部，
+    嵌套数组就永远不是候选（实测用例 test_reasoning_fallback_extracts_trailing_array
+    在修复前正是被 keys 数组截胡）。
+    ★ 安全边界：兜底文本与正常 response 走**同一套**后续校验
+    （拆解逐字子串 / 摘要段号溯源），reasoning 里的编造内容同样会被拦。
+    """
+    if not isinstance(payload, Mapping):
+        return ""
+    reasoning = payload.get("reasoning")
+    if not isinstance(reasoning, str) or not reasoning.strip():
+        return ""
+    decoder = json.JSONDecoder()
+    found: Optional[str] = None
+    pos = reasoning.find("[")
+    while pos != -1:
+        try:
+            value, end = decoder.raw_decode(reasoning[pos:])
+        except ValueError:
+            pos = reasoning.find("[", pos + 1)
+            continue
+        if isinstance(value, list):
+            # ⚠ end 是相对切片 reasoning[pos:] 的索引，换算回原串要加 pos
+            found = reasoning[pos : pos + end]
+            pos = reasoning.find("[", pos + end)  # 跳过整个数组，内部嵌套不作候选
+        else:
+            pos = reasoning.find("[", pos + 1)
+    return found or ""
+
+
 # ══════════════════════════════════════════════════════════════ 防扩写校验
 
 
@@ -636,7 +718,13 @@ def usage_from_payload(payload: Any) -> Dict[str, int]:
 
 
 def response_text_from_payload(payload: Any) -> str:
-    """从 ``llm.generate`` 返回里取文本（兼容 response / content 两种字段名）。"""
+    """从 ``llm.generate`` 返回里取**正式回复**文本（response / content / text）。
+
+    ⚠ v1.8.1 刻意**不读 reasoning**：思考过程不是正式回复，直接当正文
+    会把「好的，我来拆解……」这类思考散文喂给解析器。reasoning 的兜底
+    抽取是 :func:`reasoning_fallback_text` 的职责（只认完整 JSON 数组），
+    由调用方在 response 为空时显式启用——职责分离，两条路径都可单测。
+    """
     if isinstance(payload, str):
         return payload
     if not isinstance(payload, Mapping):
@@ -667,6 +755,11 @@ __all__ = [
     "describe_rejection",
     "usage_from_payload",
     "response_text_from_payload",
+    # v1.8.1 推理模型兼容
+    "THINKING_TOKEN_BUDGET",
+    "EMPTY_RESPONSE_HINT",
+    "thinking_token_budget",
+    "reasoning_fallback_text",
     # v1.8.0 摘要模式（独立链路，不共用拆解校验）
     "MAX_SUMMARY_CONTENT_CHARS",
     "MAX_SUMMARY_ENTRIES",

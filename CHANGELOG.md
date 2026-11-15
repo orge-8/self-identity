@@ -8,6 +8,67 @@
 
 ---
 
+## v1.8.1（2026-11-15）
+
+**一句话**：修真机报错「模型输出无法解析（已尝试 2 次）：模型返回空内容」——推理模型把输出预算烧在思考上、正式回复为空，旧版只读 `response` 把成功调用误判成空。
+
+### 根因（宿主 1.4.5 源码逐层核实，不是猜测）
+
+| 层 | 证据 |
+| --- | --- |
+| Provider 解析 | `openai_client.py` 流式/非流式两条路径都只在「content、reasoning、tool_calls **三者全空**」时才抛 `EmptyResponseException`；content 空而 reasoning 非空 → **正常返回** |
+| 服务层 | `LLMResponseResult.response` 只拼接 `AssistantMessageItem`、`reasoning` 只拼接 `ReasoningItem`，两者完全独立；`to_capability_payload()` 同时带 `response` 与 `reasoning` |
+| 插件侧 | `response_text_from_payload` 只认 `response/content/text` ⇒ 推理模型（deepseek-r1 / qwq / glm-z1 等）思考耗尽 `max_tokens`（摘要 4 条仅 400、拆解 12 条 1200）或把答案写进思考末尾时，`success=True` 却被判「模型返回空内容」，补跑同样预算再烧一次，两次耗尽报错 |
+
+### 变更
+
+| 变更 | 说明 |
+| --- | --- |
+| **reasoning 兜底抽取** | `response` 为空时从 `reasoning` 里抠**最后一个能完整解析的 JSON 数组**（`JSONDecoder.raw_decode`，思考中的举例数组不会误取；多数组夹散文时「首 [ 末 ]」截取必坏，故不用）。兜底文本与正常回复走**同一套**防扩写/段号溯源校验，安全边界不降级 |
+| **补跑叠加思考预算** | 首跑解析失败后，补跑 `max_tokens` 叠加 `THINKING_TOKEN_BUDGET=4096`。首跑预算保持 v1.7.0 按条数自适应不变（固定大额度会让慢模型铺满输出超时，教训不丢） |
+| **双空快速失败** | 正文与思考都没有可用内容 → **不重试**（重试只会重复烧思考 token），直接报可操作错误：「换成非推理模型 / 调大输出预算」，附实测 `completion_tokens` 与预算对比佐证「思考耗尽预算」 |
+| 职责分离 | `response_text_from_payload` 刻意仍不读 `reasoning`（思考散文不是正式回复）；兜底是显式独立函数 `reasoning_fallback_text`，两条路径都可单测 |
+
+### 交付实测（2026-11-15）
+
+| 项目 | 结果 |
+| --- | --- |
+| devkit `gate.sh`（唯一入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 59 / WARN 0 / FAIL 0） |
+| 全量 pytest（SDK 2.23.0 隔离环境） | **252 passed / 0 failed**（v1.8.0 为 238，新增 14 条） |
+| 包式加载冒烟 | **PASS 163 / FAIL 0**（v1.8.0 为 158，新增 5 条推理兼容断言） |
+| 官方宿主 `PluginLoader` 探针（MaiBot v1.4.5） | **OK**：`loaded=1`、`components=23`、`caps=5`、`llm_handlers=0`、`instance=yes` |
+
+> 环境备注：本轮 pytest 需 `--basetemp` 指向工作区内目录——系统 Temp 的 pytest 临时目录
+> 清理被本机 safe-delete 钩子拦截（批量删除需确认），导致 pytest 收尾中断、门禁假红。
+> 用 `PYTEST_ADDOPTS="--basetemp=<工作区新目录>"` 走 gate.sh 即全绿，插件代码无关。
+
+### 本版开发期抓出的问题（已修，有复现用例）
+
+| 问题 | 后果 | 修法与证据 |
+| --- | --- | --- |
+| **reasoning 兜底被嵌套数组截胡** | 逐字符扫描 `[` 时，条目内部 `"keys": ["夜班", "工作"]` 的起始位置比外层数组更靠后，被误当成「最后一个数组」⇒ 兜底抽出 keys 数组、草稿全丢 | `raw_decode` 解析成功后**跳过整个数组跨度**再找下一个 `[`，嵌套数组永远不是候选。`test_reasoning_fallback_extracts_trailing_array` 等 3 条纯模块用例在修复前失败、修复后通过 |
+
+### 复现与反向验证（新增 14 条用例）
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_api_reasoning_only_payload_recovers_drafts` | ★ 真机场景复现：response 空 + reasoning 含最终数组 → 修复后成功、只调 1 次 |
+| `test_reasoning_fallback_takes_last_array_not_example` | 思考举例数组不混入（取最后一个） |
+| `test_reasoning_fallback_handles_multiple_arrays_with_prose` | 多数组夹散文：raw_decode 逐个试解析，首末截取必坏的场景 |
+| `test_api_response_takes_priority_over_reasoning` | response 有正文时绝不用 reasoning |
+| `test_api_reasoning_fabrication_still_rejected` | reasoning 里编造的内容同样被防扩写校验丢弃 |
+| `test_api_both_empty_fails_fast_without_retry` | 双空只调 1 次，文案含换模型建议 + token 诊断 |
+| `test_api_retry_adds_thinking_budget` | 首跑预算不变、补跑 +4096 |
+| `test_summary_api_reasoning_only_recovers` / `..._both_empty_fails_fast` | 摘要链路同样生效（共享 `_draft_generate`） |
+
+### 升级注意
+
+- `config_version` → `1.8.1`；组件数不变（23），**无新增组件**，但建议完整重启以加载新代码。
+- 配置结构零变化；世界书数据一行不动；零新增写盘路径。
+- 用推理模型做拆解/摘要时：首跑仍可能因思考耗尽预算而空回复，但不再误报「空内容」——要么兜底成功，要么给出明确的换模型建议。
+
+---
+
 ## v1.8.0（2026-11-15）
 
 **一句话**：管理效率升级——文档上限抬到 4000 字、新增独立「生成摘要」链路（允许改写 + 段号溯源校验）、条目批量启停。

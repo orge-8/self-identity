@@ -1081,3 +1081,155 @@ def test_lorebook_html_has_summary_and_batch_ui():
     assert "action('batch_toggle'" in html or 'action("batch_toggle"' in html
     # 旧硬编码不得残留
     assert "|| 1500" not in html and ", 1500)" not in html
+
+
+# ══════════════════════════════════════════════════════════════ v1.8.1 推理模型兼容
+#
+# ★ 真机报错复现：「模型输出无法解析（已尝试 2 次）：模型返回空内容」。
+# 根因（宿主 1.4.5 源码核实）：推理模型把输出预算烧在思考上、正式回复为空，
+# 宿主对「content 空 + reasoning 非空」返回 success=True（openai_client
+# 只在三者全空时才抛 EmptyResponseException），旧版只读 response 误判为空。
+
+
+def _reasoning_reply(reasoning: str, *, response: str = "", completion_tokens: int = 400) -> Dict[str, Any]:
+    """宿主真实 payload 形状：success=True、response 空、reasoning 非空。"""
+    return {
+        "success": True,
+        "response": response,
+        "reasoning": reasoning,
+        "prompt_tokens": 100,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 100 + completion_tokens,
+    }
+
+
+def test_reasoning_fallback_extracts_trailing_array():
+    """★ 复现：答案写在思考末尾（response 空）→ 兜底抽出最终数组。"""
+    final = json.dumps([_item()], ensure_ascii=False)
+    reasoning = "用户要拆解设定文档。我需要逐条搬运……最终输出：\n" + final
+    text = draft_si.reasoning_fallback_text(_reasoning_reply(reasoning))
+    assert text == final
+    assert draft_si.extract_json_array(text) == [_item()]
+
+
+def test_reasoning_fallback_takes_last_array_not_example():
+    """★ 反向：思考中的举例数组不得混入——取最后一个完整数组。"""
+    example = '[{"title": "示例", "content": "这是举例"}]'
+    final = json.dumps([_item()], ensure_ascii=False)
+    reasoning = f"输出形如 {example}，但要根据文档来。……最终答案：{final}"
+    text = draft_si.reasoning_fallback_text(_reasoning_reply(reasoning))
+    assert draft_si.extract_json_array(text) == [_item()]
+
+
+def test_reasoning_fallback_handles_multiple_arrays_with_prose():
+    """★ 为什么用 raw_decode 而非「首 [ 末 ]」：多数组夹散文时截取必坏。"""
+    final = json.dumps([_item()], ensure_ascii=False)
+    reasoning = f'先考虑 [1, 2] 这种形式，不行。再想 ["a"] 也不对。最终：{final} 完毕'
+    text = draft_si.reasoning_fallback_text(_reasoning_reply(reasoning))
+    assert draft_si.extract_json_array(text) == [_item()]
+
+
+def test_reasoning_fallback_returns_empty_without_array():
+    assert draft_si.reasoning_fallback_text(_reasoning_reply("我需要先分析文档结构……")) == ""
+    assert draft_si.reasoning_fallback_text(_reasoning_reply("数组没闭合 [{\"title\": ")) == ""
+    assert draft_si.reasoning_fallback_text({"response": "[]"}) == ""
+    assert draft_si.reasoning_fallback_text(None) == ""
+    assert draft_si.reasoning_fallback_text("纯字符串") == ""
+
+
+def test_response_text_still_ignores_reasoning():
+    """★ 反向（职责分离）：正式回复提取器不读 reasoning，兜底是显式独立路径。"""
+    payload = _reasoning_reply("思考过程……", response="")
+    assert draft_si.response_text_from_payload(payload) == ""
+    payload["response"] = '[{"title":"a"}]'
+    assert draft_si.response_text_from_payload(payload) == '[{"title":"a"}]'
+
+
+def test_thinking_budget_is_positive_constant():
+    assert draft_si.thinking_token_budget() == draft_si.THINKING_TOKEN_BUDGET > 0
+    # 首跑预算保持 v1.7.0 自适应上限不变（思考预算只叠加在补跑上）
+    assert draft_si.suggest_max_tokens(12) == draft_si.DEFAULT_MAX_TOKENS == 1200
+
+
+def test_empty_response_hint_is_actionable():
+    hint = draft_si.EMPTY_RESPONSE_HINT
+    assert "非推理模型" in hint and "预算" in hint
+
+
+def test_api_reasoning_only_payload_recovers_drafts(tmp_path: Path):
+    """★ 真机场景复现（修复后）：response 空 + reasoning 含最终数组 → 成功。
+
+    修复前这里会报「模型输出无法解析（已尝试 2 次）：模型返回空内容」。
+    """
+    final = json.dumps([_item()], ensure_ascii=False)
+    reply = _reasoning_reply("让我想想怎么拆……好了，最终答案：\n" + final)
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["state"] == "done"
+    assert len(result["drafts"]) == 1
+    assert result["attempts"] == 1, "兜底成功不该再烧一次补跑"
+    assert len(llm.calls) == 1
+
+
+def test_api_response_takes_priority_over_reasoning(tmp_path: Path):
+    """★ 反向：response 有正文时绝不用 reasoning（哪怕思考里也有数组）。"""
+    decoy = json.dumps([_item(title="思考里的假条目", source_excerpt="她幼年在研究所长大，编号 A-07。")],
+                       ensure_ascii=False)
+    reply = _reasoning_reply("思考……" + decoy, response=json.dumps([_item()], ensure_ascii=False))
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_draft(plugin)
+    assert result["ok"] is True
+    assert result["drafts"][0]["title"] == "过去"
+
+
+def test_api_reasoning_fabrication_still_rejected(tmp_path: Path):
+    """★ 反向（安全边界不降级）：reasoning 兜底文本走同一套防扩写校验。"""
+    fabricated = _item(title="真实身份", content="她其实是人造人", source_excerpt="她其实是人造人")
+    reply = _reasoning_reply("编一个……" + json.dumps([fabricated], ensure_ascii=False))
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_draft(plugin)
+    assert result["state"] == "done"
+    assert result["drafts"] == [], "reasoning 里编造的内容同样对不上原文，必须丢弃"
+    assert "对不上原文" in result.get("error", "")
+
+
+def test_api_both_empty_fails_fast_without_retry(tmp_path: Path):
+    """★ 反向：正文与思考皆空 → 只调 1 次（重试只会重复烧思考 token）。"""
+    reply = _reasoning_reply("我需要分析文档……（思考耗尽预算，没写正文）", completion_tokens=400)
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_draft(plugin)
+    assert result["ok"] is False and result["state"] == "failed"
+    assert result["reason"] == "parse_failed"
+    assert len(llm.calls) == 1, "双空必须快速失败，不做无谓补跑"
+    assert "非推理模型" in result["error"]
+    assert "400" in result["error"] and "预算" in result["error"], "附 token 诊断佐证预算耗尽"
+
+
+def test_api_retry_adds_thinking_budget(tmp_path: Path):
+    """首跑格式坏（response 非空）→ 补跑 max_tokens 叠加思考预算。"""
+    plugin, llm = _draft_plugin(tmp_path, [{"success": True, "response": "不是 JSON"}, _reply([_item()])])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["attempts"] == 2
+    base = draft_si.suggest_max_tokens(result["max_entries"])
+    assert llm.calls[0]["max_tokens"] == base, "首跑预算保持自适应不变"
+    assert llm.calls[1]["max_tokens"] == base + draft_si.thinking_token_budget()
+
+
+def test_summary_api_reasoning_only_recovers(tmp_path: Path):
+    """摘要链路同样享受 reasoning 兜底（共享 _draft_generate）。"""
+    final = json.dumps([_summary_item()], ensure_ascii=False)
+    reply = _reasoning_reply("概括一下……最终：\n" + final)
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_summary(plugin)
+    assert result["ok"] is True and result["mode"] == "summary"
+    assert len(result["drafts"]) == 1
+    assert result["attempts"] == 1
+
+
+def test_summary_api_both_empty_fails_fast(tmp_path: Path):
+    reply = _reasoning_reply("思考……没正文", completion_tokens=680)
+    plugin, llm = _draft_plugin(tmp_path, [reply])
+    result = _run_summary(plugin)
+    assert result["ok"] is False and result["reason"] == "parse_failed"
+    assert len(llm.calls) == 1
+    assert "非推理模型" in result["error"]

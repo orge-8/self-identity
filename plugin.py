@@ -36,7 +36,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.8.0"
+SUPPORTED_CONFIG_VERSION = "1.8.1"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -2003,6 +2003,9 @@ class SelfIdentityPlugin(MaiBotPlugin):
         v1.7.0：``timeout_seconds`` 是**后台任务**总预算（默认 90s，可配 10~300），
         不再是宿主 10s 硬墙下的 8.5s 自我了断。max_tokens 按条数自适应。
         v1.8.0：``mode="summary"`` 走摘要提示词与摘要 token 预算（独立链路）。
+        v1.8.1：推理模型兼容——response 空但 reasoning 含完整 JSON 数组时兜底
+        抽取；补跑叠加思考预算；两者皆空**不重试**直接报可操作错误
+        （重试只会重复烧思考 token，见 draft_si 模块头部注释）。
         """
         if mode == "summary":
             prompts = [
@@ -2054,10 +2057,31 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 last_error = RuntimeError(str(raw.get("error") or "模型调用失败"))
                 continue
             text = draft_si.response_text_from_payload(raw)
+            if not text.strip():
+                # v1.8.1 推理模型场景：宿主对「content 空 + reasoning 非空」
+                # 返回 success=True（openai_client 只在三者全空时才抛异常）。
+                # 先试 reasoning 兜底（只认完整 JSON 数组，思考举例不会误取）。
+                fallback = draft_si.reasoning_fallback_text(raw)
+                if fallback:
+                    text = fallback
+                else:
+                    # 正文与思考都没有可用内容：重试只会重复烧思考 token，
+                    # 直接失败并给可操作建议。附实测 completion_tokens 佐证
+                    # 「预算被思考耗尽」（等于 max_tokens 即 finish_reason=length）。
+                    used = usage.get("completion_tokens", 0)
+                    detail = (
+                        f"（本次输出 {used} token，预算 {max_tokens}，疑似思考耗尽预算）"
+                        if used
+                        else ""
+                    )
+                    raise draft_si.DraftParseError(draft_si.EMPTY_RESPONSE_HINT + detail)
             try:
                 draft_si.extract_json_array(text)
             except draft_si.DraftParseError as exc:
                 last_error = exc
+                # v1.8.1：补跑叠加思考预算——首跑已证明模型在思考上烧掉了
+                # 正文额度，补跑不加量只会重蹈覆辙。首跑预算保持自适应不变。
+                max_tokens += draft_si.thinking_token_budget()
                 continue
             return text, usage_total, attempt
         if isinstance(last_error, draft_si.DraftParseError):
