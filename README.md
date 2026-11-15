@@ -1,83 +1,108 @@
-# self-identity 自我身份档案
+# self-identity 自我身份世界书
 
-为 Bot 提供结构化的「我是谁」中枢：档案检索、人设图库与原图、QQ 头像，外加声明校验防漂移。
-**图像身份判定（「图里是不是我」）由角色识别插件 [char-recog](https://github.com/orge-8/char-recog) 承担**——
-本插件通过 `self_character` 配置在档案卡里生成识别指引，二者配置层联动、无运行时耦合。
+给 Bot 一本**可检索的自我设定世界书（Lorebook）**：条目支持主/次关键词（AND / OR / NOT）、常驻、
+分组、优先级、插入顺序、扫描深度与 token 预算裁剪；配套多套装扮人设图库、QQ 头像与声明自检。
+自带**三页管理 WebUI**（世界书条目 CRUD + 命中试跑 / 图库浏览上传删除改标签 / 诊断与宿主人设只读漂移比对）。
 
-主配置的 `[personality]` 管**每轮都在的人设与行为风格**，本插件管**结构化身份档案 / 图库 / 自我信息检索 / 自检**——
-二者互补且不重复：插件**运行时完全被动、零 LLM 依赖**，不改写任何模型请求；`/人设卡片` 把档案渲染成文本，
-由你决定要不要粘进宿主配置（见「与宿主 [personality] 的分工」）。
+**保持零 hook**：不改写任何模型请求。条目**只在 planner 主动调用 `search_self_information` 时才进入上下文**——
+这是刻意保留的设计边界，代价与对冲手段见「零 hook 的代价与对冲」。
+**图像身份判定（「图里是不是我」）由角色识别插件 [char-recog](https://github.com/orge-8/char-recog) 承担**，
+本插件零 LLM 依赖，只在 `self_character` 非空时给出识别指引文本。
 
-- 插件 ID：`org.mai-mai.self-identity`
-- 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（v1.3.1，MIT）的思路重写，修复其易用性窟窿（配置热重载不生效、ID 与路径耦合、无模糊匹配等）。
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.5.0**
+- 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
+- 世界书条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
+
+## v1.5.0 变了什么（升级必读）
+
+| 变更 | 说明 |
+| --- | --- |
+| 定位从「人设卡片」转向「世界书」 | 删除 `/人设卡片` 命令、卡片渲染与 `[profile] max_card_chars`；`[profile]` **保留**，改为生成常驻条目 |
+| 条目落自有 JSON | 全部条目搬到 `<MaiBot根>/data/plugins/org.mai-mai.self-identity/lorebook.json`，在**插件目录之外**，整目录替换不丢 |
+| 旧 `[general] infos` 只读兼容 | 首启**一次性幂等**导入世界书；旧配置**不删除**，可回滚。之后改配置里的 infos 不再生效（会打一次 WARNING） |
+| 删除迁移壳 | `compare_with_self_image` 在 v1.4.0 是指引壳，**v1.5.0 彻底移除**；旧提示词里的调用请改掉 |
+| 新增三页 WebUI | 侧栏「自我身份世界书」工作区：世界书 / 人设图库 / 诊断（custom HTML，宿主 WebUI 协议 v2） |
+| 全部命令加管理员鉴权 | 4 个命令 fail-closed：`is_local_operator` 或 `[admin] admin_ids`，**空名单 = 只有本机操作者可用** |
+| 原图进上下文前压缩 | `[identity_image] context_max_edge`（默认 2048 px 长边）；只影响送模型的图，不动磁盘原图，不改 15 MB 读取上限 |
+| 检索接入 token 预算 | `[search] token_budget`（默认 1200）；装不下的**整条省略，不截断正文** |
+| 空条件检索不再报错 | 不传 query/title/keyword 时返回**常驻条目**（「我是谁」底座） |
+| 宿主版本下限抬到 1.3.19 | custom WebUI + `personality.get_current` 需要较新宿主；上限按实测 **1.4.5** |
 
 ## 功能
 
 | 能力 | 类型 | 说明 |
 | --- | --- | --- |
-| `search_self_information` | Tool | 检索自我档案：打分阈值 + 多关键词 AND + 空条目守卫 |
-| `view_all_image` | Tool | 分页浏览人设图库缩略图（PIL 512px 惰性生成；页码越界自动夹取并提示；显示装扮标签） |
-| `get_self_image` | Tool | 获取人设原图：**装扮标签 tag** / 序号 / 精确名 / ID / 模糊名 / `random` |
+| `search_self_information` | Tool | 世界书检索：主关键词 OR → 次要逻辑过滤 → 常驻并入 → token 预算裁剪；`query`/`title`/`keyword` 可组合，留空只返回常驻条目 |
+| `view_all_image` | Tool | 分页浏览人设图缩略图（PIL 512px 惰性生成；页码越界自动夹取；显示装扮标签） |
+| `get_self_image` | Tool | 取人设原图：**装扮标签 tag** / 序号 / 精确名 / ID / 模糊名 / `random`；进上下文前按长边压缩 |
 | `get_self_avatar` | Tool | 读 `bot.qq_account` → qlogo.cn 高清头像，httpx 异步 + 24h 磁盘缓存 |
-| `verify_self_claim` | Tool | 校验一句关于自己的说法 → `符合 / 冲突 / 档案无记录` + 依据条目（防人设漂移） |
-| `compare_with_self_image` | Tool（迁移指引壳） | **v1.4.0 起不再做视觉比对**：调用即返回迁移说明，指向 char-recog 的 `recognize_character_image`；计划 v1.5.0 移除 |
-| `/人设状态` | Command | 条目数 / 图库数 / 装扮标签 / 基准参考图 / 档案卡长度 / **图像判定联动状态** |
-| `/人设卡片`（别名 `/身份卡片`、`/人设卡`） | Command | 输出**可直接粘贴**到宿主配置的身份档案卡；`self_character` 非空时自动附识别指引段 |
-| `/人设刷新` | Command | 重扫图库 + 重载配置（热生效，无需重启） |
-| `/人设图库` | Command | 文本图库清单（带标签，给人看） |
+| `verify_self_claim` | Tool | 校验一句关于自己的说法 → `符合 / 冲突 / 档案无记录` + 依据条目（素材来源为世界书条目） |
+| `/世界书状态` | Command | 条目数 / 常驻数 / 分组 / 预算 / 图库 / 落盘路径 / **运行模式** / 识别指引 |
+| `/世界书` | Command | 文本条目清单（标题 + 关键词 + 常驻标记，给人看；编辑去 WebUI）。组件名 `lorebook_entries` |
+| `/世界书刷新` | Command | 重扫图库 + 重新读盘世界书 + 同步 profile 常驻条目 |
+| `/人设图库` | Command | 文本图库清单（带标签） |
+| 世界书页 | WebUI | 条目 CRUD、启停、分组/搜索筛选、分页、**命中试跑**（看这句话命中谁、被预算挤掉谁） |
+| 人设图库页 | WebUI | 缩略图浏览、上传、删除、改装扮标签、重扫 |
+| 诊断页 | WebUI | 世界书统计 / 落盘路径 / 图库状态 / **宿主人设只读漂移比对** / 图像判定联动 |
 
+组件合计 **19 个**（5 Tool + 4 Command + 10 API），capabilities **4 项**。
 图片 ID 为**纯内容哈希**（sha1 前 12 位）：改名/挪目录不换 ID，改内容才换。
 
-## 与角色识别插件（char-recog）的分工（v1.4.0）
+## 零 hook 的代价与对冲
 
-v1.3.x 的 `compare_with_self_image` 用 VLM 比对「这张图是不是我」：90s 级延迟、token 费用、
-输出可能截断。而 char-recog 用**每角色一个本地二分类模型**做同样的判定：毫秒级、零 token、
-收到图片自动附角色标注。两者能力重叠，v1.4.0 起判定整体移交 char-recog：
+这是本插件最需要理解的一件事，**不是 bug，是设计取舍**：
 
 ```
-用户发图 → char-recog 自动标注角色（本地模型）
-         → 模型看到标注「鸣澜」即知道「这是我自己」
-         → 需要确认时调 recognize_character_image(message_id, character="鸣澜")
-         → 档案细节查 search_self_information，口头声明用 verify_self_claim 自检
+条目存在 lorebook.json  ──✗ 不会自动进上下文
+                        └─✓ planner 调 search_self_information → 命中条目进上下文
 ```
 
-**联动方式（配置层，无运行时耦合）**：char-recog 没有「哪个角色是 Bot 自己」的标记，
-两插件之间也没有运行时互调通道（工具只能由宿主 planner 调用）。所以联动靠两件事：
+| 方面 | 现状 |
+| --- | --- |
+| 模型不调工具时 | 条目**等于不存在**，Bot 会凭印象作答（人设漂移） |
+| 为什么不加 hook | v1.1.0–v1.2.0 曾用 hook 注入身份卡：落点冗余、提示不可执行（replyer 链路没有工具定义）、只活一次请求、把插件永久挂在回复主链上。v1.3.0 已移除，v1.5.0 继续不回归 |
+| 对冲 1：工具描述强引导 | `search_self_information` 描述首句就是「回答任何关于你自己的问题前必须先调用本工具」 |
+| 对冲 2：宿主 behavior_style | **建议你自己写一句**（planner 能看工具，replyer 不能），见下 |
+| 对冲 3：状态命令显式标注 | `/世界书状态` 固定输出「运行模式：工具检索（零 hook，不自动注入）」 |
+| 对冲 4：诊断页 mode_note | 诊断面板同样标注，避免误以为条目已经生效 |
 
-1. 本插件 `[profile] self_character` 填 char-recog 里代表 Bot 自己的角色名（如「鸣澜」）；
-2. `/人设卡片` 自动在卡片末尾附一段识别指引（标注为该角色即是你 + 工具调用方法），
-   随卡片粘进宿主 `[personality] behavior_style`（planner 能调工具）即每轮生效。
+**推荐在宿主 `bot_config.toml` 的 `[personality] behavior_style` 里加一句**（这是让身份稳定生效的关键）：
 
-前提与边界：
+```
+回答任何关于你自己的问题（名字、外貌、性格、喜好、经历、人际关系）之前，
+先调用 search_self_information 查世界书，按查到的内容回答；查不到就说不知道，不要凭印象编。
+被人质疑设定时用 verify_self_claim 自检。
+```
 
-- 该角色必须已加入 char-recog 的 `characters` 且**模型已训练启用**（每角色 ≥20 图组才能训，
-  样本量与精确率的关系见 char-recog README）；名字必须与 char-recog 配置完全一致，本插件无法跨插件校验；
-- `self_character` 留空 = 不联动，行为与旧版一致（老用户零感知）；
-- char-recog 未安装/未启用时，指引里的工具调用会失败——模型会看到工具不存在的报错，不影响其它功能；
-- 本插件不再调用任何视觉模型：`[vision]` 配置节、`llm.generate` / `message.get_recent` 能力已移除。
+> 注意分工：`behavior_style` 给 **planner**（能调工具），`personality` / `reply_style` 给 **replyer**（不能调工具）。
+> 把工具调用句写进 `personality` 是无效指令，请改写成陈述句或删掉。
 
 ## 安装
 
 1. 把整个 `self-identity/` 目录放进 MaiBot 的 `plugins/` 目录（替换升级：**整目录替换**）。
-2. **完整重启 MaiBot**（新组件与 capabilities 只在启动时注册，热重载不生效）。
-3. 启动后 Runner 会自动生成 `config.toml`；在 WebUI「插件管理」里确认插件已加载，并填写 `[profile]` 与 `infos`。
-4. 想让身份**每轮都生效**：执行 `/人设卡片`，把输出粘进 `bot_config.toml` 的 `[personality]`（见下节）。
-5. 想联动图像判定：安装 char-recog、训练并启用代表 Bot 自己的角色模型，然后在本插件
-   `[profile] self_character` 填该角色名，重新执行 `/人设卡片` 并更新宿主配置里的卡片。
+2. **完整重启 MaiBot**（新组件、capabilities 与 WebUI 声明只在启动时注册，热重载不生效）。
+3. 启动后 Runner 自动生成 `config.toml`；在 WebUI「插件管理」确认已加载。
+4. 填 `[admin] admin_ids`（否则只有本机操作者能用命令），填 `[profile]`（会生成常驻身份条目）。
+5. 打开侧栏「自我身份世界书」工作区，在**世界书**页新建/编辑条目，用**命中试跑**验证关键词。
+6. 把上一节那句引导语写进宿主 `[personality] behavior_style`。
+7. 想联动图像判定：装 char-recog、训练并启用代表 Bot 自己的角色模型，再在 `[profile] self_character` 填该角色名，
+   执行 `/世界书状态` 取识别指引文本，粘进宿主 `behavior_style`。
 
-依赖：仅标准库 + `maibot_sdk`；`Pillow`（缩略图）与 `httpx`（头像下载）缺失时对应功能自动降级，插件仍可加载。
+依赖：仅标准库 + `maibot_sdk`；`Pillow`（缩略图 / 上下文压缩）与 `httpx`（头像下载）缺失时对应功能自动降级，插件仍可加载。
 
-> 从 v1.3.x 升级：`config_version` 升到 `1.4.0`，Runner 按「新默认骨架 + 旧值覆盖」保值重建，
-> `profile` / `[general].infos` 不会丢；残留的 `[vision]` 节被静默忽略。
-> 旧卡片里「调用 compare_with_self_image」的指引请重新执行 `/人设卡片` 替换（旧工具名暂时保留为指引壳，
-> 调用会返回迁移说明，v1.5.0 移除）。
+**版本要求**：宿主 `1.3.19 ~ 1.4.5`，SDK `2.8.0 ~ 2.23.0`。低于 1.3.19 的宿主没有 custom WebUI 协议 v2，
+三页管理界面不可用；`personality.get_current` 缺失时诊断页的漂移比对降级为「不可用」，其它功能不受影响。
+
+> **从 v1.4.0 升级**：`config_version` 升到 `1.5.0`，Runner 按「新默认骨架 + 旧值覆盖」保值重建。
+> 首次启动会把 `[general] infos` 与 `[profile]` 一次性导入 `lorebook.json`（`lorebook.json` 已存在就不再导入）；
+> **旧配置一行都不删**，随时可以退回旧版本。`max_card_chars` 等已删字段按 `extra="ignore"` 静默忽略。
 
 ## 配置
 
 ```toml
 [plugin]
 enabled = true
-config_version = "1.4.0"
+config_version = "1.5.0"
 debug = false
 
 [identity_image]
@@ -85,13 +110,15 @@ image_dir = "self_image"        # 人设原图目录（相对插件目录或绝�
 thumbnail_dir = "image_thumbup" # 缩略图缓存目录（可整目录删除，按需重建）
 thumbnail_max_px = 512
 page_size = 10
+context_max_edge = 2048         # 原图进模型上下文前的长边上限（0 = 不压缩；不动磁盘原图）
 default_reference_tag = "默认"   # 带该标签的图 = 基准参考图（多图时无参调用默认用它）
 
 [search]
-default_limit = 5
-match_threshold = 15.0          # 命中阈值：调低更宽松，调高更严格
+default_limit = 5               # 检索窗口：也决定 scan_depth 的判定基准（上限 20）
+match_threshold = 15.0          # 仅作用于 verify_self_claim 的证据打分，不影响世界书命中
+token_budget = 1200             # 一次检索的 token 预算（0 = 不限）；装不下整条省略
 
-[profile]                        # 结构化身份档案（身份卡素材，默认空模板）
+[profile]                        # 身份档案：自动生成常驻条目（id=profile-identity, order=0, priority=1000）
 name = "小镜"
 role = "一家 24 小时便利店的夜班店员（门店门面，熟客都认识她）"
 appearance = "黑色齐肩短发、棕色瞳孔；藏青色店服围裙，左胸口别着名牌，右腕戴便利店发的电子表"
@@ -99,10 +126,9 @@ personality = "随和爱聊天，记性很好；听到熟悉的歌会不自觉�
 speech_style = "口语短句为主，偶尔蹦出收银台口头禅（「要袋子吗」「会员码看一下」）"
 taboos = "询问年龄"
 background = "大学在读，为了攒学费在便利店打工；自称「深夜货架的值班员」"
-max_card_chars = 400             # /人设卡片 输出长度上限
-self_character = ""              # char-recog 里代表 Bot 自己的角色名；留空 = 不联动（示例：填 "小镜"）
+self_character = ""              # char-recog 里代表 Bot 自己的角色名；留空 = 不联动
 
-[general]                        # 自我信息（配置页里叫「自我信息」节）
+[general]                        # 旧版自我信息（v1.5.0 起只读兼容，首启导入世界书后改了不生效）
 # ⚠ 必须放在 [general] 节里，不能写回根级 [[infos]]（原因见「自我信息为什么在 [general] 节」）
 [[general.infos]]
 title = "名字"
@@ -123,23 +149,74 @@ full_information = "24 小时便利店的夜班店员，负责补货、收银，
 title = "形象细节"
 keywords = ["形象", "外貌", "发型", "制服"]
 full_information = "黑色齐肩短发、棕色瞳孔，藏青色店服围裙，左胸别名牌，右腕戴一只便利店发的电子表。"
+
+[admin]
+admin_ids = []                   # 允许用命令的管理员 QQ；留空 = 只有本机操作者可用（fail-closed）
+
+[lorebook]
+auto_migrate = true              # 首启把旧 infos + profile 一次性导入世界书（幂等）
+warn_legacy_edits = true         # 迁移后仍改 config 里的 infos 时打一次 WARNING
 ```
 
-### 示例档案：小镜（便利店夜班店员，通用模板）
+> `[profile]` 与 `[[general.infos]]` 是一整套**可直接粘贴**的通用模板示例（虚构的便利店夜班店员）。
+> 换成自己的设定时注意权威顺序：① 你写的设定文档 → ② 说话风格（`speech_style` 或宿主 `reply_style`，二选一）
+> → ③ **素材里没有的细节不要凭想象补**——写进世界书的假设定会被 `verify_self_claim` 当成事实来源。
+> v1.3.2 起本包**不附带任何人设图与设定页**，把自己的图放进 `self_image/` 即可。
 
-上面 `[profile]` 与 `[[general.infos]]` 是一整套**可直接粘贴**的通用模板示例（完全虚构的便利店夜班店员），
-换成你自己的设定时注意素材的权威顺序：
+### 世界书条目字段（语义参照 SillyTavern World Info）
 
-1. 你为 bot 写的设定文档——姓名、外貌、背景都以它为准；
-2. 你希望 bot 的说话风格——写在 `speech_style` **或**宿主 `reply_style`（二选一，见下）；
-3. 素材里没有的细节**不要凭想象补**——档案里写了假设定，`verify_self_claim` 会把它当成事实来源。
+条目本体不在 `config.toml` 里，在 `lorebook.json`，由 WebUI 编辑。字段语义：
 
-> v1.3.2 起**本包不附带任何人设图与设定页**（避免二创版权与隐私问题）；
-> 把你自己的图放进 `self_image/` 即可，命名规则见下。
+| 字段 | 默认 | 语义 |
+| --- | --- | --- |
+| `title` | — | 标题（≤120 字符）；`title` 参数按它模糊匹配，命中额外加分 |
+| `content` | — | 正文（≤20000 字符）；进上下文前做尖括号中和（防提示注入） |
+| `keys` | — | **主关键词，OR 语义**：任一出现在检索文本里即命中；命中越长权重越高（≤40 个 × 60 字符） |
+| `secondary_keys` | `[]` | 次要关键词，二次过滤（没有则恒通过） |
+| `secondary_logic` | `and` | `and` 全含 / `or` 任一含 / `not` 全不含（排除词） |
+| `constant` | `false` | **常驻**：不依赖关键词，每次检索都参与（仍受 token 预算约束） |
+| `priority` | `100` | **预算保留优先级，大的先保留**（与 order 相互独立） |
+| `order` | `100` | **插入顺序，小的在前**（决定输出排列，不影响谁被保留） |
+| `group` | `""` | 分组：WebUI 归类展示与筛选，**不参与匹配** |
+| `scan_depth` | `0` | 扫描深度：检索窗口 > 该值时该条目不参与；`0` = 不限。窗口由 `limit`/`default_limit` 决定 |
+| `enabled` | `true` | 停用条目不参与检索与声明校验 |
+| `source` | `webui` | 来源标记；`profile` 表示由 `[profile]` 自动同步，一旦在 WebUI 手改就变 `webui`，热重载不再覆盖 |
+| `token_estimate` | 派生 | 自动估算（CJK 逐字 1 token，其余 4 字符 1 token），供预算裁剪 |
+
+**刻意不实现**：`sticky` / `cooldown` / `delay` / 递归扫描——它们全部依赖「每轮自动注入」这个本插件不具备的时机，
+实现了也无法生效（假功能比没有更糟）。
+
+**匹配与裁剪流程**（确定性，可单测）：
+
+```
+主关键词 OR 命中 → 次要逻辑过滤 → 常驻并入 → 按 score 排序截到窗口
+   → 预算裁剪：常驻先占位(priority↓) → 普通条目 priority↓ → score↓ → order↑
+   → 单条装不下就整条跳过（不截断正文）→ 输出按 order 升序
+```
+
+**空关键词条目会被拒绝保存**（除非勾 `constant`）——没有关键词又非常驻的条目永远命不中，等于静默丢数据。
+迁移时旧 infos 里没关键词的条目会**自动转成常驻**，不会丢。
+
+### 条目为什么不放 config.toml（宿主 1.4.5 源码核实的能力边界）
+
+不是偏好问题，是插件写不了宿主配置：
+
+| 候选落点 | 为什么不行 |
+| --- | --- |
+| 宿主 `config.set` | SDK `ConfigCapability` 只有 `get` / `get_plugin` / `get_all`，**宿主没有 set** |
+| 宿主数据库 | `database.save` 只认宿主自有模型，插件不能建表 |
+| `config_widgets` 运行时控件 | 契约明确「不参与 TOML 配置」，刷新即丢 |
+| **插件自有 JSON** | ✅ 唯一可写落点：`ctx.paths.data_dir/lorebook.json` |
+
+`data_dir` = `<MaiBot根>/data/plugins/org.mai-mai.self-identity/`，**在插件目录之外**，
+所以「整目录替换 + 完整重启」的真机部署流程不会丢世界书。写盘走**临时文件 + 原子替换**，
+坏文件**不覆盖**（保留原文件让你手工救回，插件降级运行并在状态/诊断里报错）。
+
+容量护栏：文件 ≤4 MB、条目 ≤500 条、正文 ≤20000 字符、id 只允许 `[A-Za-z0-9_-]`（绝不参与路径拼接）。
 
 #### 自我信息为什么在 `[general]` 节（v1.3.1 修复的静默丢数据缺陷）
 
-v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），看起来更自然，但真机上「配置页加了条目、`/人设状态` 永远 0 条」。根因是三方契约不合：
+v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置页加了条目、状态永远 0 条」。根因是三方契约不合：
 
 | 环节 | 行为 |
 | --- | --- |
@@ -147,77 +224,46 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），看起来更自然�
 | SDK Schema | 把**根级字段**归入一个**合成的 `general` 节**（`maibot_sdk/config.py::generate_plugin_config_schema`） |
 | 根配置模型 | `PluginConfigBase` 是 `extra="ignore"` ⇒ 收到的 `{"general": {"infos": [...]}}` 整节被丢掉 |
 
-修法是把 `infos` 声明进一个**真实存在的 `general` 节**（节名与宿主约定的落点一致），读写两侧就对上了。
-同时保留向后兼容：旧 `config.toml` 的根级 `[[infos]]` 仍可用，
-插件在归一化时会把它迁进 `[general]`（两处都有值时以 `[general]` 为准并打 WARNING，绝不静默覆盖）。
-
-要点：
-
-- `name` 必填——`verify_self_claim` 的名字冲突判定只依赖它；
-- `taboos` 用逗号分隔多个忌讳词，命中即判「冲突」（示例模板里是「询问年龄」）；
-- `appearance` 写得具体（发色/瞳色/服装/配饰），它是档案卡与自我检索的素材；
-- `self_character` 与 char-recog 的角色名**完全一致**才有效；该角色模型须已训练启用；
-- `speech_style` 建议**只写一套**：要么写在这里（用 `/人设卡片` 拷进宿主 `[personality] reply_style`），
-  要么直接写在宿主 `reply_style` 里——两边都写风格就是两份措辞，模型可能同时执行两套约束；
-- 带文字排版的设定页**别放进图库**——这类图放在插件目录外的文档位置即可，`image_dir` 只放要给模型看的图。
-- 图库多于一张时，无参调用取**带「默认」标签**的那张；没有标记「默认」的图且多于一张时，
-  必须显式给 `tag` / `image_index` / `image_name`（可传 `random`）——这是刻意设计：宁可要求指明，也不要拿错图。
-
-### 与宿主 `[personality]` 的分工（v1.3.0：改由宿主承载，插件不再注入）
-
-宿主自己就把人设每轮填进两个模型请求里（`prompts/<语言>/` 下的模板占位符）：
-
-| 占位符 | 填充源 | 谁在看 | 作用 |
-| --- | --- | --- | --- |
-| `{identity}` | `[personality] personality` | replyer（写回复文本的模型） | 「你是谁」（模板里还会自动加「你的名字是{nickname}」） |
-| `{reply_style}` | `[personality] reply_style` | replyer | 说话风格 |
-| `{behavior_style}` | `[personality] behavior_style` | planner（决定做什么、能调工具的模型） | 行为风格 |
-| 超短机制 | `[personality] multiple_reply_style` | replyer | 概率性极短回复 |
-
-**v1.1.0–v1.2.0 里本插件用 hook 主动注入身份卡，v1.3.0 已移除**：注入落在紧邻 `{identity}` 的最冗余位置、
-提示不可执行（replyer 链路没有工具定义）、只活一次请求、且把插件永久挂在回复主链上。
-现在的关系是：**插件生成文本、宿主承载身份**，结构上不存在重复，也不碰回复主链。
-
-#### 想让身份「每轮都生效」：用 `/人设卡片`
-
-```
-/人设卡片
-```
-
-输出形如（`self_character` 非空时末尾多一段识别指引）：
-
-```
-🪞 身份档案卡（复制下面分隔线之间的内容）
-用途：粘进宿主 bot_config.toml 的 [personality]，每轮都会生效：
-· 想让它影响「怎么说话」→ 填 personality（replyer 的 {identity}）
-· 想让它影响「怎么决策」→ 填 behavior_style（planner 的 {behavior_style}，planner 能调工具）
-本插件不再主动注入，避免与宿主 personality 出现同一诉求的两套措辞。
-卡片末尾的「图像身份判定」段含工具调用，请随卡片粘进 behavior_style。
-──────────
-我是小镜。
-身份定位：…
-外貌：…
-另有 4 条自我信息（名字、喜欢的食物、…），细节需要时调用 search_self_information 查询。
-图像身份判定：收到的图片会由角色识别插件自动附上角色标注，标注为「小镜」的图片就是你自己。需要确认某张图时，调用 recognize_character_image(message_id=当前消息ID, character="小镜")；得分达到该角色阈值即命中。不要凭画面印象自行断定图中角色。
-──────────
-```
-
-推荐分工：
-
-- **宿主 `[personality]`**：`personality` 写「是谁 + 性格」、`reply_style` 写说话风格、`behavior_style` 写行为准则；
-- **本插件**：结构化细节（生日/人际关系/来历…）、人设图库、`verify_self_claim` 自检、识别指引生成；
-- **char-recog**：图片角色判定（自动标注 + `recognize_character_image` 工具）；
-- 卡片里「调用 search_self_information / recognize_character_image」的句子**只在粘进 `behavior_style` 时可执行**
-  （planner 有工具）；粘进 `personality` 时建议删掉这些句子，或改成陈述句。
+修法是把 `infos` 声明进一个**真实存在的 `general` 节**。v1.5.0 保留该节仅作**旧配置兼容与回滚**：
+`lorebook.json` 存在后，这里改了也不生效（会打一次 WARNING 提示去 WebUI 编辑）。
+旧 `config.toml` 的根级 `[[infos]]` 仍能被识别并迁进 `[general]`（两处都有值时以 `[general]` 为准并告警）。
 
 ## 命令
 
-| 命令 | 说明 |
+**4 个命令全部需要管理员权限**（fail-closed）。判定顺序：`is_local_operator`（控制台/本机操作者）直接过 →
+否则把消息发送者 ID 与 `[admin] admin_ids` 比对（兼容 `qq:` 前缀形式）→ 任何异常判否。
+非管理员会收到「该命令仅管理员可用」并被拦截，不让 Bot 自由发挥补话。
+
+| 命令 | 别名 | 说明 |
+| --- | --- | --- |
+| `/世界书状态` | `/人设状态`、`/自我状态` | 条目/常驻/停用数、分组、token 预算、档案摘要、图库与标签、上下文长边、落盘路径、运行模式、识别指引 |
+| `/世界书` | `/世界书清单`、`/条目清单` | 文本条目清单（标题 + 关键词 + 常驻/停用标记） |
+| `/世界书刷新` | `/人设刷新`、`/刷新人设` | 重扫图库 + 重新读盘世界书 + 同步 profile 常驻条目 |
+| `/人设图库` | `/图库清单` | 文本图库清单（带装扮标签） |
+
+> `/人设卡片`（`/身份卡片`、`/人设卡`）**已删除**。它的两个职责被拆开了：
+> 「我是谁」底座 → `[profile]` 生成的常驻条目；「识别指引」→ `/世界书状态` 输出，自行粘进 `behavior_style`。
+
+**WebUI 的权限走宿主登录态**，不受 `admin_ids` 影响——能进 dashboard 的人就能管理世界书，这是宿主的边界。
+
+## 管理 WebUI（三页）
+
+侧栏工作区「自我身份世界书」，custom HTML 页（宿主 WebUI 协议 v2，
+需要 `custom_pages` / `image_upload` / `structured_arguments` 能力）。
+
+| 页 | 能做什么 |
 | --- | --- |
-| `/人设状态`（别名 `/自我状态`） | 档案/图库/档案卡长度/图像判定联动状态总览 |
-| `/人设卡片`（别名 `/身份卡片`、`/人设卡`） | 输出可粘贴到宿主 `[personality]` 的身份档案卡（含识别指引） |
-| `/人设刷新`（别名 `/刷新人设`） | 重扫图库 + 重载配置 |
-| `/人设图库`（别名 `/图库清单`） | 文本图库清单 |
+| **世界书** | 新建/编辑/删除条目、启停开关、按分组与文本筛选、分页；字段全开（主/次关键词、逻辑、常驻、priority、order、group、scan_depth）；**命中试跑**：输入一句话，看命中哪些、被预算挤掉哪些 |
+| **人设图库** | 缩略图分页浏览、上传新图（可带标签）、删除、改装扮标签、重扫图库 |
+| **诊断** | 条目/常驻/停用统计、token 总量与预算、分组、落盘路径、迁移来源、更新时间、图库状态与 Pillow 可用性、`self_character` 联动状态、**宿主人设只读漂移比对** |
+
+**漂移比对是只读的**：只调 `personality.get_current`，**绝不调 `personality.switch`**，零写盘。
+它把 `[profile]` 的 name / personality / speech_style / role 与宿主当前 name / personality / reply_style / behavior_style
+做包含式比对，列出**提示性差异**（不是错误），帮你发现「插件档案和宿主人设两套措辞」。宿主没有该能力时降级为「不可用」。
+
+**上传链路的安全契约**：`upload_id` 必须是宿主签发的 64 位十六进制票据 → `webui.claim_upload` 单次领取 →
+返回路径必须落在 `data_dir/uploads` 内，否则拒绝 → 目标文件名只取 `Path(...).name` 并过滤非法字符。
+标签在**拆分之前**整串校验（拒绝路径分隔符、通配符、`..` 与控制字符），因为 `../escape` 按 `/` 拆完就看不出问题了。
 
 ## 人设图与多套装扮（不同服饰 / 画风）
 
@@ -229,159 +275,201 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），看起来更自然�
 小镜#默认,制服,立绘.jpg    ← 带「默认」标签 = 基准参考图（多图时无参调用默认用它）
 小镜#夏日,海边.jpg
 小镜#女仆.jpg
-小镜#头像.jpg
 ```
 
-- 标签用 `,`／`、`／空格分隔；`#` 之前的部分是基础名（模糊匹配也认基础名）；
-- 标签用于按服饰/风格**选图**，多个标签是 **AND** 语义（`tag="夏日,海边"`）；
-- 改文件名不动图片 ID（ID 取内容哈希），所以随时可以重命名打标签；
+- 标签用 `,`／`，`／`、`／`;`／`；`／`/`／空格分隔，重复自动去重，匹配不区分大小写；
+- 多标签是 **AND** 语义（`tag="夏日,海边"`）；`#` 之前是基础名（模糊匹配也认基础名）；
+- 改文件名不动图片 ID（ID 取内容哈希），随时可以重命名打标签，也可以在图库页直接改。
 
-### 后续加图：三步
+### 后续加图：两条路
 
 **不用改代码、不用改配置、不用重启**（加图不涉及 `_manifest.json` / capabilities）。
 
-1. **放文件**：拷进 `self_image/`（或你在 `[identity_image] image_dir` 里指定的目录）。
-   支持 `.jpg .jpeg .png .webp .gif .bmp`。
-2. **改名**：`基础名#标签1,标签2.扩展名`，例如新加一套演出服就叫 `小镜#演出,舞台.jpg`。
-3. **刷新并验证**：
+- **WebUI**：图库页「上传人设图」，填标签即可；
+- **拷文件**：放进 `self_image/`，命名成 `基础名#标签1,标签2.扩展名`，然后 `/世界书刷新` + `/人设图库` 验证。
 
-   ```
-   /人设刷新      ← 更新 /人设状态 里的图库计数与标签行
-   /人设图库      ← 文本清单，应看到「标签：演出、舞台」
-   ```
+支持 `.jpg .jpeg .png .webp .gif .bmp`。
 
-   之后用户说「穿演出服的你」→ 模型走 `get_self_image(tag="演出")`。
+**生效时机**：`get_self_image` / `view_all_image` **每次调用都实时重扫目录**，新图放进去立即可用；
+但 `/世界书状态` 显示的是**上次刷新的快照**，看计数要发 `/世界书刷新`。缩略图按需生成（`image_thumbup/`，可整目录删除重建）。
 
-**生效时机**：`get_self_image` / `view_all_image` **每次调用都实时重扫目录**，
-新图放进去立即可用，连 `/人设刷新` 都不用等；但 `/人设状态` 显示的是**上次刷新的快照**，
-所以看计数要发 `/人设刷新`。缩略图是首次扫描时按需生成的（`image_thumbup/`，可整体删除重建）。
-
-#### 命名规则
+#### 命名规则与五个坑
 
 | 规则 | 说明 |
 | --- | --- |
-| `#` | 分割「基础名」与「标签」；**基础名里不能再出现 `#`**（只按第一个 `#` 切） |
-| 标签分隔符 | `,` `，` `、` `;` `；` `/` 空格 都可以；重复标签自动去重 |
-| 没有 `#` | 视为无标签图，只能按文件名 / 序号选它 |
-| `默认` | 带该标签的那张 = **基准参考图**（多图时无参调用默认用它）；**只给一张加**（可在 `default_reference_tag` 改标签名） |
-| 大小写 | 匹配不敏感 |
+| `#` | 分割「基础名」与「标签」；只按第一个 `#` 切，基础名里不要再出现 `#` |
+| 没有 `#` | 无标签图，只能按文件名 / 序号选它 |
+| `默认` | 带该标签的那张 = 基准参考图；**只给一张加**（可在 `default_reference_tag` 改标签名） |
 
-#### 五个坑
+1. **别用网盘 / QQ / FTP 直接传带 `#` 的文件名** —— 会被截断或改名，标签随之丢失。**打包 zip 再解压**最稳。
+2. **`默认` 标签只能给一张** —— 两张都加不报错，会静默取文件名排序靠前的那张。
+3. **带文字排版的设定页别放图库** —— 放在插件目录之外的文档位置即可，`image_dir` 只放要给模型看的图。
+4. **别在对话里记「第几张」** —— `image_index` 按文件名排序，加一张新图旧序号就漂移；让模型优先用**标签**。
+5. **同名标签命中多张不会瞎猜** —— 返回「匹配到多张（A、B），请再加一个标签或改用序号」。
 
-1. **别用网盘 / QQ / FTP 直接传带 `#` 的文件名** —— 会被截断或改名，标签随之丢失
-   （图还能用，只是退回按序号/文件名选）。**打包 zip 再解压**最稳。
-2. **`默认` 标签只能给一张** —— 两张都加不会报错，会静默取文件名排序靠前的那张。
-   想换基准参考图：去掉旧那张的 `默认` 标签，或改 `default_reference_tag`。
-3. **带文字排版的设定页别放图库** —— 这类图放在插件目录之外的文档位置即可。
-4. **别在对话里记「第几张」** —— `image_index` 按文件名排序，加一张新图就让旧序号漂移；
-   让模型优先用**标签**（工具描述也是这么引导的）。
-5. **同名标签命中多张不会瞎猜** —— 会返回「匹配到多张（A、B），请再加一个标签或改用序号」。
-   所以标签要能唯一定位，比如 `演出,舞台` 而不是只写 `演出`。
+#### 尺寸、压缩与 ID
 
-#### 尺寸与 ID
+- **ID = 内容哈希**（sha1 前 12 位）：改名/挪目录 ID 不变；改内容才换 ID 并重新生成缩略图
+  （旧缩略图留在 `image_thumbup/` 当垃圾，不影响正确性，可整目录删除）。
+- **上下文压缩**：`context_max_edge`（默认 2048）在**送给模型之前**按长边等比压缩，带透明通道的保持 PNG；
+  **不改磁盘原图**、不改 15 MB 读取上限；Pillow 缺失时自动跳过压缩（原图直传）。设 `0` = 不压缩。
+- **读取上限**：单张超过 **15 MB** 的原图拒绝读取（stat 预检 + 读取后复检）。
+- 图库是「**同一个 bot 的多套装扮 / 画风**」模型，不用于放第二个人物当另一个身份。
 
-- **ID = 内容哈希**（sha1 前 12 位）：改名/挪目录 ID 不变；**改了内容才换 ID**，并会重新生成缩略图
-  （旧缩略图会留在 `image_thumbup/` 里当垃圾，不影响正确性，可随时整目录删除）。
-- 原图会直接进模型上下文：长边 1500～2400 是已验证可用的量级，再大建议先压；
-  单张超过 15MB 的原图会被拒绝读取（v1.3.3 体积上限）。
-- 图库是「**同一个 bot 的多套装扮 / 画风**」模型：不用于放第二个人物当另一个身份（persona packs 不在支持范围）。
+## 与角色识别插件（char-recog）的分工
 
-### 模型怎么用
+「这张图是不是我」由 char-recog 的**每角色本地二分类模型**判定：毫秒级、零 token、收到图片自动附角色标注。
+本插件不再调用任何视觉模型（`[vision]` 节与 `llm.generate` / `message.get_recent` 能力在 v1.4.0 已移除）。
 
-1. `view_all_image` 返回带标签的清单（含 `tags`、`is_default`），模型据此挑图；
-2. `get_self_image(tag="女仆")` / `(image_name="random")` / `(image_index=2)` 取原图；
-3. 用户直接说「看看你自己」→ 模型走 `view_all_image`；说「穿女仆装的你」→ 走 `get_self_image(tag="女仆")`；
-4. 用户发图问「这是你吗」→ 看 char-recog 的自动标注，或调 `recognize_character_image`（见「与 char-recog 的分工」）。
+```
+用户发图 → char-recog 自动标注角色（本地模型）
+         → 模型看到标注「小镜」即知道「这是我自己」
+         → 需要确认时调 recognize_character_image(message_id, character="小镜")
+         → 设定细节查 search_self_information，口头声明用 verify_self_claim 自检
+```
+
+**联动方式（配置层，无运行时耦合）**：两插件之间没有运行时互调通道（工具只能由宿主 planner 调用），所以：
+
+1. `[profile] self_character` 填 char-recog 里代表 Bot 自己的角色名；
+2. `/世界书状态` 输出识别指引段，**自行粘进宿主 `[personality] behavior_style`** 即每轮生效。
+
+前提与边界：
+
+- 该角色必须已加入 char-recog 的 `characters` 且**模型已训练启用**；名字必须完全一致，本插件无法跨插件校验；
+- `self_character` 留空 = 不联动；char-recog 未安装时指引里的工具调用会失败（模型看到工具不存在的报错），不影响其它功能；
+- 指引里的角色名按不可信文本**中和**后再拼接（防配置里夹带指令）。
 
 ## 声明校验
 
-- 「你不是长头发吗」→ `verify_self_claim`：先查档案再回答，输出 `符合 / 冲突 / 档案无记录` 与依据条目。
-- 冲突判定是确定性规则（不依赖模型）：声明触及档案忌讳词、或自称名字与 `profile.name` 不符。
+- 「你不是长头发吗」→ `verify_self_claim`：先查世界书再回答，输出 `符合 / 冲突 / 档案无记录` 与依据条目。
+- 冲突判定是**确定性规则**（不依赖模型）：声明触及 `[profile] taboos` 忌讳词、或自称名字与 `profile.name` 不符。
+- 只用**显式命名句式**（「我叫 / 我的名字是」）提取自称名字，避免把「我是浅蓝长发的」误判成冲突——**假冲突比漏报更糟**。
+- 素材来源是世界书条目（投影成同一套判定结构），`[search] match_threshold` 只作用于这里的证据打分。
+
+## 迁移与回滚
+
+**首启迁移（幂等）**：`lorebook.json` 不存在且 `auto_migrate = true` 时，把 `[general] infos` + `[profile]` 导入世界书：
+
+| 旧字段 | 新条目 |
+| --- | --- |
+| `title` / `keywords` / `full_information` | `title` / `keys` / `content`，id 为 `info-001`、`info-002`… |
+| 没有 keywords 的条目 | 自动转 **常驻**（否则永远命不中 = 静默丢数据） |
+| `[profile]` 各字段 | 固定 id `profile-identity` 的常驻条目（order=0, priority=1000, group=身份） |
+
+**不动 `config.toml`**，并写入 `migrated_from` 标记。之后：
+
+- 再改 `config.toml` 里的 infos **不生效**，插件按指纹检测到改动会打**一次** WARNING（`warn_legacy_edits`）；
+- 在 WebUI 手改过 `profile-identity` 后，它的 `source` 变成 `webui`，**配置热重载不再覆盖你的手改**；
+- 想重新从配置同步身份条目：删掉 WebUI 里那条 `profile-identity`，再 `/世界书刷新`。
+
+**回滚到 v1.4.0**：整目录换回旧版本 + 完整重启即可——旧配置一行没删，旧版本继续读 `[general] infos`。
+`lorebook.json` 会留在 data 目录里不影响旧版本；再升回来时它已存在，**不会重复导入**。
+
+**不想自动迁移**：`[lorebook] auto_migrate = false`，世界书从空开始，全部条目在 WebUI 手工建。
 
 ## 故障排查
 
 | 现象 | 处置 |
 | --- | --- |
-| 插件没加载、日志里本插件零输出 | 大概率是旧 `config.toml` 版本非法：删掉插件目录里的 `config.toml` 让 Runner 重新生成，再到 WebUI 回填内容 |
-| 改了配置没生效 | WebUI 保存会热生效；直接改文件后发 `/人设刷新`；改了 `_manifest.json`/capabilities 才需要完整重启 |
-| 身份卡没进模型上下文 | v1.3.0 起插件**不再注入**：执行 `/人设卡片` 把输出粘进宿主 `bot_config.toml` 的 `[personality]` |
-| 模型还在调 compare_with_self_image | 正常：旧指引壳会返回迁移说明。重新执行 `/人设卡片` 更新宿主配置里的卡片即可；壳在 v1.5.0 移除 |
-| 图片没有角色标注 / 标注不对 | 那是 char-recog 侧的问题：确认角色模型已训练启用、阈值合理、样本覆盖实际画风（见 char-recog README 与「查看错判」） |
-| 指引里的角色名与标注对不上 | `self_character` 必须与 char-recog `characters` 里的名字完全一致；改完发 `/人设刷新` 并重新粘贴卡片 |
-| 配置页加的自我信息条目保存后消失 | v1.3.1 已修（infos 落在真实 `[general]` 节）；仍出现请确认插件版本 ≥1.3.1 |
-| `/人设卡片` 说「卡片是空的」 | `[profile]` 全空、`infos` 为空且 `self_character` 未填时没有可渲染内容；填任一项后重试 |
-| 卡片被截断 | `[profile] max_card_chars` 默认 400，调大即可（上限 1200）；粘进宿主配置时按需保留重点 |
-| 工具说「人设图库为空」 | 确认图片在 `image_dir` 指向的目录、扩展名受支持（`.jpg .jpeg .png .webp .gif .bmp`） |
-| 加了新图但清单/计数没变 | 工具调用会实时重扫，列表没变说明文件没进对目录或被改名；`/人设状态` 是快照，发 `/人设刷新` 再看 |
-| 新图的标签不见了 | 文件名里的 `#`、`,` 在传输途中被截断/替换了（网盘、QQ 直传、FTP 常见）；用 zip 传，或重新命名 |
-| `tag=` 报「匹配到多张」 | 标签不够唯一：加一个标签（`演出,舞台`）或改用完整文件名；图库不会替你猜 |
-| 基准参考图不是想要的那张 | 检查是否有多张带 `默认` 标签（会静默取排序靠前的那张）；只保留一张，或改 `default_reference_tag` |
-| 缩略图一直不生成 | 运行环境缺 Pillow：`pip install Pillow` |
+| 插件没加载、日志里本插件零输出 | 大概率是旧 `config.toml` 版本非法：删掉插件目录里的 `config.toml` 让 Runner 重新生成，再到 WebUI 回填 |
+| 命令回「该命令仅管理员可用」 | 在 `[admin] admin_ids` 加你的 QQ；空名单时只有本机操作者可用（fail-closed，刻意如此） |
+| 侧栏看不到「自我身份世界书」工作区 | 宿主需 ≥1.3.19 且支持 WebUI 协议 v2；确认完整重启过（声明只在启动时注册） |
+| 模型答自己的设定时凭印象编 | **零 hook 的预期行为**：把「回答关于自己的问题前先查世界书」写进宿主 `behavior_style`（planner 才看得到工具） |
+| 检索永远「没有命中」 | 给条目补更贴近口语的主关键词；用世界书页**命中试跑**看具体原因（次要关键词/scan_depth 都会挡） |
+| 提示「命中 N 条但全部超出 token 预算」 | 调大 `[search] token_budget`，或把长条目拆短、给重要条目调高 `priority` |
+| 某条目怎么都不命中 | 检查：`enabled` 是否关、`keys` 是否空且非常驻、`secondary_logic=not` 是否误排除、`scan_depth` 是否小于当前窗口 |
+| 配置页改 infos 不生效 | v1.5.0 起 infos 只读兼容：去世界书页编辑。日志里应有一次「请改到 WebUI」的 WARNING |
+| 状态里「⚠ 世界书异常」 | `lorebook.json` 损坏或超 4 MB：**原文件已保留未覆盖**，按提示手工修复或改名后重启重新迁移 |
+| WebUI 改过的身份条目又被配置覆盖 | 不应发生（source 已归一为 webui）；若出现请贴日志，这是回归 |
+| 模型还在调 compare_with_self_image | v1.5.0 已彻底移除该工具。把宿主提示词里的旧调用改成 `recognize_character_image` |
+| 找不到 `/人设卡片` | 已删除：身份底座见常驻条目，识别指引见 `/世界书状态` |
+| 上传报「上传凭证格式不合法」 | 票据必须是宿主签发的 64 位十六进制；重新在图库页选图上传，别手工拼参数 |
+| 改标签报「标签含非法字符」 | 标签不能含路径分隔符、通配符、`..` 或控制字符（防路径注入） |
+| 图片没有角色标注 / 标注不对 | char-recog 侧问题：确认角色模型已训练启用、阈值合理、样本覆盖实际画风 |
+| 工具说「人设图库为空」 | 确认图片在 `image_dir` 指向的目录、扩展名受支持 |
+| 加了新图但计数没变 | 工具会实时重扫；`/世界书状态` 是快照，发 `/世界书刷新` 再看 |
+| `tag=` 报「匹配到多张」 | 标签不够唯一：加一个标签（`演出,舞台`）或改用完整文件名 |
+| 缩略图不生成 / 图没被压缩 | 运行环境缺 Pillow：`pip install Pillow`（缺失时两项都自动降级） |
 | 头像获取失败 | 确认主配置 `bot.qq_account` 是有效 QQ 号；看日志 `get_self_avatar` 行 |
-| 检索永远「没有匹配」 | 降低 `search.match_threshold`（默认 15.0），或给条目补关键词 |
+| 诊断页漂移比对显示「不可用」 | 宿主没有 `personality.get_current` 能力或未授权；其它诊断不受影响 |
 
-## 防护点（v1.3.0 全检结论，v1.3.2 / v1.3.3 增补，v1.4.0 收敛）
+## 防护点
 
 | 风险 | 防护实现 | 复现用例 |
 | --- | --- | --- |
-| SSRF（头像下载 URL） | `resolve-then-check`：先 DNS 解析再逐个校验 IP（含 IPv4-mapped IPv6、组播、link-local、回环）；**手动逐跳重定向**，每一跳重新校验后才发包 | `tests/test_audit.py::test_redirect_to_internal_host_is_never_requested`（断言**出站记录**里没有内网请求）+ 反向验证用例 |
-| 加固反成故障（白名单拒绝正常功能） | 只校验「能不能取」，不给下载路径加凭据；公网→公网重定向有正例对照 | `test_redirect_between_public_hosts_is_allowed` |
-| 日志泄露 URL 里的签名/凭据 | `_safe_url()` 只保留 `scheme+host+path`，query 一律丢弃 | `test_log_url_is_redacted` |
-| 同步阻塞事件循环（PIL 缩略图 / 读图 / base64） | 图库扫描、图片读写、编解码一律 `asyncio.to_thread` | `test_gallery_scan_runs_off_the_event_loop`（ticker 计数 + 执行线程双判据，并带同步直调对照 ticker==0） |
-| 提示注入（配置值/声明拼进提示文本） | `neutralize()` 把连续尖括号硬打散；`self_character` 进指引前同样中和 | `test_recognition_guide_neutralizes_untrusted_character`、`test_neutralize_angle_runs` |
-| 假冲突（把描述句当自称名字） | 只用显式命名句式（「我叫 / 我的名字是」），并做名字形态校验；**假冲突比漏报更糟** | `test_extract_claim_name_blocks_non_names`、`test_verify_claim_descriptive_sentence_is_not_conflict` |
-| 巨图原图无上限，整份 base64 进模型上下文 | 原图读取 stat 预检 + 15MB 上限（stat 与读取间替换有兜底复检），超限返回可读压缩提示（v1.3.3） | `test_original_image_size_cap` |
-| 空条目日志序号失真（连续空条目重复「第 1 条」） | 按原始序号打日志（v1.3.2） | `test_collect_infos_blank_log_uses_raw_index` |
-| 把插件永久挂在回复主链上（改写请求失败面 + 与宿主 `{identity}` 重复） | v1.3.0 移除注入：**零 hook、零请求改写**；v1.4.0 进一步移除全部 LLM 依赖 | `test_no_request_rewriting_code_path`、`test_plugin_never_registers_request_rewriting_components`、`test_no_hook_component_static`、`test_plugin_has_no_llm_or_message_capability` |
-| 配置页保存被静默吞掉（根级字段 ↔ 合成 `general` 节错位） | v1.3.1：`infos` 落在真实 `[general]` 节；旧根级 `[[infos]]` 自动迁移、非列表值打 WARNING | `test_webui_save_keeps_infos_in_general_section`、`test_legacy_root_infos_still_works`、`test_general_section_wins_over_legacy_root` |
-| 配置升级丢数据（v1.4.0 bump config_version） | 新骨架含 `[general].infos` 与 `profile` 全部键，「新骨架 + 旧值覆盖」保值；`[vision]` 残留静默忽略 | `test_config_130_to_140_rebuild_preserves_infos` |
-| 硬编码凭据 / 绝对路径 | 发布文件中零命中（脚本自检） | `test_no_hardcoded_credentials_or_absolute_paths` |
-| 多图时拿错图 / 无法选图 | 文件名标签（AND 语义）+ 「默认」基准参考图；未标记且多图时给可读错误并列出可用标签 | `test_resolve_image_by_tag_and_default`、`test_resolve_image_without_default_asks_for_tag`、`test_plugin_gallery_tag_flow` |
-| 老用户旧指引指向已删工具 | `compare_with_self_image` 保留为指引壳（参数签名不变），返回迁移说明 + 替代工具名 | `test_compare_shell_returns_migration_notice`、`test_compare_shell_without_self_character` |
+| SSRF（头像下载 URL） | `resolve-then-check`：先 DNS 解析再逐个校验 IP（含 IPv4-mapped IPv6、组播、link-local、回环）；**手动逐跳重定向**，每跳重新校验后才发包 | `tests/test_audit.py::test_redirect_to_internal_host_is_never_requested` |
+| 加固反成故障 | 只校验「能不能取」，不给下载路径加凭据；公网→公网重定向有正例对照 | `test_redirect_between_public_hosts_is_allowed` |
+| 日志泄露 URL 签名/凭据 | `_safe_url()` 只保留 `scheme+host+path`，query 一律丢弃 | `test_log_url_is_redacted` |
+| 同步阻塞事件循环 | 图库扫描、图片读写、编解码、世界书读写一律 `asyncio.to_thread` | `test_gallery_scan_runs_off_the_event_loop` |
+| 提示注入（条目正文/配置值进文本） | `neutralize()` 硬打散连续尖括号；条目 `render()` 与识别指引同样中和 | `test_render_hits_neutralizes_and_reports_dropped`、`test_recognition_guide_neutralizes_untrusted_character` |
+| 假冲突（把描述句当自称名字） | 只用显式命名句式 + 名字形态校验 | `test_extract_claim_name_blocks_non_names`、`test_verify_claim_descriptive_sentence_is_not_conflict` |
+| **标签路径注入** | `_sanitize_tags` 在 `parse_tags` **拆分之前**整串校验（`../escape` 拆完就查不出 `/`） | `test_api_gallery_retag_rejects_illegal_tags` |
+| **上传票据伪造 / 路径绕出** | 64 位十六进制校验 + 领取路径必须在 `data_dir/uploads` 内 + 文件名只取 `.name` | `test_api_gallery_upload_rejects_bad_token`、`test_api_gallery_upload_rejects_path_outside_uploads` |
+| **坏文件被覆盖成空（不可逆丢数据）** | 解析失败**抛错不吞**，保留原文件 + 状态/诊断报错，插件降级运行 | `test_load_lorebook_corrupt_raises_not_silent_empty`、`test_corrupt_lorebook_is_preserved_and_reported` |
+| **WebUI 手改被热重载冲掉** | 保存时 `source` 一律归一为 `webui`，profile 同步只覆盖 `source=profile` 的条目 | `test_profile_sync_does_not_overwrite_webui_edits` |
+| **命令零鉴权（任何群友可触发）** | 4 命令 fail-closed：`is_local_operator` ∪ `admin_ids`，异常判否 | `test_is_admin_fail_closed`、`test_all_commands_deny_non_admin`、`test_is_admin_survives_broken_config` |
+| **组件同名导致 handler 互相覆盖** | 宿主把 Command/Tool/API 的 handler 塞进**同一张 dict**，`invoke_command`/`invoke_api`/`invoke_tool` 共用 `_handle_invoke` ⇒ 组件名必须**跨类型全局唯一**。命令组件因此叫 `lorebook_entries`（不叫 `lorebook_list`，那是 API 名） | `test_component_names_are_globally_unique`（复刻宿主映射构建）、`test_component_registry_counts`（名字数 == 组件数） |
+| **半截人设进上下文** | 预算裁剪**整条省略不截断**；全被挤掉时明说「命中但装不下」而非「没有命中」 | `test_apply_budget_priority_then_no_truncation`、`test_render_hits_neutralizes_and_reports_dropped` |
+| 巨图整份 base64 进上下文 | 15 MB 读取上限（stat 预检 + 读后复检）+ `context_max_edge` 长边压缩（不动磁盘原图） | `test_original_image_size_cap`、`test_downscale_for_context_respects_long_edge`、`test_get_self_image_compresses_without_touching_disk` |
+| 把插件挂在回复主链上 | **零 hook、零请求改写、零 LLM 依赖**；能力面只有 4 项且不含 `llm.*` / `message.*` | `test_no_hook_component_static`、`test_plugin_never_registers_request_rewriting_components`、`test_manifest_capabilities_match_literal_ctx_calls` |
+| 漂移检测误改宿主人设 | 只调 `personality.get_current`，源码中**不得出现** `personality.switch` | `test_api_diagnostics_readonly_drift`、`test_manifest_capabilities_match_literal_ctx_calls` |
+| 配置页保存被静默吞掉 | `infos` 落在真实 `[general]` 节；旧根级写法自动迁移、非列表值告警 | `test_webui_save_keeps_infos_in_general_section`、`test_legacy_root_infos_still_works` |
+| 配置升级丢数据 | 「新骨架 + 旧值覆盖」保值重建；已删字段按 `extra="ignore"` 忽略 | `test_config_130_to_140_rebuild_preserves_infos` |
+| 迁移重复执行 / 误删旧配置 | `lorebook.json` 存在即不再导入；迁移**不写 config.toml** | `test_first_load_migrates_and_is_idempotent`、`test_migration_does_not_touch_config_toml` |
+| WebUI 声明不合宿主契约 | 用**宿主真实校验器** `load_webui_extension` 验证声明与上传绑定；返回体过 `validate_json` 预算 | `test_webui_declaration_passes_host_validator`、`test_webui_api_results_fit_host_payload_budget` |
+| 硬编码凭据 / 绝对路径 | 发布文件零命中（脚本自检） | `test_no_hardcoded_credentials_or_absolute_paths` |
+| 文档腐烂 | README 首个 toml 示例必须可解析且与配置模型逐节对齐 | `test_readme_config_example_is_valid_and_current`、`test_readme_referenced_files_exist` |
 
-> **版本号说明**：v1.1.2–v1.3.3 的历次配置迁移语义见 git 历史。
-> v1.4.0 **移除 VLM 视觉比对**（删除 `compare_si.py`、`[vision]` 节、`llm.generate` / `message.get_recent` 能力），
-> 图像身份判定移交 char-recog；新增 `[profile] self_character` 与档案卡识别指引；
-> `compare_with_self_image` 保留为迁移指引壳（计划 v1.5.0 移除）。
-> `_manifest.json` 与 `config_version` **同步为 `1.4.0`**——保值重建：
-> v1.3.1 不敢 bump 的特殊原因（抢救根级 infos）已不存在，`[general].infos` 在新骨架里不会丢；
-> 残留 `[vision]` 节按 `extra="ignore"` 静默忽略。**无需手工改配置**，但建议重新执行 `/人设卡片` 更新宿主里的旧卡片。
-
-> 已知残余（评估后接受，不修）：`resolve-then-check` 的校验与实际连接之间存在 DNS 重绑定
-> （TOCTOU）窗口——httpx 无连接前钩子，属该方案的业界常规残余；图库每次工具调用全量重扫、
-> 逐图读文件算内容哈希，是「新图放入立即可用」卖点的刻意取舍（大图库时可改为按
-> `(path, mtime, size)` 缓存哈希）。
+> **已知残余（评估后接受，不修）**：`resolve-then-check` 的校验与实际连接之间存在 DNS 重绑定（TOCTOU）窗口——
+> httpx 无连接前钩子，属该方案的业界常规残余；图库每次工具调用全量重扫、逐图算内容哈希，
+> 是「新图放入立即可用」的刻意取舍（大图库时可改为按 `(path, mtime, size)` 缓存哈希）；
+> token 估算是量级估算而非精确分词（刻意不引入 tiktoken，保持零额外依赖）。
 
 **本地环境覆盖不到、真机需另行确认的分支**（如实标注）：
 
+- 三页 WebUI 在真机 dashboard 里的**实际渲染与交互观感**（本地只验证了声明契约与 API 返回体）；
+- 上传链路依赖宿主 `upload_store` 的真实票据签发（本地用桩验证格式校验与路径边界）；
 - char-recog 联动效果依赖真机上该角色模型的训练质量（本地只验证指引文本与工具契约）；
-- 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，只走了正常路径）；
-- 真机上 `/人设卡片` 输出被群聊/私聊通道的分段与长度限制影响时的观感（本地只验证了文本内容）；
-- 真机 dashboard 里 `[general]` 节与 `self_character` 字段的**界面观感**（本地只断言了控件契约）。
+- 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
+- 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.4.0，2026-11-15）
+## 交付实测（v1.5.0，2026-11-15）
 
-官方渠道核实：MaiBot 最新 Release **v1.4.5**（2026-11-14）、PyPI `maibot-plugin-sdk` 最新 **2.23.0**。
+官方渠道核实（本轮实测当日）：MaiBot 最新 Release **v1.4.5**（2026-11-14 发布）、
+PyPI `maibot-plugin-sdk` 最新 **2.23.0**。
 
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** 隔离环境 | **OK**：`loaded=1`、`components=10`、`caps=2`、`llm_handlers=0`、`instance=yes` |
-| 全量 pytest（行为 + 审计） | SDK **2.23.0** 隔离环境（Python 3.13） | **86 passed / 0 failed** |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 54 / FAIL 0**（含「全程零 `llm.generate` / `message.get_recent` 调用」判据） |
-| devkit 门禁 `gate.sh`（唯一入口） | devkit venv SDK 2.22.1 | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 45 / WARN 0 / FAIL 0） |
+| devkit 门禁 `gate.sh`（唯一入口） | devkit venv SDK 2.22.1 | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 55 / WARN 0 / FAIL 0**） |
+| 全量 pytest（行为 + 审计） | SDK **2.23.0** 隔离环境（Python 3.13） | **142 passed / 0 failed**（含宿主真实 WebUI 校验器用例，未 skip） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 97 / FAIL 0** |
+| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=19`、`caps=4`、`llm_handlers=0`、`instance=yes` |
 
-据此收敛 `_manifest.json`：`host_application` = **1.2.0 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（消除占位大数）。
-组件数仍为 **10**（6 Tool + 4 Command，含迁移指引壳），capabilities 由 4 项降为 **2 项**（`config.get`、`send.text`）。
+组件数 **19**（5 Tool + 4 Command + 10 API），capabilities **4 项**
+（`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`）。
+`host_application` = **1.3.19 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（均按实测收敛，无占位大数）。
+
+> **本轮实测抓出的真实缺陷（已修）**：Command 与 API 都叫 `lorebook_list`，
+> 而宿主把三类组件的 handler 塞进**同一张 dict**、`invoke_command`/`invoke_api`/`invoke_tool`
+> 共用 `_handle_invoke` ⇒ API 被路由到命令函数，**WebUI 世界书页在真机上会直接崩**。
+> 宿主探针最初报 `components=18`（19 个组件被同名去重）正是线索。
+> 修法：命令组件与方法统一改名为 `lorebook_entries` / `cmd_lorebook_entries`；
+> 新增 `test_component_names_are_globally_unique`（复刻宿主映射构建）并**反向验证**过
+> —— 把名字改回冲突值该用例确实失败。修复后探针恢复 `components=19`。
 
 ## 本地开发
 
-在 devkit 根目录（含 `run_gates.py` 的那层）执行：
+在 devkit 根目录（含 `run_gates.py` / `gate.sh` 的那层）执行：
 
 ```bash
-python run_gates.py plugins/self-identity                              # 静态检查 + FakeHost 冒烟
+./gate.sh plugins/self-identity                                        # 唯一门禁入口
 python -m pytest plugins/self-identity/tests/test_self_identity.py -q  # 行为回归
 python -m pytest plugins/self-identity/tests/test_audit.py -q          # 审计用例
 python plugins/self-identity/tests/smoke_test.py                       # 包式加载冒烟 + 真机探针
 ```
 
-> `run_gates.py` 属于 devkit，**不在插件目录里**，别在插件目录内直接执行它。
+> `gate.sh` / `run_gates.py` 属于 **devkit**，**不在插件目录里**，别在插件目录内直接执行它们。
+> 涉及宿主真实校验器的两个用例（`test_webui_declaration_passes_host_validator` /
+> `test_webui_api_results_fit_host_payload_budget`）需要本地有 MaiBot 源码：
+> 用 `MAIBOT_HOST_SRC` 指向源码目录，或放在 devkit 同级可探测位置；找不到时会 skip，
+> **交付前必须在有源码的环境跑过**。

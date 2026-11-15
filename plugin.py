@@ -17,23 +17,24 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from maibot_sdk import Command, Field, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk import API, Command, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from pydantic import field_validator
 
 if __package__:  # 包式加载（Runner 真机）
-    from . import fetch_si, gallery_si, identity_si, imageio_si
+    from . import fetch_si, gallery_si, identity_si, imageio_si, lorebook_si
 else:  # 平铺兜底（脚本直跑/本地测试）
     import fetch_si
     import gallery_si
     import identity_si
     import imageio_si
+    import lorebook_si
 
 #: 插件 ID（与 _manifest.json 一致）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.4.0"
+SUPPORTED_CONFIG_VERSION = "1.5.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -46,7 +47,24 @@ AVATAR_CACHE_DIR_NAME = "avatar_cache"
 #: 工具返回条数上限（防 LLM 传超大 limit）
 MAX_SEARCH_LIMIT = 20
 
+#: 世界书默认 token 预算（一次检索最多带回多少 token 的条目）
+DEFAULT_TOKEN_BUDGET = 1200
+
+#: WebUI 图库缩略图 data URL 上限（宿主声明式 image 节点同口径：24000 字符）
+WEBUI_THUMB_DATA_URL_LIMIT = 24000
+
+#: WebUI 单页最多返回几张图（返回体总量上限 512 KiB，必须自己先收敛）
+WEBUI_GALLERY_PAGE_SIZE = 12
+
 logger = logging.getLogger(f"plugin.{PLUGIN_ID}")
+
+
+def _parse_qq_id(value: Any) -> str:
+    """``qq:123`` / ``123`` → ``123``（与 qzone-feeds 同口径）。"""
+    text = str(value or "").strip()
+    if text.lower().startswith("qq:"):
+        text = text[3:]
+    return text
 
 
 def _tool_param(name: str, param_type: ToolParamType, description: str, required: bool) -> ToolParameterInfo:
@@ -59,6 +77,13 @@ def _unavailable_result(reason: str, **extra: Any) -> Dict[str, Any]:
     result: Dict[str, Any] = {"success": False, "content": str(reason or "功能暂时不可用。")}
     result.update(extra)
     return result
+
+
+def _move_file(source: Path, destination: Path) -> None:
+    """跨盘搬文件（上传暂存目录与图库可能不同盘，``Path.rename`` 会失败）。"""
+    import shutil
+
+    shutil.move(str(source), str(destination))
 
 
 # ══════════════════════════════════════════════════════════════ 配置模型
@@ -97,6 +122,14 @@ class IdentityImageConfig(PluginConfigBase):
     page_size: int = Field(
         default=10, ge=1, le=50, description="view_all_image 每页显示几张"
     )
+    context_max_edge: int = Field(
+        default=imageio_si.DEFAULT_CONTEXT_MAX_EDGE, ge=0, le=8192,
+        description=(
+            "原图进模型上下文前的长边上限像素（等比压缩，0 = 不压缩）。"
+            "只影响送给模型的图，不改磁盘原图，也不改 15 MB 读取上限；"
+            "Pillow 缺失时自动跳过压缩"
+        ),
+    )
     default_reference_tag: str = Field(
         default="默认",
         description=(
@@ -107,7 +140,7 @@ class IdentityImageConfig(PluginConfigBase):
 
 
 class SearchConfig(PluginConfigBase):
-    """检索配置。"""
+    """检索配置（v1.5.0 起作用于世界书条目）。"""
 
     __ui_label__ = "检索"
     __ui_icon__ = "search"
@@ -118,10 +151,71 @@ class SearchConfig(PluginConfigBase):
         default=15.0, ge=0.0, le=200.0,
         description="命中阈值：条目总分须不低于该值才算匹配（调低更宽松，调高更严格）",
     )
+    token_budget: int = Field(
+        default=DEFAULT_TOKEN_BUDGET, ge=0, le=32000,
+        description=(
+            "一次世界书检索的 token 预算（0 = 不限）。常驻条目先占位，"
+            "其余按 priority 大的先保留；装不下的整条省略，不截断正文"
+        ),
+    )
+
+
+class AdminSectionConfig(PluginConfigBase):
+    """管理员鉴权（v1.5.0：4 个命令全部 fail-closed）。
+
+    为什么必须加：``/人设状态`` 会回完整档案摘要、``/人设刷新`` 会触发全量重扫，
+    v1.4.0 之前**任何群友**都能触发（零鉴权，本地已复现）。
+
+    判定顺序：``is_local_operator``（控制台/本机操作者）直接过 →
+    否则比对 ``admin_ids``。**空名单 = 只有本机操作者可用**（fail-closed，
+    绝不「没配就放行」）。
+    """
+
+    __ui_label__ = "权限"
+    __ui_icon__ = "shield"
+    __ui_order__ = 5
+
+    admin_ids: List[str] = Field(
+        default_factory=list,
+        description="允许使用本插件命令的管理员 QQ（可写纯数字 QQ 号，或带 qq: 前缀的形式）",
+        json_schema_extra={
+            "label": "管理员 QQ 列表",
+            "hint": "留空 = 只有本机操作者能用这些命令（fail-closed）。世界书 WebUI 走宿主登录态，不受此名单影响。",
+        },
+    )
+
+
+class LorebookSectionConfig(PluginConfigBase):
+    """世界书运行参数（条目本体在 data_dir/lorebook.json，由 WebUI 编辑）。
+
+    ⚠ 条目为什么不放 config.toml（宿主 1.4.5 源码核实的能力边界）：
+    SDK 的 ConfigCapability 只有 get/get_plugin/get_all，宿主没有 config.set；
+    database.save 只认宿主自有模型，插件不能建表。⇒ 插件唯一的可写落点是自有文件。
+    """
+
+    __ui_label__ = "世界书"
+    __ui_icon__ = "book-open"
+    __ui_order__ = 6
+
+    auto_migrate: bool = Field(
+        default=True,
+        description=(
+            "首次启动时把旧版 [general] infos 与 [profile] 一次性导入世界书"
+            "（幂等：lorebook.json 已存在就不再导入；旧配置不删除，可回滚）"
+        ),
+    )
+    warn_legacy_edits: bool = Field(
+        default=True,
+        description="迁移后仍检测到 config 里的 infos 被改动时打 WARNING，提示改到 WebUI 编辑",
+    )
 
 
 class ProfileSectionConfig(PluginConfigBase):
-    """身份档案（结构化 profile，v1.1.0 起用于身份卡渲染）。"""
+    """身份档案（v1.5.0：作为世界书的**常驻条目**来源，不再渲染人设卡片）。
+
+    填写后由 ``lorebook_si.build_profile_entry`` 生成固定 id ``profile-identity``
+    的常驻条目（order=0，priority=1000），每次检索都参与。
+    """
 
     __ui_label__ = "身份档案"
     __ui_icon__ = "id-card"
@@ -134,18 +228,11 @@ class ProfileSectionConfig(PluginConfigBase):
     speech_style: str = Field(default="", description="说话风格")
     taboos: str = Field(default="", description="忌讳")
     background: str = Field(default="", description="背景")
-    max_card_chars: int = Field(
-        default=400, ge=120, le=1200,
-        description=(
-            "身份档案卡字符上限（/人设卡片 输出的长度，约 300 字最省 token；"
-            "profile 写得多时会被截断）"
-        ),
-    )
     self_character: str = Field(
         default="",
         description=(
             "角色识别插件（char-recog）里代表 Bot 自己的角色名（如「鸣澜」）。"
-            "填写后 /人设卡片 会自动附一段识别指引（图片标注为该角色即是你，"
+            "填写后 /世界书状态 会给出识别指引文本（图片标注为该角色即是你，"
             "需要确认时调用 recognize_character_image）。留空 = 不联动，行为与旧版一致。"
             "名字必须与 char-recog 的 characters 配置完全一致，且该角色模型已训练启用"
         ),
@@ -184,17 +271,20 @@ class GeneralSectionConfig(PluginConfigBase):
     把 ``infos`` 声明在名为 ``general`` 的真实节里，读写两侧就对上了。
     """
 
-    __ui_label__ = "自我信息"
+    __ui_label__ = "自我信息（旧版·只读）"
     __ui_icon__ = "list"
     __ui_order__ = 4
 
     infos: List[IdentityInfoItem] = Field(
         default_factory=list,
-        description="Bot 的自我信息列表（检索与声明自检的素材来源）",
+        description="【v1.5.0 起只读兼容】旧版自我信息列表；首次启动会一次性导入世界书，之后请在世界书 WebUI 编辑",
         json_schema_extra={
-            "label": "自我信息条目",
+            "label": "自我信息条目（旧版）",
             # webui 的可视化模式只渲染 label/hint/placeholder，不渲染 description（webui 契约）
-            "hint": "点「添加项目」逐条添加：标题 + 关键词（逗号分隔可写多个）+ 全量信息。此节即 config.toml 的 [general]。",
+            "hint": (
+                "⚠ v1.5.0 起条目已迁到世界书（侧栏「世界书」页编辑）。"
+                "本节仅作旧配置兼容与回滚保留：lorebook.json 存在时这里改了也不生效。"
+            ),
         },
     )
 
@@ -207,6 +297,8 @@ class SelfIdentityConfig(PluginConfigBase):
     search: SearchConfig = Field(default_factory=SearchConfig)
     profile: ProfileSectionConfig = Field(default_factory=ProfileSectionConfig)
     general: GeneralSectionConfig = Field(default_factory=GeneralSectionConfig)
+    admin: AdminSectionConfig = Field(default_factory=AdminSectionConfig)
+    lorebook: LorebookSectionConfig = Field(default_factory=LorebookSectionConfig)
 
 
 
@@ -214,10 +306,12 @@ class SelfIdentityConfig(PluginConfigBase):
 
 
 class SelfIdentityPlugin(MaiBotPlugin):
-    """自我身份档案插件：档案检索 + 人设图库 + 头像获取 + 声明自检。
+    """自我身份世界书插件：条目检索 + 人设图库 + 头像获取 + 声明自检 + 管理 WebUI。
 
-    v1.4.0：图像身份判定移交角色识别插件（char-recog），本插件零 LLM 依赖；
-    通过 ``[profile] self_character`` 在档案卡里生成识别指引（配置层联动，无运行时耦合）。
+    v1.5.0 定位变更：从「人设卡片」转向**工具式世界书**——
+    条目落 ``data_dir/lorebook.json``，由 custom WebUI 全功能管理；
+    **保持零 hook**：不改写任何模型请求，条目只在 planner 调工具时进上下文。
+    图像身份判定仍由角色识别插件（char-recog）承担，本插件零 LLM 依赖。
     """
 
     config_model = SelfIdentityConfig
@@ -232,6 +326,12 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._last_refresh_ts: float = 0.0
         self._avatar_cache: Optional[fetch_si.DiskCache] = None
         self._fallback_config_instance: Optional[SelfIdentityConfig] = None
+        # ── 世界书状态（v1.5.0）
+        self._book: Optional[lorebook_si.LoreBook] = None
+        self._book_error: str = ""
+        self._legacy_fingerprint: str = ""
+        self._legacy_warned: bool = False
+        self._book_lock = asyncio.Lock()
 
     # ---------------------------------------------------------- 配置注入防御
 
@@ -347,14 +447,18 @@ class SelfIdentityPlugin(MaiBotPlugin):
     # ---------------------------------------------------------- 生命周期
 
     async def on_load(self) -> None:
-        """插件加载：重建档案/图库/缓存。单点失败不阻断启动。"""
+        """插件加载：世界书（含首启迁移）→ 档案兼容层 → 图库。单点失败不阻断启动。"""
         try:
+            await self._ensure_lorebook()
             self._reload_infos()
             count, _stats = await self._refresh_gallery()
+            book = self._book
             self._log(
                 "info",
-                "自我身份档案插件已加载：档案条目 %d，人设图 %d 张，缩略图引擎=%s（被动模式：不改写模型请求）",
-                len(self._infos),
+                "自我身份世界书已加载：条目 %d（常驻 %d），人设图 %d 张，缩略图引擎=%s"
+                "（零 hook：不改写模型请求，条目靠工具检索进上下文）",
+                len(book.entries) if book else 0,
+                sum(1 for entry in book.entries if entry.constant) if book else 0,
                 count,
                 "Pillow" if gallery_si.PIL_AVAILABLE else "缺失（图库降级为纯文本）",
             )
@@ -366,7 +470,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._infos = []
         self._gallery = []
         self._avatar_cache = None
-        self._log("info", "自我身份档案插件已卸载")
+        self._book = None
+        self._log("info", "自我身份世界书已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
         """配置热重载：真重载 infos 与图库目录（参考插件的空函数已修正）。
@@ -377,13 +482,16 @@ class SelfIdentityPlugin(MaiBotPlugin):
         del config_data, version
         try:
             infos = self._reload_infos()
+            await self._sync_profile_entry()
+            self._check_legacy_edits()
             count, stats = await self._refresh_gallery()
             self._avatar_cache = None  # 运行时目录可能变化，下次用时惰性重建
+            book = self._book
             self._log(
                 "info",
-                "配置已更新（scope=%s）：档案条目 %d，人设图 %d 张（缩略图生成 %d 张）",
+                "配置已更新（scope=%s）：世界书条目 %d，人设图 %d 张（缩略图生成 %d 张）",
                 scope,
-                len(infos),
+                len(book.entries) if book else len(infos),
                 count,
                 stats.get("generated", 0),
             )
@@ -422,6 +530,172 @@ class SelfIdentityPlugin(MaiBotPlugin):
             return runtime_dir
         except Exception:  # noqa: BLE001 - FakeHost/旧 SDK 可能没有 paths
             return None
+
+    def _data_dir(self) -> Path:
+        """持久数据目录（``ctx.paths.data_dir``）。
+
+        宿主 1.4.5 ``plugin_paths.build_plugin_paths``：
+        ``<MaiBot根>/data/plugins/<plugin_id>/`` —— **在插件目录之外**，
+        所以「整目录替换 + 完整重启」的真机部署流程不会丢世界书。
+        FakeHost / 旧 SDK 没有 paths 时退回插件目录下 data/（仅测试路径）。
+        """
+        try:
+            data_dir = Path(self.ctx.paths.data_dir)
+            data_dir.mkdir(parents=True, exist_ok=True)
+            return data_dir
+        except Exception:  # noqa: BLE001
+            fallback = self._plugin_dir() / "data"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+
+    def _lorebook_path(self) -> Path:
+        return self._data_dir() / lorebook_si.LOREBOOK_FILENAME
+
+    # ---------------------------------------------------------- 世界书：加载 / 迁移 / 保存
+
+    async def _ensure_lorebook(self) -> Optional[lorebook_si.LoreBook]:
+        """确保世界书已加载；文件不存在时执行一次性迁移（幂等）。
+
+        并发保护：WebUI 保存与 on_load / on_config_update 可能交叠，
+        统一走 ``_book_lock``，避免两个协程同时判「文件不存在」而各写一份。
+        """
+        async with self._book_lock:
+            return await asyncio.to_thread(self._ensure_lorebook_sync)
+
+    def _ensure_lorebook_sync(self) -> Optional[lorebook_si.LoreBook]:
+        """``_ensure_lorebook`` 的同步实现（磁盘 IO，调用方放线程池）。"""
+        path = self._lorebook_path()
+        try:
+            book = lorebook_si.load_lorebook(path, log=self._log)
+        except ValueError as exc:
+            # 关键：**不覆盖坏文件**。保留原文件让用户能手工救回，插件降级运行。
+            self._book_error = str(exc)
+            self._log("error", "世界书加载失败（原文件已保留，未覆盖）：%s", exc)
+            return self._book
+        if book is None:
+            if not bool(getattr(self.config.lorebook, "auto_migrate", True)):
+                self._book = lorebook_si.LoreBook()
+                self._log("info", "世界书为空且已关闭自动迁移；请在 WebUI 新建条目")
+            else:
+                self._book = lorebook_si.migrate_from_config(
+                    infos=self._raw_infos(), profile=self.config.profile, log=self._log
+                )
+            try:
+                lorebook_si.save_lorebook(path, self._book)
+                self._book_error = ""
+            except OSError as exc:
+                self._book_error = f"世界书写盘失败：{exc}"
+                self._log("error", "%s（条目仅在内存中生效，重启会丢失）", self._book_error)
+        else:
+            self._book = book
+            self._book_error = ""
+        self._legacy_fingerprint = lorebook_si.config_infos_fingerprint(self._raw_infos())
+        self._legacy_warned = False
+        return self._book
+
+    def _raw_infos(self) -> List[Any]:
+        section = getattr(self.config, "general", None)
+        return list(getattr(section, "infos", None) or ()) if section is not None else []
+
+    async def _save_book(self) -> Tuple[bool, str]:
+        """把内存世界书原子落盘（调用方须持锁）。"""
+        if self._book is None:
+            return False, "世界书尚未初始化"
+        try:
+            await asyncio.to_thread(lorebook_si.save_lorebook, self._lorebook_path(), self._book)
+        except OSError as exc:
+            self._book_error = f"世界书写盘失败：{exc}"
+            self._log("error", self._book_error)
+            return False, self._book_error
+        self._book_error = ""
+        return True, ""
+
+    async def _sync_profile_entry(self) -> None:
+        """``[profile]`` 改动后同步常驻身份条目（只覆盖 source=profile 的那一条）。
+
+        用户在 WebUI 手改过该条目（source 变成 webui）时**不覆盖**，
+        避免配置热重载把 WebUI 的编辑冲掉。
+        """
+        async with self._book_lock:
+            book = self._book
+            if book is None:
+                return
+            existing = book.find(lorebook_si.PROFILE_ENTRY_ID)
+            if existing is not None and existing.source != "profile":
+                return
+            fresh = lorebook_si.build_profile_entry(self.config.profile)
+            if fresh is None:
+                if existing is not None:
+                    book.entries = [entry for entry in book.entries if entry.id != lorebook_si.PROFILE_ENTRY_ID]
+                    await self._save_book()
+                return
+            if existing is not None and existing.to_dict() == fresh.to_dict():
+                return
+            book.entries = [entry for entry in book.entries if entry.id != lorebook_si.PROFILE_ENTRY_ID]
+            book.entries.insert(0, fresh)
+            await self._save_book()
+
+    def _check_legacy_edits(self) -> None:
+        """迁移后仍改 config.infos → 打一次 WARNING（不静默吞掉用户的编辑）。"""
+        if not bool(getattr(self.config.lorebook, "warn_legacy_edits", True)):
+            return
+        if self._legacy_warned or not self._legacy_fingerprint:
+            return
+        current = lorebook_si.config_infos_fingerprint(self._raw_infos())
+        if current != self._legacy_fingerprint:
+            self._legacy_warned = True
+            self._log(
+                "warning",
+                "检测到 config 里的 [general] infos 被改动，但条目已迁到世界书（%s）——"
+                "这里的修改不会生效，请在侧栏「世界书」页编辑",
+                self._lorebook_path(),
+            )
+
+    def _entries(self) -> List[lorebook_si.LoreEntry]:
+        """当前世界书条目（未初始化时给空列表，绝不抛异常）。"""
+        return list(self._book.entries) if self._book is not None else []
+
+    def _entries_as_infos(self) -> List[identity_si.IdentityInfo]:
+        """把世界书条目投影成 IdentityInfo，供 verify_claim 复用（零重复实现）。"""
+        return [
+            identity_si.IdentityInfo(
+                title=entry.title,
+                keywords=entry.keys,
+                full_information=entry.content,
+            )
+            for entry in self._entries()
+            if entry.enabled and not entry.is_blank
+        ]
+
+    # ---------------------------------------------------------- 鉴权（fail-closed）
+
+    def _is_admin(self, kwargs: Mapping[str, Any]) -> bool:
+        """``is_local_operator`` 直接过；否则比对 ``admin_ids``（兼容 qq:123 / 123）。
+
+        空名单 = 只有本机操作者可用。**任何异常都判否**（fail-closed）。
+        """
+        try:
+            if kwargs.get("is_local_operator"):
+                return True
+            user_id = _parse_qq_id(kwargs.get("user_id", ""))
+            if not user_id:
+                return False
+            admin_ids = getattr(self.config.admin, "admin_ids", None) or []
+            return any(_parse_qq_id(item) == user_id for item in admin_ids)
+        except Exception:  # noqa: BLE001 - 鉴权失败一律拒绝
+            return False
+
+    async def _deny(self, kwargs: Dict[str, Any]) -> Tuple[bool, str, int]:
+        """拒绝非管理员：回一句提示并拦截（不让 bot 自由发挥补话）。"""
+        text = "该命令仅管理员可用（可在插件配置的「权限」节添加管理员 QQ）。"
+        stream_id = self._stream_id(kwargs)
+        sent = False
+        if stream_id:
+            try:
+                sent = bool(await self.ctx.send.text(text, stream_id))
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", "鉴权拒绝提示发送失败：%s: %s", type(exc).__name__, exc)
+        return True, text, 2 if sent else 0
 
     def _get_avatar_cache(self) -> Optional[fetch_si.DiskCache]:
         """头像磁盘缓存（惰性创建，目录不可用时返回 None）。"""
@@ -502,20 +776,11 @@ class SelfIdentityPlugin(MaiBotPlugin):
             return "尚未刷新"
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
-    # ---------------------------------------------------------- 身份档案卡（被动）
+    # ---------------------------------------------------------- 图像判定联动（配置层）
 
     def _self_character(self) -> str:
         """char-recog 里代表 Bot 自己的角色名（未配置返回空串 = 不联动）。"""
         return str(getattr(self.config.profile, "self_character", "") or "").strip()
-
-    def _card_text(self) -> str:
-        """渲染身份档案卡文本（给用户复制的产物，不注入任何模型请求）。"""
-        infos = self._infos or self._reload_infos()
-        return identity_si.build_identity_card(
-            self.config.profile,
-            infos=infos,
-            max_chars=int(getattr(self.config.profile, "max_card_chars", 400) or 400),
-        )
 
     async def _resolve_self_image_bytes(
         self, image_index: int = 0, image_name: str = "", tag: str = ""
@@ -558,24 +823,37 @@ class SelfIdentityPlugin(MaiBotPlugin):
             )
         if not data:
             return record, None, "", f"人设图为空文件：{record.name}"
-        mime = imageio_si.mime_type(imageio_si.sniff_format(data, imageio_si.format_from_name(record.name)))
-        return record, data, mime, ""
+        original_format = imageio_si.sniff_format(data, imageio_si.format_from_name(record.name))
+        # v1.5.0：进上下文前按长边压缩（只改送给模型的字节，磁盘原图不动）
+        max_edge = int(getattr(self.config.identity_image, "context_max_edge", 0) or 0)
+        data, image_format, resized = await asyncio.to_thread(
+            imageio_si.downscale_for_context, data, max_edge, image_format=original_format
+        )
+        if resized:
+            self._log(
+                "info", "人设图已按长边 %d 压缩后进上下文：%s（%s → %s）",
+                max_edge, record.name, original_format, image_format,
+            )
+        return record, data, imageio_si.mime_type(image_format), ""
 
     # ---------------------------------------------------------- Tool：档案检索
 
     @Tool(
         "search_self_information",
         description=(
-            "查询 Bot 自己的人设信息（名字、年龄、外貌、性格、喜好、背景、人际关系等设定）。"
+            "【回答任何关于你自己的问题前必须先调用本工具】"
+            "查询 Bot 自己的世界书设定（名字、外貌、性格、喜好、背景、人际关系、口癖等）。"
+            "世界书条目不会自动出现在上下文里——不调用本工具，你就等于不知道这些设定，"
+            "凭印象作答会出现人设漂移。"
             "当有人问“你是谁 / 你多大了 / 你喜欢什么 / 你从哪来”，"
-            "或你需要在回复前确认自己的设定细节时调用。"
-            "title 按条目标题匹配；keyword 按关键词匹配（可用逗号写多个，需全部命中）；"
-            "query 为通用搜索词。"
+            "或你要描述自己的形象、经历、偏好时，先调用本工具再回答。"
+            "query 传对方的原话或你要确认的话题（如“喜欢的食物”）；"
+            "title 按条目标题精确找；keyword 按关键词找。三者可组合，留空则只返回常驻身份条目。"
         ),
         parameters=[
-            _tool_param("query", ToolParamType.STRING, "通用搜索词，如“喜欢的食物”，可为空", False),
+            _tool_param("query", ToolParamType.STRING, "检索文本，如“你喜欢吃什么”，可为空（只取常驻条目）", False),
             _tool_param("title", ToolParamType.STRING, "按条目标题匹配，可为空", False),
-            _tool_param("keyword", ToolParamType.STRING, "按关键词匹配，多个用逗号分隔（AND），可为空", False),
+            _tool_param("keyword", ToolParamType.STRING, "按关键词匹配，多个用逗号分隔，可为空", False),
             _tool_param("limit", ToolParamType.INTEGER, "最多返回几条，默认 5", False),
         ],
     )
@@ -587,20 +865,22 @@ class SelfIdentityPlugin(MaiBotPlugin):
         limit: int = 0,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """检索自我档案：空条目守卫 + 多关键词 AND + 打分阈值。"""
+        """世界书检索：主关键词 OR → 次要逻辑 → 常驻并入 → token 预算裁剪。
+
+        v1.5.0 语义变更（相对 v1.4.0 的 infos 打分检索）：
+        - 条目来源改为 ``lorebook.json``（含 profile 常驻条目）；
+        - **空条件不再报错**：返回常驻条目（「我是谁」底座），这正是世界书的用法；
+        - 命中受 ``scan_depth`` 与 ``token_budget`` 约束，装不下的整条省略。
+        """
         del kwargs
         try:
-            infos = self._infos or self._reload_infos()
-            if not infos:
+            if self._book is None:
+                await self._ensure_lorebook()
+            entries = self._entries()
+            if not entries:
                 return _unavailable_result(
-                    "当前还没有配置任何自我信息。请在 WebUI 插件配置的 infos 列表里添加条目，"
-                    "或参考 README 的配置示例。"
-                )
-
-            if not str(query or "").strip() and not str(title or "").strip() and not str(keyword or "").strip():
-                return _unavailable_result(
-                    "请至少提供 query、title、keyword 其中一个搜索条件。"
-                    "例如 keyword=“外貌,发型” 或 title=“背景故事”。"
+                    "世界书还没有任何条目。请管理员在侧栏「世界书」页新建条目，"
+                    "或在插件配置的「身份档案」节填写 profile（会生成常驻身份条目）。"
                 )
 
             search_cfg = self.config.search
@@ -610,37 +890,49 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 normalized_limit = 0
             normalized_limit = min(max(1, normalized_limit or search_cfg.default_limit), MAX_SEARCH_LIMIT)
 
-            matches = identity_si.search_infos(
-                infos,
-                query=str(query or ""),
-                title=str(title or ""),
-                keyword=str(keyword or ""),
-                limit=normalized_limit,
-                threshold=search_cfg.match_threshold,
+            text = " ".join(
+                part for part in (str(query or ""), str(title or ""), str(keyword or "")) if part.strip()
             )
-            if not matches:
+            hits = lorebook_si.match_entries(entries, text, window=normalized_limit)
+            # 标题精确匹配补充：title 参数是「按标题找」，关键词没覆盖时也要能找到
+            title_query = str(title or "").strip().lower()
+            if title_query:
+                known = {hit.entry.id for hit in hits}
+                for entry in entries:
+                    if entry.id in known or not entry.enabled or entry.is_blank:
+                        continue
+                    if title_query in entry.title.lower():
+                        hits.append(lorebook_si.MatchHit(entry=entry, score=90.0, reason="标题匹配"))
+            hits = hits[: max(normalized_limit, sum(1 for hit in hits if hit.entry.constant))]
+            kept, dropped = lorebook_si.apply_budget(hits, int(search_cfg.token_budget or 0))
+            if not kept:
                 return _unavailable_result(
-                    "没有匹配的自我信息。可放宽关键词（改用 query 通用词），"
-                    "或检查 infos 配置里的标题/关键词拼写。"
+                    "没有命中的世界书条目。可换个说法（用 query 传对方原话），"
+                    "或让管理员在 WebUI 给条目补上更贴近口语的主关键词。"
                 )
-
             serialized = [
                 {
-                    "title": info.title,
-                    "keywords": list(info.keywords),
-                    "full_information": info.full_information,
+                    "id": hit.entry.id,
+                    "title": hit.entry.title,
+                    "content": hit.entry.content,
+                    "keys": list(hit.entry.keys),
+                    "group": hit.entry.group,
+                    "constant": hit.entry.constant,
+                    "reason": hit.reason,
                 }
-                for _score, info in matches
+                for hit in kept
             ]
             return {
                 "success": True,
-                "content": identity_si.format_search_results(matches),
+                "content": lorebook_si.render_hits(kept, dropped=dropped),
                 "matches": serialized,
-                "total_count": len(infos),
+                "dropped_count": len(dropped),
+                "total_count": len(entries),
+                "mode": "tool_lookup",
             }
         except Exception as exc:  # noqa: BLE001 - 工具异常必须转可读错误
             self._log("error", "search_self_information 异常：%s: %s", type(exc).__name__, exc)
-            return _unavailable_result(f"自我信息检索暂时不可用：{type(exc).__name__}: {exc}")
+            return _unavailable_result(f"世界书检索暂时不可用：{type(exc).__name__}: {exc}")
 
     # ---------------------------------------------------------- Tool：浏览图库
 
@@ -909,10 +1201,16 @@ class SelfIdentityPlugin(MaiBotPlugin):
         ],
     )
     async def verify_self_claim(self, claim: str = "", **kwargs: Any) -> Dict[str, Any]:
-        """把一句声明判成 符合 / 冲突 / 档案无记录，并附依据条目。"""
+        """把一句声明判成 符合 / 冲突 / 档案无记录，并附依据条目。
+
+        v1.5.0：素材来源改为世界书条目（投影成 IdentityInfo 复用同一套判定规则），
+        判定逻辑本身零改动——忌讳词与名字冲突仍是确定性规则，不依赖模型。
+        """
         del kwargs
         try:
-            infos = self._infos or self._reload_infos()
+            if self._book is None:
+                await self._ensure_lorebook()
+            infos = self._entries_as_infos()
             verdict = identity_si.verify_claim(
                 infos,
                 str(claim or ""),
@@ -935,92 +1233,45 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "verify_self_claim 异常：%s: %s", type(exc).__name__, exc)
             return _unavailable_result(f"声明校验暂时不可用：{type(exc).__name__}: {exc}")
 
-    # ---------------------------------------------------------- Tool：视觉判定迁移指引壳（v1.4.0）
-
-    @Tool(
-        "compare_with_self_image",
-        description=(
-            "【已迁移】本工具不再做视觉比对：判断图片里是不是 Bot 自己，"
-            "改用角色识别插件的 recognize_character_image 工具（本地模型，自动识别）。"
-            "收到图片时宿主通常已自动附上角色标注；需要确认时调用 "
-            "recognize_character_image(message_id=当前消息ID, character=Bot的角色名)。"
-            "调用本工具只会返回迁移说明。"
-        ),
-        parameters=[
-            _tool_param("image_url", ToolParamType.STRING, "（已废弃）原待判断图片链接", False),
-            _tool_param("image_base64", ToolParamType.STRING, "（已废弃）原待判断图片 Base64", False),
-            _tool_param("image_index", ToolParamType.INTEGER, "（已废弃）原参考图序号", False),
-            _tool_param("image_name", ToolParamType.STRING, "（已废弃）原参考图文件名", False),
-            _tool_param("reference_tag", ToolParamType.STRING, "（已废弃）原参考图装扮标签", False),
-            _tool_param("target_description", ToolParamType.STRING, "（已废弃）原图片补充描述", False),
-        ],
-    )
-    async def compare_with_self_image(
-        self,
-        image_url: str = "",
-        image_base64: str = "",
-        image_index: int = 0,
-        image_name: str = "",
-        reference_tag: str = "",
-        target_description: str = "",
-        **kwargs: Any,
-    ) -> Dict[str, Any]:
-        """迁移指引壳：不做任何判定，只告诉模型改用 char-recog 的工具。
-
-        v1.4.0 把图像身份判定整体移交角色识别插件（本地二分类模型，毫秒级、零 token）。
-        保留工具名与参数签名是为平滑升级：老用户粘在 behavior_style 里的旧指引
-        仍会调到本工具，得到明确的迁移说明而不是「工具不存在」。计划 v1.5.0 移除。
-        """
-        del image_url, image_base64, image_index, image_name, reference_tag, target_description, kwargs
-        character = self._self_character()
-        if character:
-            call_hint = (
-                f"需要确认时调用 recognize_character_image(message_id=当前消息ID, character=\"{character}\")；"
-                f"图片标注为「{character}」即是你自己。"
-            )
-        else:
-            call_hint = (
-                "需要确认时调用 recognize_character_image(message_id=当前消息ID) 查看各角色得分；"
-                "管理员可在本插件配置的 self_character 里填写代表 Bot 自己的角色名，获得更明确的指引。"
-            )
-        return {
-            "success": False,
-            "migrated": True,
-            "replacement_tool": "recognize_character_image",
-            "content": (
-                "视觉比对已迁移：判断「图片里是不是我」现在由角色识别插件（char-recog）承担，"
-                "本工具不再调用视觉模型。收到的图片通常已被自动附上角色标注。"
-                + call_hint
-            ),
-        }
-
     # ---------------------------------------------------------- Command：状态
 
     @Command(
         "persona_status",
-        description="查看自我身份档案状态",
-        pattern=r"^\s*[/／]\s*(?:人设状态|自我状态)\s*$",
+        description="查看世界书与图库状态（仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:世界书状态|人设状态|自我状态)\s*$",
     )
     async def cmd_persona_status(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """汇报条目数 / 图库数 / 配置版本 / 最近刷新时间。"""
+        """汇报世界书条目 / 常驻数 / 预算 / 图库 / 运行模式（仅管理员）。"""
+        if not self._is_admin(kwargs):
+            return await self._deny(kwargs)
         try:
-            infos = self._infos or self._reload_infos()
+            if self._book is None:
+                await self._ensure_lorebook()
             if not self._gallery and not self._last_refresh_ts:
                 await self._refresh_gallery()
             image_cfg = self.config.identity_image
+            entries = self._entries()
+            constants = [entry for entry in entries if entry.constant]
             lines = [
-                "🪞 自我身份档案状态",
+                "📖 自我身份世界书状态",
                 f"配置版本：{self.config.plugin.config_version}",
-                f"档案条目：{len(infos)} 条（空条目已过滤）",
+                f"世界书条目：{len(entries)} 条（常驻 {len(constants)}，停用 "
+                f"{sum(1 for entry in entries if not entry.enabled)}）",
+                f"分组：{'、'.join(self._book.groups()) if self._book and self._book.groups() else '无'}",
+                f"token 预算：{self.config.search.token_budget or '不限'}",
                 identity_si.profile_summary(self.config.profile),
-                f"人设图库：{len(self._gallery)} 张"
-                + self._gallery_stats_note(),
+                f"人设图库：{len(self._gallery)} 张" + self._gallery_stats_note(),
                 f"图库目录：{image_cfg.image_dir}（缩略图：{image_cfg.thumbnail_dir}）",
+                f"上下文长边上限：{image_cfg.context_max_edge or '不压缩'} px",
                 f"缩略图引擎：{'就绪' if gallery_si.PIL_AVAILABLE else 'Pillow 缺失，图库降级为纯文本'}",
                 f"最近刷新：{self._format_ts(self._last_refresh_ts)}",
+                "运行模式：工具检索（零 hook，不自动注入）——模型不调 "
+                "search_self_information 时条目不会进上下文",
+                f"条目文件：{self._lorebook_path()}",
             ]
+            if self._book_error:
+                lines.append(f"⚠ 世界书异常：{self._book_error}")
             lines.extend(self._gallery_status_lines())
-            lines.extend(self._card_status_lines())
             lines.extend(self._recognition_status_lines())
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
@@ -1045,26 +1296,17 @@ class SelfIdentityPlugin(MaiBotPlugin):
         )
         return lines
 
-    def _card_status_lines(self) -> List[str]:
-        """身份档案卡状态行（v1.3.0：卡片是给用户复制的产物，不再注入模型请求）。"""
-        card = self._card_text()
-        if not card:
-            card_line = "身份档案卡：空（请在 WebUI 的「身份档案」节填 profile，或加 infos 条目）"
-        else:
-            card_line = f"身份档案卡：{len(card)} 字（用 /人设卡片 复制到宿主 personality 或 behavior_style）"
-        return [card_line, "运行模式：被动（不改写任何模型请求）"]
-
     def _recognition_status_lines(self) -> List[str]:
-        """图像判定联动状态行（v1.4.0：判定由 char-recog 承担，本插件只生成指引）。"""
+        """图像判定联动状态行（判定由 char-recog 承担，本插件只给指引文本）。"""
         character = self._self_character()
         if character:
             return [
                 f"图像判定：联动角色识别插件（self_character={character}）",
-                "识别指引：已启用（/人设卡片 会自动附带；图片标注为该角色即是你）",
+                "识别指引：已启用（建议把下面这段粘进宿主 [personality] behavior_style）",
+                identity_si.build_recognition_guide(character),
             ]
         return [
-            "图像判定：未联动（在「身份档案」节填 self_character = 角色识别插件里代表自己的角色名，"
-            "/人设卡片 即附识别指引）",
+            "图像判定：未联动（在「身份档案」节填 self_character = 角色识别插件里代表自己的角色名）",
         ]
 
     def _gallery_stats_note(self) -> str:
@@ -1083,35 +1325,66 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
     @Command(
         "persona_refresh",
-        description="重扫人设图库并重载档案配置（热生效）",
-        pattern=r"^\s*[/／]\s*(?:人设刷新|刷新人设)\s*$",
+        description="重扫图库并重载世界书（热生效，仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:世界书刷新|人设刷新|刷新人设)\s*$",
     )
     async def cmd_persona_refresh(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """重扫图库 + 重载 infos，热生效（无需重启）。"""
+        """重扫图库 + 重新读盘世界书 + 同步 profile 常驻条目（仅管理员）。"""
+        if not self._is_admin(kwargs):
+            return await self._deny(kwargs)
         try:
-            infos = self._reload_infos()
+            async with self._book_lock:
+                await asyncio.to_thread(self._reload_book_from_disk)
+            await self._sync_profile_entry()
+            self._check_legacy_edits()
             count, stats = await self._refresh_gallery()
+            entries = self._entries()
             lines = [
-                "🔄 自我身份档案已刷新",
-                f"档案条目：{len(infos)} 条",
+                "🔄 世界书与图库已刷新",
+                f"世界书条目：{len(entries)} 条（常驻 {sum(1 for e in entries if e.constant)}）",
                 f"人设图库：{count} 张（生成缩略图 {stats.get('generated', 0)} 张"
                 f"，失败 {stats.get('thumb_failed', 0)} 张）",
                 f"刷新时间：{self._format_ts(self._last_refresh_ts)}",
             ]
+            if self._book_error:
+                lines.append(f"⚠ 世界书异常：{self._book_error}")
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "cmd_persona_refresh 异常：%s: %s", type(exc).__name__, exc)
             return await self._reply(kwargs, f"刷新失败：{type(exc).__name__}: {exc}")
 
+    def _reload_book_from_disk(self) -> None:
+        """强制重新读盘（刷新命令用；文件被删则按迁移规则重建）。"""
+        path = self._lorebook_path()
+        try:
+            book = lorebook_si.load_lorebook(path, log=self._log)
+        except ValueError as exc:
+            self._book_error = str(exc)
+            self._log("error", "世界书重新读盘失败（原文件已保留）：%s", exc)
+            return
+        if book is None:
+            self._book = lorebook_si.migrate_from_config(
+                infos=self._raw_infos(), profile=self.config.profile, log=self._log
+            )
+            try:
+                lorebook_si.save_lorebook(path, self._book)
+            except OSError as exc:
+                self._book_error = f"世界书写盘失败：{exc}"
+            return
+        self._book = book
+        self._book_error = ""
+
     # ---------------------------------------------------------- Command：图库清单
 
     @Command(
         "persona_gallery",
-        description="以文本形式列出人设图库（给人看）",
+        description="以文本形式列出人设图库（仅管理员）",
         pattern=r"^\s*[/／]\s*(?:人设图库|图库清单)\s*$",
     )
     async def cmd_persona_gallery(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """文本图库清单。"""
+        """文本图库清单（仅管理员）。"""
+        if not self._is_admin(kwargs):
+            return await self._deny(kwargs)
         try:
             records = await self._scan_gallery_now()
             return await self._reply(kwargs, gallery_si.render_gallery_text(records))
@@ -1119,49 +1392,471 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "cmd_persona_gallery 异常：%s: %s", type(exc).__name__, exc)
             return await self._reply(kwargs, f"读取图库失败：{type(exc).__name__}: {exc}")
 
-    # ---------------------------------------------------------- Command：身份档案卡
+    # ---------------------------------------------------------- Command：世界书条目速览
 
     @Command(
-        "persona_card",
-        description="输出可复制到宿主配置的身份档案卡",
-        pattern=r"^\s*[/／]\s*(?:人设卡片|身份卡片|人设卡)\s*$",
+        # ⚠ 组件名**不能**叫 lorebook_list：宿主 runner_main 把 Command / Tool / API
+        # 的 handler 映射塞进**同一张** dict（``meta.component_handlers[component_name]``），
+        # 且 invoke_command / invoke_api / invoke_tool 共用 _handle_invoke。
+        # 同名会让后注册者覆盖前者 —— 实测 API lorebook_list 被路由到 cmd_lorebook_entries，
+        # WebUI 世界书页拿到 Tuple 而不是 dict，直接崩。
+        # 复现与回归见 tests/test_audit.py::test_component_names_are_globally_unique。
+        "lorebook_entries",
+        description="列出世界书条目标题与关键词（仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:世界书|世界书清单|条目清单)\s*$",
     )
-    async def cmd_persona_card(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """输出身份档案卡（v1.3.0：插件生成、宿主承载，不再注入模型请求）。
-
-        v1.4.0：``self_character`` 非空时，卡片末尾自动附「图像身份判定」指引段
-        （判定由 char-recog 承担）；指引里含工具调用，建议粘进 behavior_style。
-        """
+    async def cmd_lorebook_entries(self, **kwargs: Any) -> Tuple[bool, str, int]:
+        """文本条目清单（给人看；编辑请去 WebUI）。"""
+        if not self._is_admin(kwargs):
+            return await self._deny(kwargs)
         try:
-            card = self._card_text()
-            guide = identity_si.build_recognition_guide(self._self_character())
-            if not card and not guide:
+            if self._book is None:
+                await self._ensure_lorebook()
+            entries = self._entries()
+            if not entries:
                 return await self._reply(
                     kwargs,
-                    "身份档案卡是空的。请在 WebUI 的「身份档案」节填 profile（名字/身份定位/外貌…）"
-                    "或加 infos 条目后重试。",
+                    "世界书还没有条目。请在侧栏「世界书」页新建，或在「身份档案」节填 profile。",
                 )
-            body = card
-            if guide:
-                body = f"{card}\n{guide}" if card else guide
-            lines = [
-                "🪞 身份档案卡（复制下面分隔线之间的内容）",
-                "用途：粘进宿主 bot_config.toml 的 [personality]，每轮都会生效：",
-                "· 想让它影响「怎么说话」→ 填 personality（replyer 的 {identity}）",
-                "· 想让它影响「怎么决策」→ 填 behavior_style（planner 的 {behavior_style}，"
-                "planner 能调 search_self_information 等工具）",
-                "本插件不再主动注入，避免与宿主 personality 出现同一诉求的两套措辞。",
-            ]
-            if guide:
+            lines = [f"📖 世界书共 {len(entries)} 条（编辑请在侧栏「世界书」页）："]
+            for index, entry in enumerate(entries, start=1):
+                marks: List[str] = []
+                if entry.constant:
+                    marks.append("常驻")
+                if not entry.enabled:
+                    marks.append("停用")
+                if entry.group:
+                    marks.append(entry.group)
+                suffix = f"｜{'/'.join(marks)}" if marks else ""
+                keys = "、".join(entry.keys[:6]) or "无"
                 lines.append(
-                    "卡片末尾的「图像身份判定」段含工具调用，请随卡片粘进 behavior_style"
-                    "（粘进 personality 时建议删掉该段或改成陈述句）。"
+                    f"{index}. {entry.title or '未命名'}（关键词：{keys}；"
+                    f"约 {entry.token_estimate} token{suffix}）"
                 )
-            lines.extend(["──────────", body, "──────────"])
+            lines.append("模式：工具检索（零 hook，不自动注入）")
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
-            self._log("error", "cmd_persona_card 异常：%s: %s", type(exc).__name__, exc)
-            return await self._reply(kwargs, f"生成身份档案卡失败：{type(exc).__name__}: {exc}")
+            self._log("error", "cmd_lorebook_entries 异常：%s: %s", type(exc).__name__, exc)
+            return await self._reply(kwargs, f"读取世界书失败：{type(exc).__name__}: {exc}")
+
+    # ══════════════════════════════════════════════════════════ WebUI API（v1.5.0）
+    #
+    # 边界说明（宿主 1.4.5 源码核实）：
+    # - 这些 API 只经 ``webui.json`` 声明的 binding 暴露，宿主 dashboard 已带登录态；
+    #   插件侧不再重复鉴权（也拿不到 QQ 身份）。命令侧的 admin_ids 与此无关。
+    # - 返回体经宿主 ``validate_json(max_bytes=512*1024)``：单页最多 12 张缩略图，
+    #   每张 data URL ≤ 24000 字符，条目列表分页，避免 502。
+    # - 结构化参数（array/object）必须在 webui.json 声明 structured_arguments。
+
+    async def _api_guard(self) -> Optional[Dict[str, Any]]:
+        """API 统一前置：确保世界书已加载；返回 None 表示可继续。"""
+        if self._book is None:
+            await self._ensure_lorebook()
+        if self._book is None:
+            return {"ok": False, "error": self._book_error or "世界书不可用"}
+        return None
+
+    @API("lorebook_list", description="分页列出世界书条目", version="1")
+    async def api_lorebook_list(
+        self, page: int = 1, group: str = "", search: str = "", **kwargs: Any
+    ) -> Dict[str, Any]:
+        """条目列表（按 order 升序；支持分组过滤与文本搜索）。"""
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        try:
+            entries = self._entries()
+            needle = str(search or "").strip().lower()
+            wanted_group = str(group or "").strip()
+            filtered = [
+                entry
+                for entry in entries
+                if (not wanted_group or (entry.group or "未分组") == wanted_group)
+                and (
+                    not needle
+                    or needle in entry.title.lower()
+                    or needle in entry.content.lower()
+                    or any(needle in key for key in entry.keys)
+                )
+            ]
+            filtered.sort(key=lambda entry: (entry.order, -entry.priority, entry.id))
+            page_size = 20
+            total = len(filtered)
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            try:
+                actual = min(max(1, int(page or 1)), total_pages)
+            except (TypeError, ValueError):
+                actual = 1
+            start = (actual - 1) * page_size
+            items = [entry.to_dict() for entry in filtered[start : start + page_size]]
+            return {
+                "ok": True,
+                "entries": items,
+                "page": actual,
+                "total_pages": total_pages,
+                "total": total,
+                "all_total": len(entries),
+                "groups": self._book.groups() if self._book else [],
+                "token_budget": int(self.config.search.token_budget or 0),
+                "path": str(self._lorebook_path()),
+                "error": self._book_error,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_lorebook_list 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("lorebook_save", description="新建或更新世界书条目", version="1")
+    async def api_lorebook_save(self, entry: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, Any]:
+        """保存条目：``entry.id`` 为空 = 新建；否则按 id 覆盖。"""
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        if not isinstance(entry, Mapping):
+            return {"ok": False, "error": "缺少 entry 对象"}
+        try:
+            raw = dict(entry)
+            entry_id = str(raw.get("id") or "").strip()
+            async with self._book_lock:
+                book = self._book
+                if book is None:
+                    return {"ok": False, "error": "世界书不可用"}
+                existing = book.find(entry_id) if entry_id else None
+                if entry_id and existing is None:
+                    return {"ok": False, "error": f"条目不存在：{entry_id}"}
+                if existing is None and len(book.entries) >= lorebook_si.MAX_ENTRIES:
+                    return {"ok": False, "error": f"条目数已达上限 {lorebook_si.MAX_ENTRIES}"}
+                # source 一律记 webui：表示「这条已被人在 WebUI 动过」。
+                # 身份条目也是如此——否则 _sync_profile_entry 会在下次配置热重载时
+                # 把用户的手改内容冲掉（source 仍是 profile 就会被覆盖）。
+                parsed = lorebook_si.make_entry(raw, entry_id=entry_id, source="webui")
+                if existing is None:
+                    book.entries.append(parsed)
+                else:
+                    book.entries = [parsed if item.id == entry_id else item for item in book.entries]
+                ok, error = await self._save_book()
+                if not ok:
+                    return {"ok": False, "error": error}
+                return {"ok": True, "entry": parsed.to_dict()}
+        except lorebook_si.EntryValidationError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_lorebook_save 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("lorebook_delete", description="删除世界书条目", version="1")
+    async def api_lorebook_delete(self, entry_id: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """按 id 删除条目（id 经正则校验，绝不参与路径拼接）。"""
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        target = str(entry_id or "").strip()
+        if not target:
+            return {"ok": False, "error": "缺少 entry_id"}
+        async with self._book_lock:
+            book = self._book
+            if book is None or book.find(target) is None:
+                return {"ok": False, "error": f"条目不存在：{target}"}
+            book.entries = [entry for entry in book.entries if entry.id != target]
+            ok, error = await self._save_book()
+        return {"ok": True} if ok else {"ok": False, "error": error}
+
+    @API("lorebook_toggle", description="启用/停用世界书条目", version="1")
+    async def api_lorebook_toggle(self, entry_id: str = "", enabled: bool = True, **kwargs: Any) -> Dict[str, Any]:
+        """切换条目启用状态（停用条目不参与检索与声明校验）。"""
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        target = str(entry_id or "").strip()
+        async with self._book_lock:
+            book = self._book
+            entry = book.find(target) if book is not None else None
+            if entry is None:
+                return {"ok": False, "error": f"条目不存在：{target}"}
+            entry.enabled = bool(enabled)
+            ok, error = await self._save_book()
+            if not ok:
+                return {"ok": False, "error": error}
+            return {"ok": True, "entry": entry.to_dict()}
+
+    @API("lorebook_preview", description="试跑世界书检索（不写盘）", version="1")
+    async def api_lorebook_preview(self, query: str = "", limit: int = 5, **kwargs: Any) -> Dict[str, Any]:
+        """给管理员看「这句话会命中哪些条目、被预算挤掉哪些」。"""
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        try:
+            normalized = min(max(1, int(limit or 5)), MAX_SEARCH_LIMIT)
+        except (TypeError, ValueError):
+            normalized = 5
+        hits = lorebook_si.match_entries(self._entries(), str(query or ""), window=normalized)
+        hits = hits[: max(normalized, sum(1 for hit in hits if hit.entry.constant))]
+        kept, dropped = lorebook_si.apply_budget(hits, int(self.config.search.token_budget or 0))
+        return {
+            "ok": True,
+            "text": lorebook_si.render_hits(kept, dropped=dropped),
+            "hits": [
+                {"id": hit.entry.id, "title": hit.entry.title, "reason": hit.reason,
+                 "tokens": hit.entry.token_estimate}
+                for hit in kept
+            ],
+            "dropped": [
+                {"id": hit.entry.id, "title": hit.entry.title, "tokens": hit.entry.token_estimate}
+                for hit in dropped
+            ],
+            "used_tokens": sum(hit.entry.token_estimate for hit in kept),
+            "token_budget": int(self.config.search.token_budget or 0),
+        }
+
+    @staticmethod
+    def _sanitize_tags(tags: Any) -> Tuple[Tuple[str, ...], str]:
+        """把用户输入的标签串净化成文件名安全的标签元组。
+
+        必须在**拆分之前**校验原始串：``parse_tags`` 会按 ``/`` 和空白拆分，
+        ``../escape`` 拆完变成 ``("..", "escape")``，逐标签查非法字符就漏了 ``/``，
+        最终拼进文件名。这里先整串拒绝路径/控制字符，再拆分。
+
+        Returns:
+            (标签元组, 错误原因)；错误原因非空时调用方必须拒绝。
+        """
+        raw = str(tags or "").strip()
+        if not raw:
+            return (), ""
+        if any(ch in raw for ch in '\\/:*?"<>|#') or ".." in raw:
+            return (), "标签含非法字符（不能包含路径分隔符、通配符或 ..）"
+        if any(ord(ch) < 32 for ch in raw):
+            return (), "标签含控制字符"
+        wanted = gallery_si.parse_tags(f"x#{raw}")[0]
+        if len(wanted) > 12:
+            return (), "标签最多 12 个"
+        for tag in wanted:
+            if len(tag) > 30:
+                return (), f"标签过长（≤30 字符）：{tag[:20]}…"
+        return wanted, ""
+
+    @API("gallery_list", description="分页列出人设图库（含缩略图）", version="1")
+    async def api_gallery_list(self, page: int = 1, **kwargs: Any) -> Dict[str, Any]:
+        """图库分页：缩略图转 data URL（每张 ≤24000 字符，单页 ≤12 张）。"""
+        del kwargs
+        try:
+            records = await self._scan_gallery_now()
+            page_records, total_pages, actual, _clamped = gallery_si.page_slice(
+                records, page, WEBUI_GALLERY_PAGE_SIZE
+            )
+            items: List[Dict[str, Any]] = []
+            for record in page_records:
+                item = record.to_dict()
+                item["size_text"] = gallery_si.format_size(record.size_bytes)
+                item["thumb"] = ""
+                if record.thumbnail_ok and record.thumbnail_path is not None:
+                    thumb = await asyncio.to_thread(imageio_si.read_image_file, record.thumbnail_path)
+                    if thumb is not None:
+                        image_format, image_base64 = thumb
+                        url = f"data:{imageio_si.mime_type(image_format)};base64,{image_base64}"
+                        if len(url) <= WEBUI_THUMB_DATA_URL_LIMIT:
+                            item["thumb"] = url
+                items.append(item)
+            return {
+                "ok": True,
+                "images": items,
+                "page": actual,
+                "total_pages": total_pages,
+                "total": len(records),
+                "tags": gallery_si.available_tags(records),
+                "image_dir": str(self._resolve_configured_dir(
+                    self.config.identity_image.image_dir, DEFAULT_IMAGE_DIR
+                )),
+                "pil_available": gallery_si.PIL_AVAILABLE,
+                "default_tag": str(self.config.identity_image.default_reference_tag or gallery_si.DEFAULT_TAG),
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_gallery_list 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("gallery_delete", description="删除人设图（含缩略图）", version="1")
+    async def api_gallery_delete(self, image_id: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """按内容 id 删图：只删扫描结果里的那条记录对应的路径（不接受任意路径）。"""
+        del kwargs
+        target = str(image_id or "").strip().lower()
+        if not target:
+            return {"ok": False, "error": "缺少 image_id"}
+        records = await self._scan_gallery_now()
+        record = next((item for item in records if item.image_id == target), None)
+        if record is None:
+            return {"ok": False, "error": f"图片不存在：{target}"}
+        image_dir = self._resolve_configured_dir(self.config.identity_image.image_dir, DEFAULT_IMAGE_DIR)
+        try:
+            resolved = record.path.resolve()
+            if not resolved.is_relative_to(image_dir.resolve()):
+                return {"ok": False, "error": "图片路径超出图库目录，已拒绝"}
+            await asyncio.to_thread(resolved.unlink)
+            if record.thumbnail_path is not None and record.thumbnail_path.exists():
+                await asyncio.to_thread(record.thumbnail_path.unlink)
+        except OSError as exc:
+            return {"ok": False, "error": f"删除失败：{exc}"}
+        await self._refresh_gallery()
+        return {"ok": True, "deleted": record.name}
+
+    @API("gallery_retag", description="修改人设图的装扮标签（重命名文件）", version="1")
+    async def api_gallery_retag(self, image_id: str = "", tags: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """改标签 = 按 ``基名#标签1,标签2.ext`` 重命名（图库的唯一标签来源是文件名）。"""
+        del kwargs
+        target = str(image_id or "").strip().lower()
+        if not target:
+            return {"ok": False, "error": "缺少 image_id"}
+        records = await self._scan_gallery_now()
+        record = next((item for item in records if item.image_id == target), None)
+        if record is None:
+            return {"ok": False, "error": f"图片不存在：{target}"}
+        wanted, tag_error = self._sanitize_tags(tags)
+        if tag_error:
+            return {"ok": False, "error": tag_error}
+        base = record.base_name or record.path.stem
+        suffix = record.path.suffix
+        new_name = f"{base}#{','.join(wanted)}{suffix}" if wanted else f"{base}{suffix}"
+        image_dir = self._resolve_configured_dir(self.config.identity_image.image_dir, DEFAULT_IMAGE_DIR)
+        destination = image_dir / new_name
+        try:
+            if not destination.resolve().is_relative_to(image_dir.resolve()):
+                return {"ok": False, "error": "目标路径超出图库目录，已拒绝"}
+            if destination.exists() and destination.resolve() != record.path.resolve():
+                return {"ok": False, "error": f"同名文件已存在：{new_name}"}
+            if destination.resolve() != record.path.resolve():
+                await asyncio.to_thread(record.path.rename, destination)
+        except OSError as exc:
+            return {"ok": False, "error": f"重命名失败：{exc}"}
+        await self._refresh_gallery()
+        return {"ok": True, "name": new_name, "tags": list(wanted)}
+
+    @API("gallery_upload", description="领取 WebUI 上传的人设图并放入图库", version="1")
+    async def api_gallery_upload(
+        self, upload_id: str = "", tags: str = "", file_name: str = "", **kwargs: Any
+    ) -> Dict[str, Any]:
+        """领取上传票据 → 落图库。
+
+        安全要点（宿主 upload_store 已保证 owner 隔离 + 单次领取 + 1h 过期）：
+        - ``upload_id`` 必须是 64 位十六进制（宿主签发格式），杜绝路径拼接；
+        - 领取返回的 path 必须落在 ``data_dir/uploads`` 内，否则拒绝；
+        - 目标文件名只取 ``Path(...).name`` 并过滤非法字符，绝不接受相对路径。
+        """
+        del kwargs
+        token = str(upload_id or "").strip().lower()
+        if len(token) != 64 or any(ch not in "0123456789abcdef" for ch in token):
+            return {"ok": False, "error": "上传凭证格式不合法"}
+        try:
+            upload = await self.ctx.webui.claim_upload(token)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"领取上传失败：{type(exc).__name__}: {exc}"}
+        source_text = str((upload or {}).get("path") or "")
+        if not source_text:
+            return {"ok": False, "error": "上传凭证未返回文件路径"}
+        source = Path(source_text)
+        try:
+            uploads_root = (self._data_dir() / "uploads").resolve()
+            if not source.resolve().is_relative_to(uploads_root):
+                return {"ok": False, "error": "上传文件不在允许的目录内，已拒绝"}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"上传路径校验失败：{exc}"}
+
+        safe_stem = "".join(
+            ch for ch in Path(str(file_name or "")).name if ch not in '\\/:*?"<>|#'
+        ).strip(" .")
+        safe_stem = Path(safe_stem).stem[:60] or "self_image"
+        wanted, tag_error = self._sanitize_tags(tags)
+        if tag_error:
+            return {"ok": False, "error": tag_error}
+        suffix = source.suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+            suffix = ".png"
+        image_dir = self._resolve_configured_dir(self.config.identity_image.image_dir, DEFAULT_IMAGE_DIR)
+        base = f"{safe_stem}#{','.join(wanted)}" if wanted else safe_stem
+        destination = image_dir / f"{base}{suffix}"
+        try:
+            image_dir.mkdir(parents=True, exist_ok=True)
+            counter = 1
+            while destination.exists():
+                destination = image_dir / f"{base}_{counter}{suffix}"
+                counter += 1
+                if counter > 999:
+                    return {"ok": False, "error": "同名文件过多，请换个文件名"}
+            await asyncio.to_thread(_move_file, source, destination)
+        except OSError as exc:
+            return {"ok": False, "error": f"写入图库失败：{exc}"}
+        count, _stats = await self._refresh_gallery()
+        return {"ok": True, "name": destination.name, "total": count, "tags": list(wanted)}
+
+    @API("diagnostics", description="世界书 / 图库 / 宿主人设漂移诊断", version="1")
+    async def api_diagnostics(self, **kwargs: Any) -> Dict[str, Any]:
+        """诊断面板数据：本地状态 + ``personality.get_current`` **只读**漂移检测。
+
+        只读边界（Q2 决策）：只调 ``get_current``，**绝不调 switch**，零写盘。
+        宿主没有该能力（旧版本 / 未授权）时降级为「不可用」，不影响其它诊断。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        entries = self._entries()
+        drift: Dict[str, Any] = {"available": False, "reason": "", "name": "", "differences": []}
+        try:
+            current = await self.ctx.personality.get_current()
+            drift["available"] = True
+            drift["name"] = str((current or {}).get("name") or "")
+            drift["differences"] = self._personality_differences(current or {})
+        except Exception as exc:  # noqa: BLE001
+            drift["reason"] = f"{type(exc).__name__}: {exc}"
+        return {
+            "ok": True,
+            "config_version": self.config.plugin.config_version,
+            "entry_total": len(entries),
+            "constant_total": sum(1 for entry in entries if entry.constant),
+            "disabled_total": sum(1 for entry in entries if not entry.enabled),
+            "token_total": sum(entry.token_estimate for entry in entries if entry.enabled),
+            "token_budget": int(self.config.search.token_budget or 0),
+            "groups": self._book.groups() if self._book else [],
+            "profile_summary": identity_si.profile_summary(self.config.profile),
+            "lorebook_path": str(self._lorebook_path()),
+            "lorebook_error": self._book_error,
+            "migrated_from": self._book.migrated_from if self._book else "",
+            "updated_at": self._format_ts(self._book.updated_at) if self._book else "尚未写入",
+            "gallery_total": len(self._gallery),
+            "gallery_refreshed": self._format_ts(self._last_refresh_ts),
+            "pil_available": gallery_si.PIL_AVAILABLE,
+            "context_max_edge": int(self.config.identity_image.context_max_edge or 0),
+            "self_character": self._self_character(),
+            "mode": "tool_lookup",
+            "mode_note": "零 hook：条目不自动注入，靠 planner 调 search_self_information 进上下文",
+            "personality": drift,
+        }
+
+    def _personality_differences(self, current: Mapping[str, Any]) -> List[Dict[str, str]]:
+        """比对 ``[profile]`` 与宿主当前人设，列出**提示性**差异（只读，不修改）。"""
+        pairs = (
+            ("name", "name", "名字"),
+            ("personality", "personality", "性格"),
+            ("speech_style", "reply_style", "说话风格"),
+            ("role", "behavior_style", "身份定位 / 行为风格"),
+        )
+        differences: List[Dict[str, str]] = []
+        for local_key, host_key, label in pairs:
+            local_value = str(getattr(self.config.profile, local_key, "") or "").strip()
+            host_value = str(current.get(host_key) or "").strip()
+            if not local_value or not host_value:
+                continue
+            if local_value in host_value or host_value in local_value:
+                continue
+            differences.append(
+                {
+                    "field": label,
+                    "plugin": local_value[:200],
+                    "host": host_value[:200],
+                }
+            )
+        return differences
 
     # ---------------------------------------------------------- 配置兜底工具
 

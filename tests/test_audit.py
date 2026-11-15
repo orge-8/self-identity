@@ -50,10 +50,18 @@ imageio_si = MODULE.imageio_si
 
 
 def _plugin(tmp_path: Path, **over: Any) -> Any:
+    """构造插件实例。
+
+    v1.5.0：必须注入 ``data_dir``（世界书落盘点），否则会退回插件目录下 data/，
+    测试之间互相污染。``infos=`` 简写自动落进 ``[general]`` 节（真实配置形态）。
+    """
     plugin = MODULE.create_plugin()
     plugin._set_context(types.SimpleNamespace(
         logger=logging.getLogger("self-identity-audit"),
-        paths=types.SimpleNamespace(runtime_dir=tmp_path / "runtime"),
+        paths=types.SimpleNamespace(
+            runtime_dir=tmp_path / "runtime",
+            data_dir=tmp_path / "data",
+        ),
     ))
     config: Dict[str, Any] = {
         "plugin": {"enabled": True, "config_version": MODULE.SUPPORTED_CONFIG_VERSION},
@@ -62,6 +70,8 @@ def _plugin(tmp_path: Path, **over: Any) -> Any:
             "thumbnail_dir": str(tmp_path / "thumbs"),
         },
     }
+    if "infos" in over:
+        config["general"] = {"infos": over.pop("infos")}
     config.update(over)
     plugin.set_plugin_config(config)
     return plugin
@@ -260,9 +270,11 @@ def test_boundary_inputs_group(tmp_path: Path):
         infos=[{"title": "外貌", "keywords": ["外貌", "发型"], "full_information": "浅蓝长发"}],
     )
 
-    # 空白条件：不能当成有效检索（必须先有档案，否则会先命中「未配置档案」分支）
+    # v1.5.0 语义变更：空白条件**不再报错**，返回常驻身份条目（世界书的用法）
     result = asyncio.run(plugin.search_self_information(query="   "))
-    assert not result.get("success") and "至少提供" in result.get("content", "")
+    assert result.get("success"), f"空条件应返回常驻条目：{result.get('content')}"
+    assert [m["id"] for m in result["matches"]] == ["profile-identity"]
+    assert result.get("mode") == "tool_lookup"
     # 占位符-only 的声明不算素材
     verdict = asyncio.run(plugin.verify_self_claim(claim="[图片]"))
     assert verdict.get("state") == "档案无记录"
@@ -271,20 +283,26 @@ def test_boundary_inputs_group(tmp_path: Path):
     # 页码 0 / 负数 → 夹取到第 1 页
     result = asyncio.run(plugin.view_all_image(page=0))
     assert not result.get("success")  # 图库为空 → 明确报错而不是崩
-    # 迁移指引壳：任何入参都只返回迁移说明（不读图、不抛异常）
-    result = asyncio.run(plugin.compare_with_self_image(image_base64="   "))
-    assert result.get("migrated") is True and "recognize_character_image" in result.get("content", "")
+    # WebUI API 的脏入参：一律返回可读 error，不抛异常
+    for bad in ("", "   ", "../../etc/passwd", "e" * 200):
+        result = asyncio.run(plugin.api_lorebook_delete(entry_id=bad))
+        assert result.get("ok") is False and result.get("error"), f"脏 entry_id 未被拒：{bad!r}"
+    result = asyncio.run(plugin.api_gallery_upload(upload_id="not-a-token"))
+    assert result.get("ok") is False and "凭证" in result.get("error", "")
+    result = asyncio.run(plugin.api_lorebook_save(entry=None))
+    assert result.get("ok") is False and "entry" in result.get("error", "")
 
 
 def test_search_scales_linearly(tmp_path: Path):
-    """性能守卫：500 条档案的检索必须快速完成（无隐藏二次复杂度）。"""
+    """性能守卫：500 条条目的检索必须快速完成（无隐藏二次复杂度）。"""
     infos = [{"title": f"条目{i}", "keywords": ["关键词", f"k{i}"], "full_information": "内容" * 20}
              for i in range(500)]
-    plugin = _plugin(tmp_path, infos=infos)
+    # token_budget=0（不限）：否则 20 条会被 1200 预算挤掉，测的就不是性能了
+    plugin = _plugin(tmp_path, infos=infos, search={"token_budget": 0})
     started = _time.perf_counter()
     result = asyncio.run(plugin.search_self_information(keyword="关键词", limit=20))
     elapsed = _time.perf_counter() - started
-    assert result.get("success") and len(result.get("matches", [])) == 20
+    assert result.get("success") and len(result.get("matches", [])) == 20, str(result)[:200]
     assert elapsed < 1.0, f"500 条检索耗时 {elapsed:.2f}s，疑似非线性"
 
 
@@ -364,18 +382,64 @@ def test_no_hardcoded_credentials_or_absolute_paths():
     assert not offenders, f"命中：{offenders}"
 
 
+def test_component_names_are_globally_unique():
+    """组件名必须**跨类型全局唯一**——宿主用的是同一张 handler 映射表。
+
+    宿主 1.4.5 源码核实（不是猜的）：
+    - ``runner_main._build_plugin_registration_payload`` 把每个组件写进
+      ``meta.component_handlers[component_name] = handler_name``，**单一 dict、无类型前缀**；
+    - ``plugin.invoke_command`` / ``invoke_api`` / ``invoke_tool`` 全部注册到
+      **同一个** ``_handle_invoke``，都走 ``_resolve_component_handler(meta, component_name)``。
+
+    ⇒ Command 与 API 同名时后注册者覆盖前者。本插件曾让 Command 和 API 都叫
+    ``lorebook_list``，实测映射被覆盖成 ``cmd_lorebook_list``：WebUI 世界书页的
+    list 查询会拿到 ``Tuple[bool, str, int]`` 而不是 dict，且命令还要管理员载荷 ⇒ 真机直接崩。
+    本用例复刻宿主的映射构建过程，把这类缺陷钉死在门禁里。
+    """
+    plugin = MODULE.create_plugin()
+    components = plugin.get_components()
+
+    seen: Dict[str, List[str]] = {}
+    for comp in components:
+        name = str(comp.get("name", "") or "").strip()
+        assert name, f"组件缺少名字：{comp}"
+        seen.setdefault(name, []).append(str(comp.get("type", "")))
+    duplicated = {name: kinds for name, kinds in seen.items() if len(kinds) > 1}
+    assert not duplicated, f"组件名跨类型重复（宿主 handler 映射会互相覆盖）：{duplicated}"
+
+    # 复刻宿主映射：后写覆盖前写，最终每个名字只能解析到自己的 handler
+    handlers: Dict[str, str] = {}
+    for comp in components:
+        name = str(comp.get("name", "") or "").strip()
+        metadata = comp.get("metadata") or {}
+        handlers[name] = str(metadata.get("handler_name", name) or name).strip()
+    for comp in components:
+        name = str(comp.get("name", "") or "").strip()
+        expected = str((comp.get("metadata") or {}).get("handler_name", name) or name).strip()
+        assert handlers[name] == expected, f"{name} 的 handler 被其它组件覆盖"
+        assert callable(getattr(plugin, handlers[name], None)), f"{name} 解析不到可调用处理函数"
+
+
 def test_manifest_capabilities_match_literal_ctx_calls():
     """能力声明与源码里的字面量 ctx 调用必须一致（防真机 E_CAPABILITY_DENIED）。
 
-    v1.4.0：LLM/消息能力已随 VLM 移除，只剩 config.get 与 send.text。
+    v1.5.0：新增 ``webui.claim_upload``（图库上传）与 ``personality.get_current``
+    （**只读**漂移检测）。LLM / message 能力仍必须为零（v1.4.0 移除 VLM）。
     """
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
-    used = set(re.findall(r"self\.ctx\.((?:llm|message|config|send)\.[a-z_]+)\(", source))
+    used = set(re.findall(
+        r"self\.ctx\.((?:llm|message|config|send|webui|personality)\.[a-z_]+)\(", source
+    ))
     declared = set(manifest["capabilities"])
     assert used <= declared, f"用到但未声明：{sorted(used - declared)}"
     assert declared <= used, f"声明但未用到：{sorted(declared - used)}"
-    assert declared == {"config.get", "send.text"}, f"能力面应收敛到两项：{sorted(declared)}"
+    assert declared == {"config.get", "send.text", "webui.claim_upload", "personality.get_current"}, (
+        f"能力面与 v1.5.0 设计不符：{sorted(declared)}"
+    )
+    assert not [cap for cap in declared if cap.startswith(("llm.", "message."))], "LLM/消息能力不该回来"
+    # 只读边界：绝不能出现 personality.switch（Q2 决策：零写盘）
+    assert "personality.switch" not in source, "漂移检测必须只读，不得切换宿主人设"
 
 
 def test_no_request_rewriting_code_path():

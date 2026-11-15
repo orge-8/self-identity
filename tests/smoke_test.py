@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
 import logging
 import subprocess
 import sys
@@ -82,6 +83,11 @@ class FakeHost:
 
     v1.4.0：插件零 LLM 依赖，FakeHost 不再提供 llm/message 桩——
     若插件误调这两类能力会落到兜底分支并被「零 LLM 调用」断言抓住。
+
+    v1.5.0：新增两个**只读/领取**桩，返回体键名严格按 SDK
+    ``_CAPABILITY_RESULT_KEYS``：``webui.claim_upload → "upload"``、
+    ``personality.get_current → "result"``。写错键名 SDK 会把整个 dict
+    原样返回，插件读不到 path/name —— 这类契约错必须在这里就暴露。
     """
 
     def __init__(self, qq_account: str = "123456789") -> None:
@@ -89,6 +95,13 @@ class FakeHost:
         self.paths = FakePaths(self.root)
         self.qq_account = qq_account
         self.calls: List[tuple] = []
+        #: 上传桩：token → 已 stage 的文件路径（由用例填充）
+        self.staged_uploads: Dict[str, Path] = {}
+        #: personality.get_current 的返回内容（只读；switch 一律拒绝）
+        self.current_personality: Dict[str, Any] = {
+            "name": "小镜", "personality": "活泼温柔又敬业",
+            "reply_style": "口语短句", "behavior_style": "",
+        }
 
     async def rpc_call(self, method: str, plugin_id: str = "", payload: Optional[dict] = None, **kw: Any) -> Any:
         kw2 = dict(payload or {})
@@ -101,6 +114,19 @@ class FakeHost:
             return {"success": True, "value": None}
         if capability.startswith("send."):
             return True
+        if capability == "webui.claim_upload":
+            token = str(args.get("upload_id") or "")
+            staged = self.staged_uploads.pop(token, None)  # 单次领取
+            if staged is None:
+                return {"success": False, "error": "upload token not found"}
+            return {"success": True, "upload": {
+                "path": str(staged), "sha256": "0" * 64, "upload_id": token,
+            }}
+        if capability == "personality.get_current":
+            return {"success": True, "result": dict(self.current_personality)}
+        if capability == "personality.switch":
+            # 只读边界：插件不该调它；调了就明确失败，让用例抓住
+            return {"success": False, "error": "personality.switch is not allowed in smoke"}
         return {"success": True, "result": None}
 
     def calls_of(self, capability: str) -> List[dict]:
@@ -126,12 +152,20 @@ def default_config(module: types.ModuleType, tmp_root: Path) -> Dict[str, Any]:
         },
         "profile": {"name": "小镜", "appearance": "浅蓝长发，金黄色瞳孔", "personality": "活泼温柔又敬业",
                     "self_character": "小镜"},
-        "infos": [
+        # v1.5.0：infos 必须在真实 [general] 节里（根级写法会被配置模型丢掉）
+        "general": {"infos": [
             {"title": "名字", "keywords": ["名字", "称呼"], "full_information": "大家叫我小镜"},
             {"title": "喜欢的食物", "keywords": ["食物", "喜好"], "full_information": "喜欢草莓蛋糕"},
             {"title": "外貌", "keywords": ["外貌", "发型", "发色"], "full_information": "浅蓝长发"},
-        ],
+        ]},
     }
+
+
+def admin_payload(**over: Any) -> Dict[str, Any]:
+    """管理员命令载荷（v1.5.0 起 4 个命令全部 fail-closed）。"""
+    payload: Dict[str, Any] = {"stream_id": "fake-stream", "is_local_operator": True}
+    payload.update(over)
+    return payload
 
 
 _MIN_PNG = base64.b64decode(
@@ -178,13 +212,25 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("on_load 后图库已扫描", len(plugin._gallery) == 2, f"实际 {len(plugin._gallery)}")
     check("on_load 后档案已加载", len(plugin._infos) == 3, f"实际 {len(plugin._infos)}")
 
-    # ---- Tool：search_self_information
+    # ---- 世界书：首启迁移（v1.5.0）
+    book_path = host.paths.data_dir / "lorebook.json"
+    check("首启已落盘 lorebook.json", book_path.is_file(), str(book_path))
+    check("迁移导入 3 条 infos + 1 条身份常驻", len(plugin._entries()) == 4,
+          f"实际 {[e.id for e in plugin._entries()]}")
+    check("身份条目为常驻且排最前",
+          plugin._entries()[0].id == "profile-identity" and plugin._entries()[0].constant,
+          str(plugin._entries()[0]))
+
+    # ---- Tool：search_self_information（世界书语义）
     result = await plugin.search_self_information(keyword="食物")
     check("search 命中食物", result.get("success") and "草莓蛋糕" in result.get("content", ""), str(result)[:120])
+    check("search 标注工具检索模式", result.get("mode") == "tool_lookup", str(result.get("mode")))
     result = await plugin.search_self_information()
-    check("search 空条件被拒", not result.get("success") and "至少提供" in result.get("content", ""), str(result)[:120])
-    result = await plugin.search_self_information(keyword="食物 运动")
-    check("search AND 未全命中排除", not result.get("success"), str(result)[:120])
+    check("search 空条件返回常驻条目",
+          result.get("success") and [m["id"] for m in result["matches"]] == ["profile-identity"],
+          str(result)[:160])
+    result = await plugin.search_self_information(keyword="完全不存在的词")
+    check("search 未命中只回常驻", result.get("success") and len(result["matches"]) == 1, str(result)[:160])
 
     # ---- Tool：view_all_image
     result = await plugin.view_all_image(page=1)
@@ -235,32 +281,106 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.verify_self_claim(claim="我叫雪见")
     check("verify_self_claim 名字冲突", result.get("state") == "冲突", str(result)[:160])
 
-    # ---- Tool：compare_with_self_image（v1.4.0 迁移指引壳，零 LLM 调用）
-    png_b64 = base64.b64encode(seed_png_bytes()).decode()
-    result = await plugin.compare_with_self_image(image_base64=png_b64, image_index=1)
-    check("compare 壳返回迁移说明", result.get("migrated") is True and not result.get("success"), str(result)[:180])
-    check("compare 壳指向替代工具", result.get("replacement_tool") == "recognize_character_image", str(result)[:160])
-    check("compare 壳带 self_character 指引", "小镜" in result.get("content", ""), str(result.get("content"))[:160])
+    # ---- 零 LLM / 零消息能力（v1.4.0 起的硬边界）
+    check("迁移壳已移除", not hasattr(plugin, "compare_with_self_image"))
+    check("卡片命令已移除", not hasattr(plugin, "cmd_persona_card"))
     check("全程零 llm.generate 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
     check("全程零 message.get_recent 调用", host.calls_of("message.get_recent") == [], str(host.calls_of("message.get_recent"))[:160])
 
-    # ---- Command：四条命令（带 stream_id → 拦截级别 2 + send.text 已捕获）
-    ok, text, level = await plugin.cmd_persona_status(stream_id="fake-stream")
-    check("/人设状态 拦截级别=2", ok and level == 2, f"ok={ok} level={level}")
-    check("/人设状态 文本完整", "档案条目" in text and "人设图库" in text, text[:160])
-    check("/人设状态 报被动模式", "运行模式：被动" in text, text[:200])
-    check("/人设状态 报联动对象", "图像判定：联动角色识别插件" in text and "小镜" in text, text[-260:])
-    ok, text, level = await plugin.cmd_persona_refresh(stream_id="fake-stream")
-    check("/人设刷新 成功", ok and "已刷新" in text and level == 2, text[:160])
-    ok, text, level = await plugin.cmd_persona_gallery(stream_id="fake-stream")
+    # ---- Command：四条命令（管理员载荷 + stream_id → 拦截级别 2）
+    ok, text, level = await plugin.cmd_persona_status(**admin_payload())
+    check("/世界书状态 拦截级别=2", ok and level == 2, f"ok={ok} level={level}")
+    check("/世界书状态 文本完整", "世界书条目：" in text and "人设图库" in text, text[:200])
+    check("/世界书状态 报工具检索模式", "运行模式：工具检索" in text and "不自动注入" in text, text[-300:])
+    check("/世界书状态 报联动对象", "图像判定：联动角色识别插件" in text and "小镜" in text, text[-260:])
+    check("/世界书状态 附识别指引", "recognize_character_image" in text and "behavior_style" in text, text[-300:])
+    ok, text, level = await plugin.cmd_persona_refresh(**admin_payload())
+    check("/世界书刷新 成功", ok and "已刷新" in text and level == 2, text[:160])
+    ok, text, level = await plugin.cmd_persona_gallery(**admin_payload())
     check("/人设图库 清单", ok and "persona_0.png" in text and level == 2, text[:200])
-    ok, text, level = await plugin.cmd_persona_card(stream_id="fake-stream")
-    check("/人设卡片 输出可粘贴卡片", ok and "我是小镜" in text and "behavior_style" in text and level == 2, text[:200])
-    check("/人设卡片 附识别指引", "图像身份判定" in text and "recognize_character_image" in text, text[-260:])
+    ok, text, level = await plugin.cmd_lorebook_entries(**admin_payload())
+    check("/世界书 条目清单", ok and "我是谁" in text and "喜欢的食物" in text and level == 2, text[:220])
     check("send.text 已捕获 4 次", len(host.sent_texts) == 4, f"实际 {len(host.sent_texts)}")
-    # 无 stream_id：放行不拦截
-    ok, _text, level = await plugin.cmd_persona_status()
+
+    # ---- 鉴权 fail-closed：非管理员拿不到任何数据
+    ok, text, level = await plugin.cmd_persona_status(stream_id="fake-stream", user_id="99999")
+    check("非管理员被拒", ok and "仅管理员可用" in text and "小镜" not in text, text[:160])
+    ok, text, _level = await plugin.cmd_lorebook_entries(stream_id="fake-stream", user_id="99999")
+    check("非管理员看不到条目", ok and "仅管理员可用" in text and "我是谁" not in text, text[:160])
+    # 无 stream_id：放行不拦截（管理员载荷）
+    ok, _text, level = await plugin.cmd_persona_status(is_local_operator=True)
     check("无 stream_id 放行(level=0)", ok and level == 0, f"level={level}")
+
+    # ---- WebUI API：条目 CRUD + 试跑 + 诊断（v1.5.0）
+    created = await plugin.api_lorebook_save(entry={
+        "title": "口癖", "content": "句尾爱加「嘛」", "keys": ["口癖", "说话习惯"], "group": "语言",
+    })
+    check("api 新建条目", created.get("ok") and created["entry"]["id"], str(created)[:160])
+    entry_id = created["entry"]["id"]
+    listed = await plugin.api_lorebook_list()
+    check("api 条目列表含新条目", listed.get("ok") and any(e["id"] == entry_id for e in listed["entries"]),
+          str(listed)[:160])
+    preview = await plugin.api_lorebook_preview(query="口癖")
+    check("api 试跑命中", preview.get("ok") and any(h["id"] == entry_id for h in preview["hits"]),
+          str(preview)[:180])
+    toggled = await plugin.api_lorebook_toggle(entry_id=entry_id, enabled=False)
+    check("api 停用条目", toggled.get("ok") and toggled["entry"]["enabled"] is False, str(toggled)[:160])
+    search_off = await plugin.search_self_information(keyword="口癖")
+    check("停用后检索不到", not any(m["id"] == entry_id for m in search_off.get("matches", [])),
+          str(search_off)[:160])
+    await plugin.api_lorebook_toggle(entry_id=entry_id, enabled=True)
+    removed = await plugin.api_lorebook_delete(entry_id=entry_id)
+    check("api 删除条目", removed.get("ok"), str(removed)[:160])
+    bad = await plugin.api_lorebook_save(entry={"title": "无关键词", "content": "x"})
+    check("api 拒绝无关键词条目", bad.get("ok") is False and "主关键词" in bad.get("error", ""), str(bad)[:160])
+
+    report = await plugin.api_diagnostics()
+    check("api 诊断可用", report.get("ok") and report["mode"] == "tool_lookup", str(report)[:160])
+    check("诊断读到宿主人设（只读）", report["personality"]["available"] is True, str(report["personality"])[:160])
+    check("诊断零 personality.switch 调用", host.calls_of("personality.switch") == [],
+          str(host.calls_of("personality.switch"))[:160])
+    host.current_personality = {"name": "雪见", "personality": "高冷", "reply_style": "书面长句"}
+    drift = await plugin.api_diagnostics()
+    check("诊断报出人设漂移", len(drift["personality"]["differences"]) >= 2,
+          str(drift["personality"])[:200])
+
+    # ---- WebUI API：图库列表 / 改标签 / 上传 / 删除
+    gallery = await plugin.api_gallery_list(page=1)
+    check("api 图库列表带缩略图", gallery.get("ok") and gallery["total"] == 2
+          and all(i["thumb"].startswith("data:image/") for i in gallery["images"]), str(gallery)[:180])
+    target = gallery["images"][0]
+    retagged = await plugin.api_gallery_retag(image_id=target["id"], tags="制服,默认")
+    check("api 改标签重命名", retagged.get("ok") and retagged["name"] == "persona_0#制服,默认.png",
+          str(retagged)[:180])
+    bad_tag = await plugin.api_gallery_retag(image_id=target["id"], tags="../escape")
+    check("api 拒绝路径型标签", bad_tag.get("ok") is False, str(bad_tag)[:160])
+
+    uploads_dir = host.paths.data_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    token = "d" * 64
+    staged = uploads_dir / f"{token}.png"
+    staged.write_bytes(seed_png_bytes())
+    host.staged_uploads[token] = staged
+    uploaded = await plugin.api_gallery_upload(upload_id=token, tags="夏日", file_name="../新图.png")
+    check("api 上传落图库", uploaded.get("ok") and uploaded["name"] == "新图#夏日.png", str(uploaded)[:180])
+    check("上传源文件已移走", not staged.exists(), str(staged))
+    escape = await plugin.api_gallery_upload(upload_id="not-a-token")
+    check("api 拒绝非法上传凭证", escape.get("ok") is False, str(escape)[:160])
+    deleted = await plugin.api_gallery_delete(image_id=uploaded["name"] and
+                                              (await plugin.api_gallery_list(page=1))["images"][-1]["id"])
+    check("api 删图", deleted.get("ok"), str(deleted)[:160])
+
+    # ---- WebUI 声明：必须能被宿主真实校验器接受
+    schema_path = PLUGIN_DIR / "webui.json"
+    check("webui.json 存在", schema_path.is_file())
+    declaration = json.loads(schema_path.read_text(encoding="utf-8"))
+    check("webui 协议版本=2", declaration.get("schema_version") == 2, str(declaration.get("schema_version")))
+    check("webui 三页齐全", {p["id"] for p in declaration["pages"]} == {"lorebook", "gallery", "diagnostics"},
+          str([p["id"] for p in declaration["pages"]]))
+    api_names = {c["name"] for c in plugin.get_components() if c.get("type") == "API"}
+    bound = {b["api"] for p in declaration["pages"]
+             for b in list((p.get("queries") or {}).values()) + list((p.get("actions") or {}).values())}
+    check("webui 绑定的 API 全部已注册", bound <= api_names, f"缺失 {sorted(bound - api_names)}")
 
     # ---- 配置热重载：换目录后 on_config_update 真重载
     new_image_dir = tmp_root / "images2"
@@ -272,17 +392,28 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("配置热重载后图库换目录", len(plugin._gallery) == 1 and plugin._gallery[0].name == "persona_0.png",
           f"实际 {[r.name for r in plugin._gallery]}")
     result = await plugin.search_self_information(keyword="食物")
-    check("配置热重载后档案仍可用", result.get("success"), str(result)[:120])
+    check("配置热重载后世界书仍可用", result.get("success"), str(result)[:120])
 
-    # ---- 组件注册
+    # ---- 组件注册（v1.5.0：5 Tool + 4 Command + 10 API = 19）
     components = plugin.get_components()
     names = {c.get("name") for c in components}
-    expected = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
-                "verify_self_claim", "compare_with_self_image",
-                "persona_status", "persona_refresh", "persona_gallery", "persona_card"}
-    check("组件数=10", len(components) == 10, f"实际 {len(components)}：{sorted(names)}")
-    check("组件名集合一致", names == expected, f"实际 {sorted(names)}")
-    check("无 hook 组件（v1.3.0 被动模式）",
+    expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
+                      "verify_self_claim"}
+    expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
+    expected_apis = {"lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
+                     "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
+    check("组件数=19", len(components) == 19, f"实际 {len(components)}：{sorted(names)}")
+    # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
+    # 同名会互相覆盖 ⇒ 组件名必须跨类型全局唯一。
+    check("组件名全局唯一（宿主 handler 映射不覆盖）", len(names) == len(components),
+          f"{len(names)} 个名字 / {len(components)} 个组件：{sorted(names)}")
+    check("Tool 集合一致", {c["name"] for c in components if c.get("type") == "TOOL"} == expected_tools,
+          str(sorted(c["name"] for c in components if c.get("type") == "TOOL")))
+    check("Command 集合一致", {c["name"] for c in components if c.get("type") == "COMMAND"} == expected_commands,
+          str(sorted(c["name"] for c in components if c.get("type") == "COMMAND")))
+    check("API 集合一致", {c["name"] for c in components if c.get("type") == "API"} == expected_apis,
+          str(sorted(c["name"] for c in components if c.get("type") == "API")))
+    check("无 hook 组件（零 hook 世界书）",
           not [c for c in components if c.get("type") == "HOOK_HANDLER"],
           str([c.get("type") for c in components]))
     handler_names = {
@@ -291,22 +422,29 @@ async def run_smoke(module: types.ModuleType) -> None:
         "get_self_image": "get_self_image",
         "get_self_avatar": "get_self_avatar",
         "verify_self_claim": "verify_self_claim",
-        "compare_with_self_image": "compare_with_self_image",
         "persona_status": "cmd_persona_status",
         "persona_refresh": "cmd_persona_refresh",
         "persona_gallery": "cmd_persona_gallery",
-        "persona_card": "cmd_persona_card",
+        "lorebook_entries": "cmd_lorebook_entries",
     }
     for comp_name, method_name in handler_names.items():
         info = getattr(type(plugin), method_name).__maibot_component_info__
         check(f"装饰器绑定 {comp_name} → {method_name}", info.name == comp_name, f"实际 {info.name}")
+    for api_name in sorted(expected_apis):
+        info = getattr(type(plugin), f"api_{api_name}").__maibot_component_info__
+        check(f"API 装饰器绑定 {api_name}", info.name == api_name, f"实际 {info.name}")
 
     # ---- WebUI 配置页契约（v1.3.1：infos 必须在真实存在的 [general] 节里）
     schema = plugin.get_webui_config_schema(plugin_id=module.PLUGIN_ID)
     general = (schema.get("sections") or {}).get("general") or {}
     infos_field = (general.get("fields") or {}).get("infos") or {}
-    check("配置页存在 [general] 节", bool(general) and general.get("title") == "自我信息",
+    check("配置页存在 [general] 节", bool(general) and str(general.get("title", "")).startswith("自我信息"),
           str(general.get("title")))
+    check("配置页有权限节", "admin" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
+    check("配置页有世界书节", "lorebook" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
+    check("配置页已删 max_card_chars",
+          "max_card_chars" not in ((schema.get("sections") or {}).get("profile", {}).get("fields") or {}),
+          str(sorted(((schema.get("sections") or {}).get("profile", {}).get("fields") or {}))))
     check("配置页 infos 为对象列表控件",
           infos_field.get("ui_type") == "list" and infos_field.get("item_type") == "object",
           f"ui_type={infos_field.get('ui_type')} item_type={infos_field.get('item_type')}")
@@ -319,7 +457,9 @@ async def run_smoke(module: types.ModuleType) -> None:
 
     # ---- on_unload
     await plugin.on_unload()
-    check("on_unload 后内存已清", plugin._gallery == [] and plugin._infos == [])
+    check("on_unload 后内存已清",
+          plugin._gallery == [] and plugin._infos == [] and plugin._book is None)
+    check("卸载不删磁盘世界书", book_path.is_file(), str(book_path))
 
 
 def main() -> int:

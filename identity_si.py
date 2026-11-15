@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""身份档案纯模块：档案条目模型、profile 概览/身份卡渲染、检索打分、声明校验。
+"""身份档案纯模块：档案条目模型、profile 概览、检索打分、声明校验。
 
 纯模块纪律：不 import maibot_sdk、不出现 ctx——可脱机单测。
 
@@ -10,10 +10,13 @@
 - 打分阈值：总分须 ≥ match_threshold 才算命中（过滤 SequenceMatcher 噪声）。
 
 v1.1.0 追加：
-- ``build_identity_card``：~300 字紧凑身份卡（v1.3.0 起改为**给用户复制的产物**，
-  由用户粘进宿主配置，不再由插件注入模型请求）；
 - ``verify_claim``：把一句话判成 符合 / 冲突 / 档案无记录，附依据条目（防人设漂移）；
 - ``neutralize``：把不可信文本里的分隔符硬中和，防提示注入（runtime-gotchas §27）。
+
+v1.5.0 移除 ``build_identity_card``：插件转向**世界书**（条目落 ``lorebook_si``），
+「我是谁」由 ``[profile]`` 生成的常驻条目承担，不再渲染可复制的人设卡片。
+本模块保留的部分是**与卡片无关的通用能力**：关键词拆分、检索打分、声明校验、
+提示注入中和——世界书的声明校验仍复用 ``verify_claim``。
 """
 
 from __future__ import annotations
@@ -253,56 +256,12 @@ def neutralize(text: str) -> str:
     return _RE_ANGLE_RUN.sub(lambda m: "‹" * len(m.group(0)) if m.group(0)[0] == "<" else "›" * len(m.group(0)), str(text or ""))
 
 
-def build_identity_card(
-    profile: Any,
-    *,
-    infos: Iterable[IdentityInfo] = (),
-    max_chars: int = 400,
-) -> str:
-    """渲染身份档案卡（**给用户复制的文本产物**，不是注入载荷）。
-
-    v1.3.0 起本插件不改写任何模型请求。原因（宿主源码核实）：
-    宿主的 replyer 每轮都用 ``[personality] personality`` 填模板里的 ``{identity}``、
-    planner 每轮用 ``[personality] behavior_style`` 填 ``{behavior_style}``，
-    插件再注入一份身份描述就是**同一诉求两份措辞**（风格约束还可能互相打架）；
-    而 replyer 那条链路上没有工具定义，卡片里写「需要时调用 search_self_information」
-    是一句无法执行的提示。
-
-    因此改由「插件生成、宿主承载」：``/人设卡片`` 输出本函数的文本，
-    用户粘进宿主配置即可每轮生效，且结构上不存在重复。
-    """
-    lines: List[str] = []
-    name = str(_pick(profile, "name") or "").strip()
-    if name:
-        lines.append(f"我是{name}。")
-    for key, label in PROFILE_FIELDS:
-        if key == "name":
-            continue
-        value = str(_pick(profile, key) or "").strip()
-        if value:
-            lines.append(f"{label}：{value}")
-
-    info_list = [item for item in infos if not item.is_blank]
-    if info_list:
-        titles = "、".join(item.title or "未命名" for item in info_list[:6])
-        lines.append(
-            f"另有 {len(info_list)} 条自我信息（{titles}），细节需要时调用 search_self_information 查询。"
-        )
-
-    if not lines:
-        return ""
-    card = "\n".join(lines).strip()
-    if max_chars and len(card) > max_chars:
-        card = card[: max(1, max_chars - 1)].rstrip() + "…"
-    return card
-
-
 def build_recognition_guide(self_character: str) -> str:
     """生成「图像身份判定」指引段（v1.4.0：判定移交角色识别插件 char-recog）。
 
     两插件之间没有运行时互调通道（工具只能由宿主 planner 调用），联动只能在
-    配置 + 提示词层做：``self_character`` 非空时，``/人设卡片`` 把本段附在卡片后，
-    用户粘进宿主 ``[personality] behavior_style``（planner 能调工具）即每轮生效。
+    配置 + 提示词层做：``self_character`` 非空时，``/世界书状态`` 把本段作为
+    「建议粘进宿主 behavior_style」的文本给出（v1.5.0 前由 /人设卡片 输出）。
 
     角色名来自管理员配置，仍按不可信文本中和（防配置里夹带指令）。
     空串返回空串 = 不联动（行为与旧版一致）。

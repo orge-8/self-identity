@@ -1,0 +1,269 @@
+<style>
+  .si-root {
+    --si-bg: var(--maibot-background, #f9f9f7);
+    --si-surface: var(--maibot-surface, #fcfcfb);
+    --si-fg: var(--maibot-foreground, #0b0b0b);
+    --si-muted: var(--maibot-muted, #6e6d68);
+    --si-soft: var(--maibot-soft, #f1f0ec);
+    --si-border: var(--maibot-border, rgba(11, 11, 11, 0.10));
+    --si-primary: var(--maibot-primary, #2a78d6);
+    --si-primary-fg: var(--maibot-primary-foreground, #ffffff);
+    --si-danger: var(--maibot-danger, #d03b3b);
+    --si-radius: var(--maibot-radius, 12px);
+    --si-font-body: var(--maibot-font-body, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif);
+    --si-font-mono: var(--maibot-font-mono, ui-monospace, "JetBrains Mono", Consolas, monospace);
+    --si-good: #0ca30c;
+    --si-warn: #fab219;
+    --si-crit: #d03b3b;
+    --si-accent: #2a78d6;
+    font-family: var(--si-font-body);
+    color: var(--si-fg);
+    padding: 20px 24px 40px;
+    max-width: 1440px;
+    margin: 0 auto;
+    box-sizing: border-box;
+  }
+  :root.dark .si-root, html.dark .si-root {
+    --si-bg: var(--maibot-background, #0d0d0d);
+    --si-surface: var(--maibot-surface, #1a1a19);
+    --si-fg: var(--maibot-foreground, #f0efec);
+    --si-muted: var(--maibot-muted, #9a9890);
+    --si-soft: var(--maibot-soft, #252523);
+    --si-border: var(--maibot-border, rgba(255, 255, 255, 0.10));
+    --si-accent: #3987e5;
+  }
+  .si-root *, .si-root *::before, .si-root *::after { box-sizing: border-box; }
+  .si-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-brand { display: flex; align-items: center; gap: 12px; }
+  .si-brand-icon { width: 38px; height: 38px; border-radius: 10px; background: var(--si-accent);
+    color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 17px; }
+  .si-brand-title { font-size: 20px; font-weight: 700; margin: 0; }
+  .si-brand-sub { font-size: 12px; color: var(--si-muted); margin-top: 2px; }
+  .si-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .si-btn { padding: 7px 13px; border-radius: var(--si-radius); border: 1px solid var(--si-border);
+    background: var(--si-surface); color: var(--si-fg); font-size: 13px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; font-family: inherit; }
+  .si-btn:hover:not(:disabled) { background: var(--si-soft); }
+  .si-btn:disabled { opacity: .55; cursor: not-allowed; }
+  .si-btn-primary { background: var(--si-primary); color: var(--si-primary-fg); border-color: var(--si-primary); }
+  .si-btn-sm { padding: 4px 9px; font-size: 12px; }
+  .si-banner { display: none; margin-bottom: 16px; padding: 12px 16px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-crit); background: rgba(208,59,59,.08); align-items: center;
+    justify-content: space-between; gap: 12px; font-size: 13px; }
+  .si-banner.active { display: flex; }
+  .si-card { background: var(--si-surface); border: 1px solid var(--si-border);
+    border-radius: var(--si-radius); padding: 18px 20px; margin-bottom: 18px; }
+  .si-card-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-card-title { font-size: 15px; font-weight: 650; margin: 0; }
+  .si-kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .si-kpi { padding: 12px 14px; border-radius: calc(var(--si-radius) - 2px);
+    border: 1px solid var(--si-border); background: var(--si-surface); }
+  .si-kpi-label { font-size: 11.5px; color: var(--si-muted); margin-bottom: 4px; }
+  .si-kpi-value { font-size: 20px; font-weight: 700; }
+  .si-kpi-sub { font-size: 11px; color: var(--si-muted); margin-top: 3px; }
+  .si-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; font-size: 11.5px;
+    font-weight: 500; border-radius: 999px; border: 1px solid var(--si-border);
+    background: var(--si-soft); color: var(--si-fg); white-space: nowrap; }
+  .si-good { border-color: var(--si-good); color: var(--si-good); }
+  .si-warn { border-color: var(--si-warn); color: var(--si-warn); }
+  .si-crit { border-color: var(--si-crit); color: var(--si-crit); }
+  .si-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+  .si-table th, .si-table td { padding: 9px 12px; border-bottom: 1px solid var(--si-border); vertical-align: top; }
+  .si-table th { color: var(--si-muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  .si-table td.si-k { color: var(--si-muted); white-space: nowrap; width: 190px; }
+  .si-mono { font-family: var(--si-font-mono); font-size: 12px; word-break: break-all; }
+  .si-empty { padding: 20px; text-align: center; color: var(--si-muted); font-size: 13px; }
+  .si-note { margin-top: 12px; padding: 10px 14px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-border); background: var(--si-soft); font-size: 12.5px; color: var(--si-muted); }
+  .si-diff { border: 1px solid var(--si-warn); border-radius: calc(var(--si-radius) - 2px);
+    padding: 10px 12px; margin-bottom: 10px; font-size: 12.5px; }
+  .si-diff-field { font-weight: 650; margin-bottom: 5px; }
+  .si-diff-line { color: var(--si-muted); line-height: 1.6; }
+</style>
+
+<div class="maibot-page si-root">
+  <header class="si-topbar">
+    <div class="si-brand">
+      <div class="si-brand-icon" aria-hidden="true">诊</div>
+      <div>
+        <h1 class="si-brand-title">诊断 · 世界书状态与人设漂移</h1>
+        <div class="si-brand-sub">只读透视：不修改任何宿主配置（不调用 personality.switch）</div>
+      </div>
+    </div>
+    <div class="si-nav">
+      <button type="button" class="si-btn" data-nav="lorebook">← 世界书</button>
+      <button type="button" class="si-btn" data-nav="gallery">人设图库</button>
+      <button type="button" class="si-btn si-btn-primary" id="si-refresh">刷新诊断</button>
+    </div>
+  </header>
+
+  <div class="si-banner" id="si-banner"><span id="si-banner-text"></span>
+    <button type="button" class="si-btn si-btn-sm" id="si-retry">重试</button></div>
+
+  <div class="si-kpi-row">
+    <div class="si-kpi"><div class="si-kpi-label">世界书条目</div><div class="si-kpi-value" id="si-k-entries">—</div>
+      <div class="si-kpi-sub" id="si-k-entries-sub">—</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">启用条目 token 合计</div><div class="si-kpi-value" id="si-k-tokens">—</div>
+      <div class="si-kpi-sub" id="si-k-budget">—</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">人设图</div><div class="si-kpi-value" id="si-k-gallery">—</div>
+      <div class="si-kpi-sub" id="si-k-gallery-sub">—</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">运行模式</div><div class="si-kpi-value" style="font-size:15px">工具检索</div>
+      <div class="si-kpi-sub">零 hook，不自动注入</div></div>
+  </div>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">世界书</h2>
+      <span class="si-badge" id="si-health">—</span></div>
+    <table class="si-table"><tbody id="si-book-rows"></tbody></table>
+    <div class="si-note" id="si-mode-note">—</div>
+  </section>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">宿主人设漂移比对</h2>
+      <span class="si-badge" id="si-drift-state">—</span></div>
+    <div id="si-drift"><div class="si-empty">加载中…</div></div>
+    <div class="si-note">
+      本页只调 <code>personality.get_current</code> 读取当前人设做<strong>提示性</strong>比对，
+      不写盘、不切换人设。宿主未提供该能力时显示「不可用」，不影响其它诊断。
+      要真正改人设请到宿主「人设」页。
+    </div>
+  </section>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">图像判定联动</h2>
+      <span class="si-badge" id="si-link-state">—</span></div>
+    <table class="si-table"><tbody id="si-image-rows"></tbody></table>
+  </section>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  function fail(message) {
+    $('si-banner-text').textContent = String(message || '读取失败');
+    $('si-banner').classList.add('active');
+  }
+  function clearFail() { $('si-banner').classList.remove('active'); }
+  function text(node, value) { node.textContent = value == null ? '' : String(value); }
+
+  function rows(target, pairs) {
+    var body = $(target);
+    body.textContent = '';
+    pairs.forEach(function (pair) {
+      var tr = document.createElement('tr');
+      var th = document.createElement('td');
+      th.className = 'si-k';
+      th.textContent = pair[0];
+      var td = document.createElement('td');
+      if (pair[2]) td.className = 'si-mono';
+      td.textContent = pair[1] == null || pair[1] === '' ? '—' : String(pair[1]);
+      tr.appendChild(th); tr.appendChild(td);
+      body.appendChild(tr);
+    });
+  }
+
+  function renderDrift(personality) {
+    var box = $('si-drift');
+    box.textContent = '';
+    var badge = $('si-drift-state');
+    badge.className = 'si-badge';
+    if (!personality || !personality.available) {
+      badge.classList.add('si-warn');
+      text(badge, '不可用');
+      var note = document.createElement('div');
+      note.className = 'si-empty';
+      note.textContent = '宿主未提供 personality.get_current（版本较旧或未授权）。原因：'
+        + ((personality && personality.reason) || '未知');
+      box.appendChild(note);
+      return;
+    }
+    var differences = personality.differences || [];
+    if (!differences.length) {
+      badge.classList.add('si-good');
+      text(badge, '未发现冲突');
+      var ok = document.createElement('div');
+      ok.className = 'si-empty';
+      ok.textContent = '当前宿主人设「' + (personality.name || '未命名')
+        + '」与插件 profile 的可比字段没有明显冲突（只比对双方都填了的字段）。';
+      box.appendChild(ok);
+      return;
+    }
+    badge.classList.add('si-warn');
+    text(badge, differences.length + ' 处差异');
+    differences.forEach(function (item) {
+      var card = document.createElement('div');
+      card.className = 'si-diff';
+      var field = document.createElement('div');
+      field.className = 'si-diff-field';
+      field.textContent = item.field;
+      card.appendChild(field);
+      var pluginLine = document.createElement('div');
+      pluginLine.className = 'si-diff-line';
+      pluginLine.textContent = '插件 profile：' + item.plugin;
+      card.appendChild(pluginLine);
+      var hostLine = document.createElement('div');
+      hostLine.className = 'si-diff-line';
+      hostLine.textContent = '宿主当前人设：' + item.host;
+      card.appendChild(hostLine);
+      box.appendChild(card);
+    });
+  }
+
+  function render(data) {
+    text($('si-k-entries'), data.entry_total);
+    text($('si-k-entries-sub'), '常驻 ' + data.constant_total + ' ｜ 停用 ' + data.disabled_total);
+    text($('si-k-tokens'), data.token_total);
+    text($('si-k-budget'), '单次预算 ' + (data.token_budget || '不限'));
+    text($('si-k-gallery'), data.gallery_total);
+    text($('si-k-gallery-sub'), '刷新于 ' + data.gallery_refreshed);
+
+    var health = $('si-health');
+    health.className = 'si-badge ' + (data.lorebook_error ? 'si-crit' : 'si-good');
+    text(health, data.lorebook_error ? '异常' : '正常');
+
+    rows('si-book-rows', [
+      ['配置版本', data.config_version],
+      ['条目文件', data.lorebook_path, true],
+      ['最近写入', data.updated_at],
+      ['迁移来源', data.migrated_from ? ('旧版 v' + data.migrated_from + '（旧 config 未删除，可回滚）') : '无（新建）'],
+      ['分组', (data.groups || []).join('、') || '无'],
+      ['身份档案', data.profile_summary],
+      ['异常', data.lorebook_error || '无']
+    ]);
+    text($('si-mode-note'), data.mode_note || '');
+
+    renderDrift(data.personality);
+
+    var link = $('si-link-state');
+    link.className = 'si-badge ' + (data.self_character ? 'si-good' : 'si-warn');
+    text(link, data.self_character ? '已联动' : '未联动');
+    rows('si-image-rows', [
+      ['self_character', data.self_character || '未填写（在「身份档案」节填 char-recog 里代表自己的角色名）'],
+      ['上下文长边上限', data.context_max_edge ? (data.context_max_edge + ' px') : '不压缩'],
+      ['缩略图引擎', data.pil_available ? 'Pillow 就绪' : 'Pillow 缺失（图库降级为纯文本）'],
+      ['图库最近刷新', data.gallery_refreshed]
+    ]);
+  }
+
+  function load() {
+    clearFail();
+    $('si-refresh').disabled = true;
+    return window.maibot.query('report', {}).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '读取失败'); return; }
+      render(data);
+    }).catch(function (error) { fail(error.message || error); })
+      .then(function () { $('si-refresh').disabled = false; });
+  }
+
+  $('si-refresh').addEventListener('click', load);
+  $('si-retry').addEventListener('click', load);
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nav]'), function (button) {
+    button.addEventListener('click', function () {
+      window.maibot.navigate(button.getAttribute('data-nav'), {}).catch(function () {});
+    });
+  });
+  window.maibot.ready.then(load).catch(function (error) { fail(error.message || error); });
+})();
+</script>

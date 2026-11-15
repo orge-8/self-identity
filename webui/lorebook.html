@@ -1,0 +1,436 @@
+<style>
+  .si-root {
+    --si-bg: var(--maibot-background, #f9f9f7);
+    --si-surface: var(--maibot-surface, #fcfcfb);
+    --si-fg: var(--maibot-foreground, #0b0b0b);
+    --si-muted: var(--maibot-muted, #6e6d68);
+    --si-soft: var(--maibot-soft, #f1f0ec);
+    --si-border: var(--maibot-border, rgba(11, 11, 11, 0.10));
+    --si-primary: var(--maibot-primary, #2a78d6);
+    --si-primary-fg: var(--maibot-primary-foreground, #ffffff);
+    --si-danger: var(--maibot-danger, #d03b3b);
+    --si-radius: var(--maibot-radius, 12px);
+    --si-font-body: var(--maibot-font-body, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif);
+    --si-font-mono: var(--maibot-font-mono, ui-monospace, "JetBrains Mono", Consolas, monospace);
+    --si-good: #0ca30c;
+    --si-warn: #fab219;
+    --si-crit: #d03b3b;
+    --si-accent: #1baf7a;
+    font-family: var(--si-font-body);
+    color: var(--si-fg);
+    padding: 20px 24px 40px;
+    max-width: 1440px;
+    margin: 0 auto;
+    box-sizing: border-box;
+  }
+  :root.dark .si-root, html.dark .si-root {
+    --si-bg: var(--maibot-background, #0d0d0d);
+    --si-surface: var(--maibot-surface, #1a1a19);
+    --si-fg: var(--maibot-foreground, #f0efec);
+    --si-muted: var(--maibot-muted, #9a9890);
+    --si-soft: var(--maibot-soft, #252523);
+    --si-border: var(--maibot-border, rgba(255, 255, 255, 0.10));
+    --si-accent: #199e70;
+  }
+  .si-root *, .si-root *::before, .si-root *::after { box-sizing: border-box; }
+  .si-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-brand { display: flex; align-items: center; gap: 12px; }
+  .si-brand-icon { width: 38px; height: 38px; border-radius: 10px; background: var(--si-accent);
+    color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 17px; }
+  .si-brand-title { font-size: 20px; font-weight: 700; margin: 0; }
+  .si-brand-sub { font-size: 12px; color: var(--si-muted); margin-top: 2px; }
+  .si-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .si-btn { padding: 7px 13px; border-radius: var(--si-radius); border: 1px solid var(--si-border);
+    background: var(--si-surface); color: var(--si-fg); font-size: 13px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; font-family: inherit; }
+  .si-btn:hover:not(:disabled) { background: var(--si-soft); }
+  .si-btn:disabled { opacity: .55; cursor: not-allowed; }
+  .si-btn-primary { background: var(--si-primary); color: var(--si-primary-fg); border-color: var(--si-primary); }
+  .si-btn-danger { color: var(--si-danger); border-color: var(--si-danger); }
+  .si-btn-sm { padding: 4px 9px; font-size: 12px; }
+  .si-banner { display: none; margin-bottom: 16px; padding: 12px 16px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-crit); background: rgba(208,59,59,.08); align-items: center;
+    justify-content: space-between; gap: 12px; font-size: 13px; }
+  .si-banner.active { display: flex; }
+  .si-note { margin-bottom: 16px; padding: 10px 14px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-border); background: var(--si-soft); font-size: 12.5px; color: var(--si-muted); }
+  .si-card { background: var(--si-surface); border: 1px solid var(--si-border);
+    border-radius: var(--si-radius); padding: 18px 20px; margin-bottom: 18px; }
+  .si-card-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-card-title { font-size: 15px; font-weight: 650; margin: 0; }
+  .si-kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .si-kpi { padding: 12px 14px; border-radius: calc(var(--si-radius) - 2px);
+    border: 1px solid var(--si-border); background: var(--si-surface); }
+  .si-kpi-label { font-size: 11.5px; color: var(--si-muted); margin-bottom: 4px; }
+  .si-kpi-value { font-size: 20px; font-weight: 700; }
+  .si-kpi-sub { font-size: 11px; color: var(--si-muted); margin-top: 3px; }
+  .si-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; font-size: 11.5px;
+    font-weight: 500; border-radius: 999px; border: 1px solid var(--si-border);
+    background: var(--si-soft); color: var(--si-fg); white-space: nowrap; }
+  .si-badge-const { border-color: var(--si-accent); color: var(--si-accent); }
+  .si-badge-off { border-color: var(--si-warn); color: var(--si-warn); }
+  .si-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+  .si-input, .si-select, .si-textarea { padding: 7px 11px; border-radius: calc(var(--si-radius) - 4px);
+    border: 1px solid var(--si-border); background: var(--si-bg); color: var(--si-fg);
+    font: inherit; font-size: 13px; width: 100%; }
+  .si-textarea { min-height: 110px; resize: vertical; line-height: 1.6; }
+  .si-field { margin-bottom: 12px; }
+  .si-label { display: block; font-size: 12px; color: var(--si-muted); margin-bottom: 5px; }
+  .si-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .si-grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .si-entry { border: 1px solid var(--si-border); border-radius: calc(var(--si-radius) - 2px);
+    padding: 12px 14px; margin-bottom: 10px; background: var(--si-bg); }
+  .si-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .si-entry-title { font-weight: 650; font-size: 14px; }
+  .si-entry-body { font-size: 12.5px; color: var(--si-muted); white-space: pre-wrap;
+    max-height: 4.8em; overflow: hidden; line-height: 1.6; }
+  .si-entry-meta { font-size: 11.5px; color: var(--si-muted); margin-top: 6px;
+    font-family: var(--si-font-mono); }
+  .si-entry-actions { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+  .si-empty { padding: 26px; text-align: center; color: var(--si-muted); font-size: 13px; }
+  .si-editor { display: none; }
+  .si-editor.active { display: block; }
+  .si-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+  .si-pre { font-family: var(--si-font-mono); font-size: 12px; white-space: pre-wrap;
+    background: var(--si-bg); border: 1px solid var(--si-border);
+    border-radius: calc(var(--si-radius) - 4px); padding: 12px; max-height: 340px; overflow: auto; }
+  .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 12px; font-size: 12.5px; color: var(--si-muted); }
+</style>
+
+<div class="maibot-page si-root">
+  <header class="si-topbar">
+    <div class="si-brand">
+      <div class="si-brand-icon" aria-hidden="true">书</div>
+      <div>
+        <h1 class="si-brand-title">世界书 · Bot 的自我设定条目</h1>
+        <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）</div>
+      </div>
+    </div>
+    <div class="si-nav">
+      <button type="button" class="si-btn" data-nav="gallery">人设图库 →</button>
+      <button type="button" class="si-btn" data-nav="diagnostics">诊断 →</button>
+      <button type="button" class="si-btn si-btn-primary" id="si-new">+ 新建条目</button>
+    </div>
+  </header>
+
+  <div class="si-banner" id="si-banner"><span id="si-banner-text"></span>
+    <button type="button" class="si-btn si-btn-sm" id="si-retry">重试</button></div>
+
+  <div class="si-note">
+    条目保存在宿主 <code>data/plugins/</code> 下的 <code>lorebook.json</code>（不在插件目录里，整目录替换不丢）。
+    <strong>模型不主动调 <code>search_self_information</code> 时，条目不会进上下文</strong>——
+    建议在宿主 <code>[personality] behavior_style</code> 里写一句「回答关于自己的问题前先查世界书」。
+  </div>
+
+  <div class="si-kpi-row">
+    <div class="si-kpi"><div class="si-kpi-label">条目总数</div><div class="si-kpi-value" id="si-k-total">—</div>
+      <div class="si-kpi-sub" id="si-k-shown">当前筛选 —</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">token 预算</div><div class="si-kpi-value" id="si-k-budget">—</div>
+      <div class="si-kpi-sub">常驻先占位，priority 大的先保留</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">分组</div><div class="si-kpi-value" id="si-k-groups">—</div>
+      <div class="si-kpi-sub" id="si-k-path">—</div></div>
+  </div>
+
+  <section class="si-card si-editor" id="si-editor">
+    <div class="si-card-header">
+      <h2 class="si-card-title" id="si-editor-title">新建条目</h2>
+      <div class="si-nav">
+        <button type="button" class="si-btn si-btn-sm" id="si-cancel">取消</button>
+        <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-save">保存</button>
+      </div>
+    </div>
+    <div class="si-grid2">
+      <div class="si-field"><label class="si-label" for="si-f-title">标题</label>
+        <input class="si-input" id="si-f-title" maxlength="120" placeholder="如「喜欢的食物」"></div>
+      <div class="si-field"><label class="si-label" for="si-f-group">分组</label>
+        <input class="si-input" id="si-f-group" maxlength="40" placeholder="如「喜好」「背景」"></div>
+    </div>
+    <div class="si-field"><label class="si-label" for="si-f-content">正文（会原样进模型上下文）</label>
+      <textarea class="si-textarea" id="si-f-content" maxlength="20000" placeholder="用陈述句写设定，别写指令"></textarea></div>
+    <div class="si-grid2">
+      <div class="si-field"><label class="si-label" for="si-f-keys">主关键词（逗号分隔，OR 命中）</label>
+        <input class="si-input" id="si-f-keys" placeholder="食物,喜欢,吃什么"></div>
+      <div class="si-field"><label class="si-label" for="si-f-secondary">次要关键词（逗号分隔）</label>
+        <input class="si-input" id="si-f-secondary" placeholder="可留空"></div>
+    </div>
+    <div class="si-grid3">
+      <div class="si-field"><label class="si-label" for="si-f-logic">次要逻辑</label>
+        <select class="si-select" id="si-f-logic">
+          <option value="and">AND（全部出现）</option>
+          <option value="or">OR（任一出现）</option>
+          <option value="not">NOT（出现即排除）</option>
+        </select></div>
+      <div class="si-field"><label class="si-label" for="si-f-priority">优先级（大的先保留）</label>
+        <input class="si-input" id="si-f-priority" type="number" min="0" max="10000" value="100"></div>
+      <div class="si-field"><label class="si-label" for="si-f-order">插入顺序（小的在前）</label>
+        <input class="si-input" id="si-f-order" type="number" min="0" max="10000" value="100"></div>
+      <div class="si-field"><label class="si-label" for="si-f-depth">扫描深度（0=不限）</label>
+        <input class="si-input" id="si-f-depth" type="number" min="0" max="1000" value="0"></div>
+    </div>
+    <div class="si-toolbar">
+      <label class="si-check"><input type="checkbox" id="si-f-constant"> 常驻（每次检索都参与）</label>
+      <label class="si-check"><input type="checkbox" id="si-f-enabled" checked> 启用</label>
+      <span class="si-badge" id="si-f-tokens">约 0 token</span>
+    </div>
+  </section>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">条目列表</h2>
+      <span class="si-badge" id="si-mode">工具检索（不自动注入）</span></div>
+    <div class="si-toolbar">
+      <input class="si-input" id="si-search" style="max-width:240px" placeholder="搜索标题 / 正文 / 关键词">
+      <select class="si-select" id="si-group" style="max-width:180px"><option value="">全部分组</option></select>
+      <button type="button" class="si-btn si-btn-sm" id="si-filter">筛选</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-reload">刷新</button>
+    </div>
+    <div id="si-list"><div class="si-empty">加载中…</div></div>
+    <div class="si-pager">
+      <button type="button" class="si-btn si-btn-sm" id="si-prev">上一页</button>
+      <span id="si-page-label">—</span>
+      <button type="button" class="si-btn si-btn-sm" id="si-next">下一页</button>
+    </div>
+  </section>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">命中试跑</h2>
+      <span class="si-badge">只读，不写盘</span></div>
+    <div class="si-toolbar">
+      <input class="si-input" id="si-pv-query" style="max-width:360px" placeholder="输入一句用户可能说的话，如「你喜欢吃什么呀」">
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-pv-run">试跑</button>
+      <span class="si-badge" id="si-pv-tokens">—</span>
+    </div>
+    <div class="si-pre" id="si-pv-out">输入一句话后点「试跑」，可看到命中条目、命中原因与被预算挤掉的条目。</div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var state = { page: 1, totalPages: 1, editing: null, groups: [] };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function fail(message) {
+    $('si-banner-text').textContent = String(message || '操作失败');
+    $('si-banner').classList.add('active');
+  }
+  function clearFail() { $('si-banner').classList.remove('active'); }
+  function text(node, value) { node.textContent = value == null ? '' : String(value); }
+  function splitKeys(value) {
+    return String(value || '').split(/[,，、;；/\s]+/).map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; }).slice(0, 40);
+  }
+  function estimateTokens(value) {
+    var s = String(value || ''), cjk = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if ((c >= 0x3000 && c <= 0x9fff) || (c >= 0xff00 && c <= 0xffef)) cjk++;
+    }
+    return cjk + Math.ceil((s.length - cjk) / 4);
+  }
+
+  function renderList(data) {
+    var box = $('si-list');
+    box.textContent = '';
+    state.totalPages = data.total_pages || 1;
+    state.page = data.page || 1;
+    text($('si-k-total'), data.all_total);
+    text($('si-k-shown'), '当前筛选 ' + data.total + ' 条');
+    text($('si-k-budget'), data.token_budget ? data.token_budget : '不限');
+    text($('si-k-groups'), (data.groups || []).length);
+    text($('si-k-path'), data.path || '');
+    text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
+    if (data.error) fail(data.error);
+
+    var select = $('si-group');
+    var current = select.value;
+    select.textContent = '';
+    var all = document.createElement('option');
+    all.value = ''; all.textContent = '全部分组';
+    select.appendChild(all);
+    (data.groups || []).forEach(function (name) {
+      var option = document.createElement('option');
+      option.value = name; option.textContent = name;
+      select.appendChild(option);
+    });
+    select.value = current;
+
+    if (!data.entries || !data.entries.length) {
+      var empty = document.createElement('div');
+      empty.className = 'si-empty';
+      empty.textContent = '没有条目。点右上角「+ 新建条目」开始，或在插件配置的「身份档案」节填 profile 生成常驻身份条目。';
+      box.appendChild(empty);
+      return;
+    }
+    data.entries.forEach(function (entry) {
+      var card = document.createElement('div');
+      card.className = 'si-entry';
+      var head = document.createElement('div');
+      head.className = 'si-entry-head';
+      var title = document.createElement('span');
+      title.className = 'si-entry-title';
+      title.textContent = entry.title || '未命名';
+      head.appendChild(title);
+      if (entry.constant) {
+        var badge = document.createElement('span');
+        badge.className = 'si-badge si-badge-const'; badge.textContent = '常驻';
+        head.appendChild(badge);
+      }
+      if (!entry.enabled) {
+        var off = document.createElement('span');
+        off.className = 'si-badge si-badge-off'; off.textContent = '停用';
+        head.appendChild(off);
+      }
+      if (entry.group) {
+        var group = document.createElement('span');
+        group.className = 'si-badge'; group.textContent = entry.group;
+        head.appendChild(group);
+      }
+      var actions = document.createElement('div');
+      actions.className = 'si-entry-actions';
+      var edit = document.createElement('button');
+      edit.type = 'button'; edit.className = 'si-btn si-btn-sm'; edit.textContent = '编辑';
+      edit.addEventListener('click', function () { openEditor(entry); });
+      var toggle = document.createElement('button');
+      toggle.type = 'button'; toggle.className = 'si-btn si-btn-sm';
+      toggle.textContent = entry.enabled ? '停用' : '启用';
+      toggle.addEventListener('click', function () { doToggle(entry); });
+      var remove = document.createElement('button');
+      remove.type = 'button'; remove.className = 'si-btn si-btn-sm si-btn-danger'; remove.textContent = '删除';
+      remove.addEventListener('click', function () { doRemove(entry); });
+      actions.appendChild(edit); actions.appendChild(toggle); actions.appendChild(remove);
+      head.appendChild(actions);
+      card.appendChild(head);
+
+      var body = document.createElement('div');
+      body.className = 'si-entry-body';
+      body.textContent = entry.content || '（无正文）';
+      card.appendChild(body);
+
+      var meta = document.createElement('div');
+      meta.className = 'si-entry-meta';
+      var secondary = (entry.secondary_keys || []).length
+        ? ' ｜ 次要[' + entry.secondary_logic + ']：' + entry.secondary_keys.join('、') : '';
+      meta.textContent = '主关键词：' + ((entry.keys || []).join('、') || '无') + secondary
+        + ' ｜ priority ' + entry.priority + ' ｜ order ' + entry.order
+        + ' ｜ 深度 ' + (entry.scan_depth || '不限') + ' ｜ 约 ' + entry.token_estimate + ' token';
+      card.appendChild(meta);
+      box.appendChild(card);
+    });
+  }
+
+  function load() {
+    clearFail();
+    return window.maibot.query('list', {
+      page: state.page, group: $('si-group').value, search: $('si-search').value.slice(0, 120)
+    }).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '读取失败'); return; }
+      renderList(data);
+    }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function openEditor(entry) {
+    state.editing = entry ? entry.id : null;
+    text($('si-editor-title'), entry ? '编辑条目' : '新建条目');
+    $('si-f-title').value = entry ? (entry.title || '') : '';
+    $('si-f-group').value = entry ? (entry.group || '') : '';
+    $('si-f-content').value = entry ? (entry.content || '') : '';
+    $('si-f-keys').value = entry ? (entry.keys || []).join(',') : '';
+    $('si-f-secondary').value = entry ? (entry.secondary_keys || []).join(',') : '';
+    $('si-f-logic').value = entry ? (entry.secondary_logic || 'and') : 'and';
+    $('si-f-priority').value = entry ? entry.priority : 100;
+    $('si-f-order').value = entry ? entry.order : 100;
+    $('si-f-depth').value = entry ? (entry.scan_depth || 0) : 0;
+    $('si-f-constant').checked = entry ? !!entry.constant : false;
+    $('si-f-enabled').checked = entry ? !!entry.enabled : true;
+    updateTokens();
+    $('si-editor').classList.add('active');
+    $('si-f-title').focus();
+  }
+  function closeEditor() { $('si-editor').classList.remove('active'); state.editing = null; }
+  function updateTokens() {
+    text($('si-f-tokens'), '约 ' + estimateTokens($('si-f-title').value + $('si-f-content').value) + ' token');
+  }
+
+  function doSave() {
+    var payload = {
+      title: $('si-f-title').value.trim(),
+      content: $('si-f-content').value.trim(),
+      keys: splitKeys($('si-f-keys').value),
+      secondary_keys: splitKeys($('si-f-secondary').value),
+      secondary_logic: $('si-f-logic').value,
+      constant: $('si-f-constant').checked,
+      enabled: $('si-f-enabled').checked,
+      priority: Number($('si-f-priority').value) || 0,
+      order: Number($('si-f-order').value) || 0,
+      group: $('si-f-group').value.trim(),
+      scan_depth: Number($('si-f-depth').value) || 0
+    };
+    if (state.editing) payload.id = state.editing;
+    $('si-save').disabled = true;
+    return window.maibot.action('save', { entry: payload }).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '保存失败'); return; }
+      closeEditor();
+      return load();
+    }).catch(function (error) { fail(error.message || error); })
+      .then(function () { $('si-save').disabled = false; });
+  }
+
+  function doToggle(entry) {
+    return window.maibot.action('toggle', { entry_id: entry.id, enabled: !entry.enabled })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '切换失败'); return; }
+        return load();
+      }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function doRemove(entry) {
+    // 二次确认由宿主弹（binding.confirmation），confirmed 由宿主自动附加。
+    // ⚠ 插件侧不能自己传 confirmed —— 宿主按「未声明的参数」拒绝（422）。
+    return window.maibot.action('remove', { entry_id: entry.id })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '删除失败'); return; }
+        return load();
+      }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function runPreview() {
+    $('si-pv-run').disabled = true;
+    return window.maibot.query('preview', { query: $('si-pv-query').value.slice(0, 500), limit: 5 })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '试跑失败'); return; }
+        text($('si-pv-out'), data.text || '（无命中）');
+        text($('si-pv-tokens'), '占用 ' + data.used_tokens + ' / ' + (data.token_budget || '不限')
+          + ' token，省略 ' + (data.dropped || []).length + ' 条');
+      }).catch(function (error) { fail(error.message || error); })
+      .then(function () { $('si-pv-run').disabled = false; });
+  }
+
+  $('si-new').addEventListener('click', function () { openEditor(null); });
+  $('si-cancel').addEventListener('click', closeEditor);
+  $('si-save').addEventListener('click', doSave);
+  $('si-reload').addEventListener('click', load);
+  $('si-retry').addEventListener('click', load);
+  $('si-filter').addEventListener('click', function () { state.page = 1; load(); });
+  $('si-prev').addEventListener('click', function () {
+    if (state.page > 1) { state.page--; load(); }
+  });
+  $('si-next').addEventListener('click', function () {
+    if (state.page < state.totalPages) { state.page++; load(); }
+  });
+  $('si-pv-run').addEventListener('click', runPreview);
+  $('si-f-title').addEventListener('input', updateTokens);
+  $('si-f-content').addEventListener('input', updateTokens);
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nav]'), function (button) {
+    button.addEventListener('click', function () {
+      window.maibot.navigate(button.getAttribute('data-nav'), {}).catch(function () {});
+    });
+  });
+
+  window.maibot.ready.then(function () {
+    var initial = (window.maibot.page && window.maibot.page.state) || {};
+    if (initial.search) $('si-search').value = String(initial.search).slice(0, 120);
+    return load();
+  }).catch(function (error) { fail(error.message || error); });
+})();
+</script>

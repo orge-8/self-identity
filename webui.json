@@ -1,0 +1,146 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "image_upload", "structured_arguments"],
+  "workspace_title": "自我身份世界书",
+  "pages": [
+    {
+      "id": "lorebook",
+      "mode": "custom",
+      "title": "世界书",
+      "description": "管理 Bot 的自我设定条目：主/次关键词、常驻、分组、优先级与 token 预算试跑。条目落 data/plugins 目录，整目录替换不丢。",
+      "icon": "list",
+      "entry": "webui/lorebook.html",
+      "layout": "document",
+      "queries": {
+        "list": {
+          "api": "lorebook_list",
+          "version": "1",
+          "parameters": {
+            "page": { "type": "integer", "minimum": 1, "maximum": 999 },
+            "group": { "type": "string", "max_length": 40 },
+            "search": { "type": "string", "max_length": 120 }
+          }
+        },
+        "preview": {
+          "api": "lorebook_preview",
+          "version": "1",
+          "parameters": {
+            "query": { "type": "string", "max_length": 500 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+          }
+        }
+      },
+      "actions": {
+        "save": {
+          "api": "lorebook_save",
+          "version": "1",
+          "parameters": {
+            "entry": {
+              "type": "object",
+              "required": true,
+              "properties": {
+                "id": { "type": "string", "max_length": 64 },
+                "title": { "type": "string", "max_length": 120 },
+                "content": { "type": "string", "max_length": 20000 },
+                "keys": {
+                  "type": "array",
+                  "max_items": 40,
+                  "items": { "type": "string", "max_length": 60 }
+                },
+                "secondary_keys": {
+                  "type": "array",
+                  "max_items": 40,
+                  "items": { "type": "string", "max_length": 60 }
+                },
+                "secondary_logic": { "type": "string", "choices": ["and", "or", "not"] },
+                "constant": { "type": "boolean" },
+                "priority": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                "order": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                "group": { "type": "string", "max_length": 40 },
+                "scan_depth": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "enabled": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "remove": {
+          "api": "lorebook_delete",
+          "version": "1",
+          "confirmation": "确认删除该世界书条目？",
+          "parameters": {
+            "entry_id": { "type": "string", "required": true, "max_length": 64 }
+          }
+        },
+        "toggle": {
+          "api": "lorebook_toggle",
+          "version": "1",
+          "parameters": {
+            "entry_id": { "type": "string", "required": true, "max_length": 64 },
+            "enabled": { "type": "boolean", "required": true }
+          }
+        }
+      }
+    },
+    {
+      "id": "gallery",
+      "mode": "custom",
+      "title": "人设图库",
+      "description": "浏览、上传、删除人设图并修改装扮标签。标签写在文件名里（基名#标签1,标签2.ext），get_self_image 按标签取图。",
+      "icon": "database",
+      "entry": "webui/gallery.html",
+      "layout": "document",
+      "queries": {
+        "list": {
+          "api": "gallery_list",
+          "version": "1",
+          "parameters": {
+            "page": { "type": "integer", "minimum": 1, "maximum": 999 }
+          }
+        }
+      },
+      "actions": {
+        "remove": {
+          "api": "gallery_delete",
+          "version": "1",
+          "confirmation": "确认删除这张人设图？磁盘原图会被移除。",
+          "parameters": {
+            "image_id": { "type": "string", "required": true, "max_length": 64 }
+          }
+        },
+        "retag": {
+          "api": "gallery_retag",
+          "version": "1",
+          "parameters": {
+            "image_id": { "type": "string", "required": true, "max_length": 64 },
+            "tags": { "type": "string", "max_length": 200 }
+          }
+        },
+        "upload": {
+          "api": "gallery_upload",
+          "version": "1",
+          "parameters": {
+            "upload_id": { "type": "string", "required": true, "max_length": 64 },
+            "tags": { "type": "string", "max_length": 200 },
+            "file_name": { "type": "string", "max_length": 200 }
+          }
+        }
+      },
+      "uploads": {
+        "pick": { "action": "upload", "image_max_edge": 4096 }
+      }
+    },
+    {
+      "id": "diagnostics",
+      "mode": "custom",
+      "title": "诊断",
+      "description": "世界书统计、落盘路径、图库状态，以及与宿主当前人设的只读漂移比对（不修改任何宿主配置）。",
+      "icon": "chart",
+      "entry": "webui/diagnostics.html",
+      "layout": "document",
+      "queries": {
+        "report": { "api": "diagnostics", "version": "1", "parameters": {} }
+      },
+      "actions": {}
+    }
+  ]
+}

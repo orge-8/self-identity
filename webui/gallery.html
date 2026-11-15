@@ -1,0 +1,289 @@
+<style>
+  .si-root {
+    --si-bg: var(--maibot-background, #f9f9f7);
+    --si-surface: var(--maibot-surface, #fcfcfb);
+    --si-fg: var(--maibot-foreground, #0b0b0b);
+    --si-muted: var(--maibot-muted, #6e6d68);
+    --si-soft: var(--maibot-soft, #f1f0ec);
+    --si-border: var(--maibot-border, rgba(11, 11, 11, 0.10));
+    --si-primary: var(--maibot-primary, #2a78d6);
+    --si-primary-fg: var(--maibot-primary-foreground, #ffffff);
+    --si-danger: var(--maibot-danger, #d03b3b);
+    --si-radius: var(--maibot-radius, 12px);
+    --si-font-body: var(--maibot-font-body, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif);
+    --si-font-mono: var(--maibot-font-mono, ui-monospace, "JetBrains Mono", Consolas, monospace);
+    --si-warn: #fab219;
+    --si-crit: #d03b3b;
+    --si-accent: #eb6834;
+    font-family: var(--si-font-body);
+    color: var(--si-fg);
+    padding: 20px 24px 40px;
+    max-width: 1440px;
+    margin: 0 auto;
+    box-sizing: border-box;
+  }
+  :root.dark .si-root, html.dark .si-root {
+    --si-bg: var(--maibot-background, #0d0d0d);
+    --si-surface: var(--maibot-surface, #1a1a19);
+    --si-fg: var(--maibot-foreground, #f0efec);
+    --si-muted: var(--maibot-muted, #9a9890);
+    --si-soft: var(--maibot-soft, #252523);
+    --si-border: var(--maibot-border, rgba(255, 255, 255, 0.10));
+    --si-accent: #d95926;
+  }
+  .si-root *, .si-root *::before, .si-root *::after { box-sizing: border-box; }
+  .si-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-brand { display: flex; align-items: center; gap: 12px; }
+  .si-brand-icon { width: 38px; height: 38px; border-radius: 10px; background: var(--si-accent);
+    color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 17px; }
+  .si-brand-title { font-size: 20px; font-weight: 700; margin: 0; }
+  .si-brand-sub { font-size: 12px; color: var(--si-muted); margin-top: 2px; }
+  .si-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .si-btn { padding: 7px 13px; border-radius: var(--si-radius); border: 1px solid var(--si-border);
+    background: var(--si-surface); color: var(--si-fg); font-size: 13px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; font-family: inherit; }
+  .si-btn:hover:not(:disabled) { background: var(--si-soft); }
+  .si-btn:disabled { opacity: .55; cursor: not-allowed; }
+  .si-btn-primary { background: var(--si-primary); color: var(--si-primary-fg); border-color: var(--si-primary); }
+  .si-btn-danger { color: var(--si-danger); border-color: var(--si-danger); }
+  .si-btn-sm { padding: 4px 9px; font-size: 12px; }
+  .si-banner { display: none; margin-bottom: 16px; padding: 12px 16px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-crit); background: rgba(208,59,59,.08); align-items: center;
+    justify-content: space-between; gap: 12px; font-size: 13px; }
+  .si-banner.active { display: flex; }
+  .si-note { margin-bottom: 16px; padding: 10px 14px; border-radius: var(--si-radius);
+    border: 1px solid var(--si-border); background: var(--si-soft); font-size: 12.5px; color: var(--si-muted); }
+  .si-card { background: var(--si-surface); border: 1px solid var(--si-border);
+    border-radius: var(--si-radius); padding: 18px 20px; margin-bottom: 18px; }
+  .si-card-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--si-border); }
+  .si-card-title { font-size: 15px; font-weight: 650; margin: 0; }
+  .si-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; font-size: 11.5px;
+    font-weight: 500; border-radius: 999px; border: 1px solid var(--si-border);
+    background: var(--si-soft); color: var(--si-fg); white-space: nowrap; }
+  .si-badge-default { border-color: var(--si-accent); color: var(--si-accent); }
+  .si-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+  .si-input { padding: 7px 11px; border-radius: calc(var(--si-radius) - 4px);
+    border: 1px solid var(--si-border); background: var(--si-bg); color: var(--si-fg); font: inherit; font-size: 13px; }
+  .si-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+  .si-tile { border: 1px solid var(--si-border); border-radius: calc(var(--si-radius) - 2px);
+    background: var(--si-bg); overflow: hidden; display: flex; flex-direction: column; }
+  .si-thumb { width: 100%; aspect-ratio: 1 / 1; object-fit: contain; background: var(--si-soft); display: block; }
+  .si-thumb-empty { width: 100%; aspect-ratio: 1 / 1; display: flex; align-items: center;
+    justify-content: center; background: var(--si-soft); color: var(--si-muted); font-size: 12px; }
+  .si-tile-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .si-tile-name { font-size: 12.5px; font-weight: 600; word-break: break-all; }
+  .si-tile-meta { font-size: 11px; color: var(--si-muted); font-family: var(--si-font-mono); }
+  .si-tile-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .si-tile-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .si-empty { padding: 26px; text-align: center; color: var(--si-muted); font-size: 13px; }
+  .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 14px;
+    font-size: 12.5px; color: var(--si-muted); }
+  .si-progress { font-size: 12px; color: var(--si-muted); }
+</style>
+
+<div class="maibot-page si-root">
+  <header class="si-topbar">
+    <div class="si-brand">
+      <div class="si-brand-icon" aria-hidden="true">图</div>
+      <div>
+        <h1 class="si-brand-title">人设图库 · 多套装扮与基准参考图</h1>
+        <div class="si-brand-sub" id="si-sub">标签写在文件名里，get_self_image 按标签取原图</div>
+      </div>
+    </div>
+    <div class="si-nav">
+      <button type="button" class="si-btn" data-nav="lorebook">← 世界书</button>
+      <button type="button" class="si-btn" data-nav="diagnostics">诊断 →</button>
+      <button type="button" class="si-btn si-btn-primary" id="si-pick">上传人设图</button>
+    </div>
+  </header>
+
+  <div class="si-banner" id="si-banner"><span id="si-banner-text"></span>
+    <button type="button" class="si-btn si-btn-sm" id="si-retry">重试</button></div>
+
+  <div class="si-note">
+    上传仅支持 <strong>JPEG / PNG / 静态 WebP</strong>（宿主限制，单文件 ≤20 MiB，长边自动压到 4096）。
+    标签即文件名里的 <code>#</code> 段：<code>鸣澜#默认,制服.jpg</code>；带「默认」标签的那张是无参取图时的基准形象。
+    送给模型的图会按配置里的长边上限再压一次，<strong>磁盘原图不动</strong>。
+  </div>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">上传</h2>
+      <span class="si-badge" id="si-dir">—</span></div>
+    <div class="si-toolbar">
+      <input class="si-input" id="si-up-tags" style="max-width:260px" placeholder="标签（逗号分隔，可留空）如：默认,制服">
+      <input type="file" id="si-file" accept="image/jpeg,image/png,image/webp" style="display:none">
+      <span class="si-progress" id="si-up-state">选择图片后自动上传</span>
+    </div>
+  </section>
+
+  <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">图库</h2>
+      <span class="si-badge" id="si-count">—</span></div>
+    <div class="si-toolbar">
+      <button type="button" class="si-btn si-btn-sm" id="si-reload">重扫图库</button>
+      <span class="si-badge" id="si-tags">标签：—</span>
+      <span class="si-badge" id="si-pil">—</span>
+    </div>
+    <div class="si-grid" id="si-grid"><div class="si-empty">加载中…</div></div>
+    <div class="si-pager">
+      <button type="button" class="si-btn si-btn-sm" id="si-prev">上一页</button>
+      <span id="si-page-label">—</span>
+      <button type="button" class="si-btn si-btn-sm" id="si-next">下一页</button>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var state = { page: 1, totalPages: 1 };
+  var $ = function (id) { return document.getElementById(id); };
+  function fail(message) {
+    $('si-banner-text').textContent = String(message || '操作失败');
+    $('si-banner').classList.add('active');
+  }
+  function clearFail() { $('si-banner').classList.remove('active'); }
+  function text(node, value) { node.textContent = value == null ? '' : String(value); }
+
+  function render(data) {
+    var grid = $('si-grid');
+    grid.textContent = '';
+    state.page = data.page || 1;
+    state.totalPages = data.total_pages || 1;
+    text($('si-count'), '共 ' + data.total + ' 张');
+    text($('si-dir'), data.image_dir || '');
+    text($('si-tags'), '标签：' + ((data.tags || []).join('、') || '无'));
+    text($('si-pil'), data.pil_available ? '缩略图引擎就绪' : 'Pillow 缺失：无缩略图');
+    text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
+    if (!data.images || !data.images.length) {
+      var empty = document.createElement('div');
+      empty.className = 'si-empty';
+      empty.textContent = '图库为空。点右上角「上传人设图」，或把图片直接放进图库目录。';
+      grid.appendChild(empty);
+      return;
+    }
+    data.images.forEach(function (image) {
+      var tile = document.createElement('div');
+      tile.className = 'si-tile';
+      if (image.thumb) {
+        var img = document.createElement('img');
+        img.className = 'si-thumb';
+        img.src = image.thumb;
+        img.alt = image.name;
+        tile.appendChild(img);
+      } else {
+        var placeholder = document.createElement('div');
+        placeholder.className = 'si-thumb-empty';
+        placeholder.textContent = '无缩略图';
+        tile.appendChild(placeholder);
+      }
+      var body = document.createElement('div');
+      body.className = 'si-tile-body';
+      var name = document.createElement('div');
+      name.className = 'si-tile-name';
+      name.textContent = image.name;
+      body.appendChild(name);
+      var meta = document.createElement('div');
+      meta.className = 'si-tile-meta';
+      meta.textContent = '#' + image.index + ' ｜ ' + image.size_text + ' ｜ ' + image.id;
+      body.appendChild(meta);
+
+      var tags = document.createElement('div');
+      tags.className = 'si-tile-tags';
+      (image.tags || []).forEach(function (tag) {
+        var badge = document.createElement('span');
+        badge.className = 'si-badge';
+        badge.textContent = tag;
+        tags.appendChild(badge);
+      });
+      if (image.is_default) {
+        var mark = document.createElement('span');
+        mark.className = 'si-badge si-badge-default';
+        mark.textContent = '基准参考图';
+        tags.appendChild(mark);
+      }
+      body.appendChild(tags);
+
+      var actions = document.createElement('div');
+      actions.className = 'si-tile-actions';
+      var retag = document.createElement('button');
+      retag.type = 'button'; retag.className = 'si-btn si-btn-sm'; retag.textContent = '改标签';
+      retag.addEventListener('click', function () { doRetag(image); });
+      var remove = document.createElement('button');
+      remove.type = 'button'; remove.className = 'si-btn si-btn-sm si-btn-danger'; remove.textContent = '删除';
+      remove.addEventListener('click', function () { doRemove(image); });
+      actions.appendChild(retag); actions.appendChild(remove);
+      body.appendChild(actions);
+      tile.appendChild(body);
+      grid.appendChild(tile);
+    });
+  }
+
+  function load() {
+    clearFail();
+    return window.maibot.query('list', { page: state.page }).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '读取失败'); return; }
+      render(data);
+    }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function doRetag(image) {
+    var input = window.prompt('新的标签（逗号分隔，留空则清除全部标签）', (image.tags || []).join(','));
+    if (input === null) return;
+    return window.maibot.action('retag', { image_id: image.id, tags: String(input).slice(0, 200) })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '改标签失败'); return; }
+        return load();
+      }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function doRemove(image) {
+    // 二次确认由宿主弹（binding.confirmation）；confirmed 由宿主附加，插件不能自己传。
+    return window.maibot.action('remove', { image_id: image.id })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '删除失败'); return; }
+        return load();
+      }).catch(function (error) { fail(error.message || error); });
+  }
+
+  function doUpload(file) {
+    $('si-pick').disabled = true;
+    text($('si-up-state'), '上传中… 0%');
+    return window.maibot.upload('pick', file, {
+      tags: $('si-up-tags').value.slice(0, 200),
+      file_name: file.name.slice(0, 200)
+    }, {
+      onProgress: function (percent) { text($('si-up-state'), '上传中… ' + percent + '%'); }
+    }).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '上传失败'); text($('si-up-state'), '上传失败'); return; }
+      text($('si-up-state'), '已入库：' + data.name + '（图库共 ' + data.total + ' 张）');
+      state.page = 1;
+      return load();
+    }).catch(function (error) {
+      fail(error.message || error);
+      text($('si-up-state'), '上传失败');
+    }).then(function () { $('si-pick').disabled = false; });
+  }
+
+  $('si-pick').addEventListener('click', function () { $('si-file').click(); });
+  $('si-file').addEventListener('change', function (event) {
+    var file = event.target.files && event.target.files[0];
+    event.target.value = '';
+    if (file) doUpload(file);
+  });
+  $('si-reload').addEventListener('click', load);
+  $('si-retry').addEventListener('click', load);
+  $('si-prev').addEventListener('click', function () { if (state.page > 1) { state.page--; load(); } });
+  $('si-next').addEventListener('click', function () {
+    if (state.page < state.totalPages) { state.page++; load(); }
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nav]'), function (button) {
+    button.addEventListener('click', function () {
+      window.maibot.navigate(button.getAttribute('data-nav'), {}).catch(function () {});
+    });
+  });
+
+  window.maibot.ready.then(load).catch(function (error) { fail(error.message || error); });
+})();
+</script>
