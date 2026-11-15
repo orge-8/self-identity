@@ -405,7 +405,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     listed_on = await plugin.api_lorebook_list()
     check("list 下发 llm_assist 开关（开）", listed_on["llm_assist"]["enabled"] is True,
           str(listed_on.get("llm_assist"))[:160])
-    check("开关上限=1500/12", listed_on["llm_assist"]["max_input_chars"] == 1500
+    check("开关上限=4000/12", listed_on["llm_assist"]["max_input_chars"] == 4000
           and listed_on["llm_assist"]["max_entries"] == 12, str(listed_on["llm_assist"])[:160])
     check("list 下发后台模式与超时预算",
           listed_on["llm_assist"]["async_mode"] is True
@@ -413,7 +413,7 @@ async def run_smoke(module: types.ModuleType) -> None:
           and listed_on["llm_assist"]["poll_interval_ms"] == 2000,
           str(listed_on["llm_assist"])[:200])
 
-    too_long = await plugin.api_lorebook_draft(document="夜" * 1501)
+    too_long = await plugin.api_lorebook_draft(document="夜" * 4001)
     check("超长文档在调模型前被拒", too_long.get("ok") is False and host.calls_of("llm.generate") == [],
           str(too_long)[:160])
     empty_doc = await plugin.api_lorebook_draft(document="   ")
@@ -500,6 +500,65 @@ async def run_smoke(module: types.ModuleType) -> None:
           and diag_llm["stats"]["timeouts"] >= 1 and diag_llm["stats"]["parse_failures"] == 1,
           str(diag_llm["stats"])[:200])
     check("诊断累计 token 取实测值", diag_llm["stats"]["total_tokens"] == 200, str(diag_llm["stats"])[:200])
+
+    # ---- v1.8.0：摘要独立链路（允许改写 + 段号溯源 + 2-gram 事实锚点）
+    summary_doc = "鸣澜是共鸣电台的无线电技术员。\n她身高一米六八，喜欢草莓蛋糕。\n她的口头禅是「频率对上了吗」。"
+    host.llm_reply = json.dumps([
+        {"title": "身高", "content": "鸣澜身高一米六八。", "keys": ["身高", "多高"], "source_paragraphs": [2]},
+        {"title": "编造", "content": "鸣澜会驾驶商用飞机。", "keys": ["飞机"], "source_paragraphs": [1]},
+        {"title": "缺段号", "content": "鸣澜喜欢草莓蛋糕。", "keys": ["蛋糕"]},
+    ], ensure_ascii=False)
+    sum_submitted = await plugin.api_lorebook_summarize(document=summary_doc)
+    check("摘要提交立即返回 job_id", sum_submitted.get("ok") and sum_submitted.get("job_id")
+          and sum_submitted.get("mode") == "summary", str(sum_submitted)[:200])
+    check("摘要 job_id 带 mode 前缀", str(sum_submitted.get("job_id", "")).startswith("summary-"),
+          str(sum_submitted.get("job_id")))
+    # 拆解/摘要共享槽位：摘要在跑时提交拆解必须 busy
+    busy_cross = await plugin.api_lorebook_draft(document=doc)
+    check("摘要在跑时拆解被拒（共享槽位）", busy_cross.get("ok") is False
+          and busy_cross.get("reason") == "busy", str(busy_cross)[:180])
+    summarized = await poll_draft(plugin, sum_submitted["job_id"])
+    check("摘要取件 mode=summary", summarized.get("mode") == "summary", str(summarized)[:200])
+    check("摘要合法条目通过、编造与缺段号被丢", summarized.get("ok")
+          and len(summarized.get("drafts", [])) == 1 and summarized.get("rejected") == 2,
+          str(summarized)[:260])
+    check("摘要条目带段号溯源标记", "依据段" in summarized["drafts"][0].get("source_excerpt", ""),
+          str(summarized["drafts"][0])[:200])
+    sum_call = host.calls_of("llm.generate")[-1]
+    check("摘要 prompt 带段号围栏", "[段1]" in str(sum_call.get("prompt", ""))
+          and "<document>" in str(sum_call.get("prompt", "")), str(sum_call)[:160])
+    check("摘要 max_tokens 走独立预算",
+          sum_call.get("max_tokens") == module.draft_si.suggest_summary_max_tokens(sum_submitted["max_entries"]),
+          f"{sum_call.get('max_tokens')}")
+    check("摘要零新增写盘", not list(host.paths.data_dir.glob("*summar*")),
+          str(list(host.paths.data_dir.iterdir()))[:200])
+
+    # ---- v1.8.0：批量启停（单锁 + 一次原子写盘 + missing 不静默）
+    # 基线计数：前面超时用例的延迟调用可能在 worker 超时后才完成并记录，
+    # 绝对值不稳定 ⇒ 用「批量前后计数不变」断言零 LLM，不依赖绝对值。
+    llm_calls_before_batch = len(host.calls_of("llm.generate"))
+    save_a = await plugin.api_lorebook_save(entry={"title": "批量甲", "content": "鸣澜喜欢草莓蛋糕。",
+                                                 "keys": ["蛋糕"]})
+    save_b = await plugin.api_lorebook_save(entry={"title": "批量乙", "content": "鸣澜是无线电技术员。",
+                                                 "keys": ["技术员"]})
+    id_a, id_b = save_a["entry"]["id"], save_b["entry"]["id"]
+    batch_off = await plugin.api_lorebook_batch_toggle(entry_ids=[id_a, id_b, "ghost-id"], enabled=False)
+    check("批量停用生效且 missing 不静默", batch_off.get("ok") and batch_off.get("changed") == [id_a, id_b]
+          and batch_off.get("missing") == ["ghost-id"], str(batch_off)[:220])
+    listed_batch = await plugin.api_lorebook_list(page=1, search="批量")
+    check("批量停用后条目 enabled=False",
+          all(e["enabled"] is False for e in listed_batch["entries"] if e["id"] in (id_a, id_b)),
+          str(listed_batch["entries"])[:220])
+    batch_on = await plugin.api_lorebook_batch_toggle(entry_ids=[id_a, id_b], enabled=True)
+    check("批量启用生效", batch_on.get("ok") and batch_on.get("enabled") is True, str(batch_on)[:180])
+    batch_empty = await plugin.api_lorebook_batch_toggle(entry_ids=[], enabled=True)
+    check("批量空数组被拒", batch_empty.get("ok") is False, str(batch_empty)[:160])
+    batch_over = await plugin.api_lorebook_batch_toggle(entry_ids=[f"x{i}" for i in range(101)], enabled=True)
+    check("批量超 100 条被拒", batch_over.get("ok") is False, str(batch_over)[:160])
+    batch_ghost = await plugin.api_lorebook_batch_toggle(entry_ids=["ghost-1", "ghost-2"], enabled=True)
+    check("批量全非法 id 报错", batch_ghost.get("ok") is False, str(batch_ghost)[:160])
+    check("批量操作零 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_batch,
+          f"{llm_calls_before_batch} → {len(host.calls_of('llm.generate'))}")
 
     # 拆完关掉开关，后续段落回到「零 LLM」基线
     back_off = default_config(module, tmp_root)
@@ -634,16 +693,16 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("图库/配置段落零新增 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_rest,
           f"{llm_calls_before_rest} → {len(host.calls_of('llm.generate'))}")
 
-    # ---- 组件注册（v1.7.0：5 Tool + 4 Command + 12 API = 21）
+    # ---- 组件注册（v1.8.0：5 Tool + 4 Command + 14 API = 23）
     components = plugin.get_components()
     names = {c.get("name") for c in components}
     expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                       "verify_self_claim"}
     expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     expected_apis = {"lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "lorebook_draft", "lorebook_draft_status", "gallery_list", "gallery_delete",
-                     "gallery_retag", "gallery_upload", "diagnostics"}
-    check("组件数=21", len(components) == 21, f"实际 {len(components)}：{sorted(names)}")
+                     "lorebook_draft", "lorebook_draft_status", "lorebook_summarize", "lorebook_batch_toggle",
+                     "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
+    check("组件数=23", len(components) == 23, f"实际 {len(components)}：{sorted(names)}")
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
     # 同名会互相覆盖 ⇒ 组件名必须跨类型全局唯一。
     check("组件名全局唯一（宿主 handler 映射不覆盖）", len(names) == len(components),

@@ -33,7 +33,14 @@
           "api": "lorebook_draft",
           "version": "1",
           "parameters": {
-            "document": { "type": "string", "required": true, "max_length": 1500 }
+            "document": { "type": "string", "required": true, "max_length": 4000 }
+          }
+        },
+        "summarize": {
+          "api": "lorebook_summarize",
+          "version": "1",
+          "parameters": {
+            "document": { "type": "string", "required": true, "max_length": 4000 }
           }
         },
         "draft_status": {
@@ -91,6 +98,19 @@
           "version": "1",
           "parameters": {
             "entry_id": { "type": "string", "required": true, "max_length": 64 },
+            "enabled": { "type": "boolean", "required": true }
+          }
+        },
+        "batch_toggle": {
+          "api": "lorebook_batch_toggle",
+          "version": "1",
+          "parameters": {
+            "entry_ids": {
+              "type": "array",
+              "required": true,
+              "max_items": 100,
+              "items": { "type": "string", "max_length": 64 }
+            },
             "enabled": { "type": "boolean", "required": true }
           }
         }

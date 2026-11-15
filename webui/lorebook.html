@@ -152,30 +152,32 @@
 
   <section class="si-card si-draft" id="si-draft">
     <div class="si-card-header">
-      <h2 class="si-card-title">LLM 辅助拆解</h2>
+      <h2 class="si-card-title">LLM 辅助拆解 / 摘要</h2>
       <div class="si-nav">
         <span class="si-badge" id="si-draft-model">—</span>
         <span class="si-badge si-badge-unverified">草稿需逐条过审</span>
       </div>
     </div>
     <div class="si-note" style="margin-bottom:12px">
-      粘贴一段设定文档，模型会把它拆成多条草稿。<strong>只搬运、不扩写</strong>：每条都附原文摘录，
-      对不上原文的会被自动丢弃。<strong>草稿只存在本页面内存里，刷新即丢失</strong>；
-      必须点「编辑这条」核对后保存，才会写入世界书。
-      文档上限 <span id="si-draft-limit">1500</span> 字，长文档请分段拆解。
-      <strong>拆解在后台跑</strong>（时限 <span id="si-draft-timeout">90</span> 秒），慢模型也能用；
+      粘贴一段设定文档，两种模式：<strong>拆解</strong>＝只搬运不扩写，每条附原文摘录，
+      对不上原文的自动丢弃；<strong>生成摘要</strong>＝<em>允许概括改写</em>，每条标注来源段号，
+      与所标段落对不上的自动丢弃（改写可能失真，<strong>务必逐条核对</strong>）。
+      <strong>草稿只存在本页面内存里，刷新即丢失</strong>；必须点「编辑这条」核对后保存，才会写入世界书。
+      文档上限 <span id="si-draft-limit">4000</span> 字。
+      <strong>任务在后台跑</strong>（时限 <span id="si-draft-timeout">90</span> 秒），慢模型也能用；
       期间可以离开本页，但<strong>刷新会丢失未保存的草稿</strong>。
     </div>
     <div class="si-field">
       <label class="si-label" for="si-draft-input">设定文档</label>
-      <textarea class="si-textarea" id="si-draft-input" maxlength="1500"
-        placeholder="粘贴人设文档原文，例如：小镜是港镇的看板娘，浅蓝长发……"></textarea>
+      <textarea class="si-textarea" id="si-draft-input" maxlength="4000"
+        placeholder="粘贴人设文档原文，例如：鸣澜是 FMInfinity 共鸣电台的无线电技术员……"></textarea>
     </div>
     <div class="si-toolbar">
-      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-run">拆解</button>
-      <button type="button" class="si-btn si-btn-sm si-btn-danger" id="si-draft-cancel" style="display:none">取消拆解</button>
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-run">拆解（只搬运）</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-summary-run">生成摘要（允许改写）</button>
+      <button type="button" class="si-btn si-btn-sm si-btn-danger" id="si-draft-cancel" style="display:none">取消任务</button>
       <button type="button" class="si-btn si-btn-sm" id="si-draft-clear">清空草稿</button>
-      <span class="si-counter" id="si-draft-count">0 / 1500</span>
+      <span class="si-counter" id="si-draft-count">0 / 4000</span>
       <span class="si-badge" id="si-draft-usage">—</span>
     </div>
     <div id="si-draft-list"></div>
@@ -233,6 +235,12 @@
       <button type="button" class="si-btn si-btn-sm" id="si-filter">筛选</button>
       <button type="button" class="si-btn si-btn-sm" id="si-reload">刷新</button>
     </div>
+    <div class="si-toolbar" id="si-batch-bar" style="display:none">
+      <label class="si-check"><input type="checkbox" id="si-select-all"> 全选本页</label>
+      <span class="si-badge" id="si-selected-count">已选 0 条</span>
+      <button type="button" class="si-btn si-btn-sm" id="si-batch-enable">批量启用</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-batch-disable">批量停用</button>
+    </div>
     <div id="si-list"><div class="si-empty">加载中…</div></div>
     <div class="si-pager">
       <button type="button" class="si-btn si-btn-sm" id="si-prev">上一页</button>
@@ -257,9 +265,11 @@
 (function () {
   var state = {
     page: 1, totalPages: 1, editing: null, groups: [],
-    drafts: [], draftSource: '', draftSeq: 0,
+    drafts: [], draftSource: '', draftSeq: 0, draftMode: '',
     // v1.7.0 后台拆解：job id / 轮询定时器 / 时限与间隔（均由后端下发）
-    draftJobId: '', draftTimer: 0, draftTimeout: 90, draftPollMs: 2000
+    draftJobId: '', draftTimer: 0, draftTimeout: 90, draftPollMs: 2000,
+    // v1.8.0：批量启停选中集合（按条目 id，跨刷新保留）/ 本页 id 快照 / 批量请求中
+    selected: {}, pageIds: [], batchBusy: false
   };
   var $ = function (id) { return document.getElementById(id); };
 
@@ -295,6 +305,9 @@
     text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
     if (data.error) fail(data.error);
     applyDraftConfig(data.llm_assist);
+    // v1.8.0：快照本页 id（全选本页只作用于当前页）
+    state.pageIds = (data.entries || []).map(function (entry) { return entry.id; });
+    updateBatchBar();
 
     var select = $('si-group');
     var current = select.value;
@@ -314,6 +327,7 @@
       empty.className = 'si-empty';
       empty.textContent = '没有条目。点右上角「+ 新建条目」开始，或在插件配置的「身份档案」节填 profile 生成常驻身份条目。';
       box.appendChild(empty);
+      updateBatchBar();  // 空页隐藏批量条，避免残留计数
       return;
     }
     data.entries.forEach(function (entry) {
@@ -321,6 +335,19 @@
       card.className = 'si-entry';
       var head = document.createElement('div');
       head.className = 'si-entry-head';
+      // v1.8.0 批量启停：每卡一个复选框，选中态按 id 跨刷新保留
+      var pickWrap = document.createElement('label');
+      pickWrap.className = 'si-check';
+      var pick = document.createElement('input');
+      pick.type = 'checkbox';
+      pick.checked = !!state.selected[entry.id];
+      pick.addEventListener('change', function () {
+        if (pick.checked) { state.selected[entry.id] = true; }
+        else { delete state.selected[entry.id]; }
+        updateBatchBar();
+      });
+      pickWrap.appendChild(pick);
+      head.appendChild(pickWrap);
       var title = document.createElement('span');
       title.className = 'si-entry-title';
       title.textContent = entry.title || '未命名';
@@ -371,6 +398,51 @@
       card.appendChild(meta);
       box.appendChild(card);
     });
+  }
+
+  // ══════════════════════════════════════════════ 批量启停（v1.8.0）
+  // 只做启停（Q8 确认范围）：复制/批量删除/移组/拖拽排序明确不做。
+  // 后端 lorebook_batch_toggle：单锁内改完、一次原子写盘，missing 不静默吞。
+
+  function selectedIds() {
+    return Object.keys(state.selected);
+  }
+
+  function updateBatchBar() {
+    var ids = selectedIds();
+    var bar = $('si-batch-bar');
+    bar.style.display = state.pageIds.length ? '' : 'none';
+    text($('si-selected-count'), '已选 ' + ids.length + ' 条');
+    var allChecked = state.pageIds.length > 0 && state.pageIds.every(function (id) {
+      return !!state.selected[id];
+    });
+    var someChecked = state.pageIds.some(function (id) { return !!state.selected[id]; });
+    var selectAll = $('si-select-all');
+    selectAll.checked = allChecked;
+    selectAll.indeterminate = someChecked && !allChecked;
+    $('si-batch-enable').disabled = state.batchBusy || ids.length === 0;
+    $('si-batch-disable').disabled = state.batchBusy || ids.length === 0;
+  }
+
+  function doBatchToggle(enabled) {
+    var ids = selectedIds();
+    if (!ids.length) { fail('请先勾选要操作的条目'); return; }
+    if (ids.length > 100) { fail('单次最多批量操作 100 条，请分批处理'); return; }
+    state.batchBusy = true;
+    updateBatchBar();
+    clearFail();
+    return window.maibot.action('batch_toggle', { entry_ids: ids, enabled: enabled })
+      .then(function (data) {
+        if (!data || !data.ok) { fail((data && data.error) || '批量操作失败'); return; }
+        // missing 不静默：后端收集了不存在的 id，提示用户刷新核对
+        if (data.missing && data.missing.length) {
+          fail('有 ' + data.missing.length + ' 条未生效（id 不存在，可能已被删除）：'
+            + data.missing.slice(0, 5).join('、') + (data.missing.length > 5 ? '…' : ''));
+        }
+        state.selected = {};  // 操作完成后清空选中，避免对已处理条目重复点击
+        return load();
+      }).catch(function (error) { fail(error.message || error); })
+      .then(function () { state.batchBusy = false; updateBatchBar(); });
   }
 
   function load() {
@@ -479,7 +551,8 @@
       return;
     }
     $('si-draft').classList.add('active');
-    var limit = Math.min(Number(info.max_input_chars) || 1500, 1500);
+    // v1.8.0：上限 1500 → 4000（覆盖真实设定文档），与后端 MAX_DOCUMENT_CHARS 同源
+    var limit = Math.min(Number(info.max_input_chars) || 4000, 4000);
     $('si-draft-input').setAttribute('maxlength', String(limit));
     text($('si-draft-limit'), limit);
     text($('si-draft-timeout'), Number(info.timeout_seconds) || 90);
@@ -491,7 +564,11 @@
   }
 
   function draftLimit() {
-    return Number($('si-draft-input').getAttribute('maxlength')) || 1500;
+    return Number($('si-draft-input').getAttribute('maxlength')) || 4000;
+  }
+
+  function modeLabel(mode) {
+    return mode === 'summary' ? '摘要' : '拆解';
   }
 
   function updateDraftCount() {
@@ -500,13 +577,17 @@
     var node = $('si-draft-count');
     text(node, used + ' / ' + limit);
     if (used > limit) { node.classList.add('over'); } else { node.classList.remove('over'); }
-    // 运行中一律禁用提交：后端同时只允许一个 job，重复点只会拿到 busy
-    $('si-draft-run').disabled = state.draftJobId !== '' || used === 0 || used > limit;
+    // 运行中一律禁用提交：后端同时只允许一个 job（拆解/摘要共享槽位），重复点只会拿到 busy
+    var busy = state.draftJobId !== '' || used === 0 || used > limit;
+    $('si-draft-run').disabled = busy;
+    $('si-summary-run').disabled = busy;
   }
 
   function setDraftRunning(running) {
     $('si-draft-cancel').style.display = running ? '' : 'none';
-    $('si-draft-run').textContent = running ? '拆解中…' : '拆解';
+    var isSummary = state.draftMode === 'summary';
+    $('si-draft-run').textContent = running && !isSummary ? '拆解中…' : '拆解（只搬运）';
+    $('si-summary-run').textContent = running && isSummary ? '摘要中…' : '生成摘要（允许改写）';
     updateDraftCount();
   }
 
@@ -516,7 +597,7 @@
     if (!state.drafts.length) {
       var empty = document.createElement('div');
       empty.className = 'si-empty';
-      empty.textContent = '还没有草稿。粘贴文档后点「拆解」。';
+      empty.textContent = '还没有草稿。粘贴文档后点「拆解（只搬运）」或「生成摘要（允许改写）」。';
       box.appendChild(empty);
       return;
     }
@@ -551,9 +632,11 @@
       // 原文 ↔ 条目并排：让管理员一眼看出模型有没有加料
       var cols = document.createElement('div');
       cols.className = 'si-draft-cols';
+      var isSummary = state.draftMode === 'summary';
       var left = document.createElement('div');
       var leftLabel = document.createElement('div');
-      leftLabel.className = 'si-draft-col-label'; leftLabel.textContent = '拆解结果（将写入条目）';
+      leftLabel.className = 'si-draft-col-label';
+      leftLabel.textContent = isSummary ? '摘要结果（允许改写，将写入条目）' : '拆解结果（将写入条目）';
       var leftBody = document.createElement('div');
       leftBody.className = 'si-draft-text';
       leftBody.textContent = draft.content || '（无正文）';
@@ -565,7 +648,8 @@
 
       var right = document.createElement('div');
       var rightLabel = document.createElement('div');
-      rightLabel.className = 'si-draft-col-label'; rightLabel.textContent = '原文依据（逐字摘自你的文档）';
+      rightLabel.className = 'si-draft-col-label';
+      rightLabel.textContent = isSummary ? '来源依据（所标段号，改写请逐条核对）' : '原文依据（逐字摘自你的文档）';
       var rightBody = document.createElement('div');
       rightBody.className = 'si-draft-text si-draft-src';
       rightBody.textContent = draft.source_excerpt || '（无）';
@@ -604,10 +688,13 @@
   function stopDraftPolling() {
     if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = 0; }
     state.draftJobId = '';
+    state.draftMode = '';
     setDraftRunning(false);
   }
 
   function applyDraftResult(data, documentText) {
+    // v1.8.0：mode 以后端回包为准（摘要条目的 source_excerpt 是「依据段 N」而非逐字摘录）
+    state.draftMode = String(data.mode || state.draftMode || 'draft');
     state.draftSource = documentText;
     state.drafts = (data.drafts || []).map(function (item, index) {
       return {
@@ -627,10 +714,11 @@
   function pollDraft(documentText) {
     var jobId = state.draftJobId;
     if (!jobId) return;
+    var label = modeLabel(state.draftMode);
     window.maibot.query('draft_status', { job_id: jobId }).then(function (data) {
       if (state.draftJobId !== jobId) return;  // 已被取消/替换，丢弃这次回包
       if (!data || !data.ok) {
-        fail((data && data.error) || '查询拆解进度失败');
+        fail((data && data.error) || ('查询' + label + '进度失败'));
         text($('si-draft-usage'), '—');
         stopDraftPolling();
         return;
@@ -638,7 +726,7 @@
       if (data.state === 'running' || data.state === 'cancelling') {
         var waited = Math.round(data.elapsed_seconds || 0);
         var budget = data.timeout_seconds || state.draftTimeout;
-        text($('si-draft-usage'), '拆解中… ' + waited + ' / ' + budget + ' 秒（'
+        text($('si-draft-usage'), label + '中… ' + waited + ' / ' + budget + ' 秒（'
           + (data.max_entries || 0) + ' 条上限）');
         // 前端兜底时限：比后端多给 15 秒，避免后端刚要返回就被前端判死
         if (waited > budget + 15) {
@@ -649,11 +737,14 @@
         state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
         return;
       }
-      stopDraftPolling();
       if (data.state === 'done') {
+        // 先取 mode 再停轮询：stopDraftPolling 会清 draftMode，渲染标签依赖它
+        state.draftMode = String(data.mode || state.draftMode || 'draft');
+        stopDraftPolling();
         applyDraftResult(data, documentText);
       } else {
-        fail(data.error || '拆解失败');
+        stopDraftPolling();
+        fail(data.error || (label + '失败'));
         text($('si-draft-usage'), '—');
       }
     }).catch(function (error) {
@@ -664,37 +755,46 @@
     });
   }
 
-  function runDraft() {
+  // v1.8.0：拆解与摘要共用提交骨架，仅 query 绑定与文案不同。
+  // 后端共享一个 job 槽位（防并发烧 token），前端两个按钮同步禁用。
+  function submitLlmJob(mode) {
+    var label = modeLabel(mode);
     var documentText = $('si-draft-input').value.trim();
     if (!documentText) { fail('请先粘贴设定文档'); return; }
     if (documentText.length > draftLimit()) {
-      fail('文档超过 ' + draftLimit() + ' 字上限，请分段拆解'); return;
+      fail('文档超过 ' + draftLimit() + ' 字上限，请分段处理'); return;
     }
-    if (state.draftJobId) { fail('已有拆解任务在跑，请先等它完成或取消'); return; }
+    if (state.draftJobId) { fail('已有一个拆解/摘要任务在跑，请先等它完成或取消'); return; }
     clearFail();
+    state.draftMode = mode;
     text($('si-draft-usage'), '提交中…');
-    return window.maibot.query('draft', { document: documentText }).then(function (data) {
+    var binding = mode === 'summary' ? 'summarize' : 'draft';
+    return window.maibot.query(binding, { document: documentText }).then(function (data) {
       if (!data || !data.ok) {
-        fail((data && data.error) || '提交拆解失败');
+        fail((data && data.error) || ('提交' + label + '失败'));
         text($('si-draft-usage'), '—');
+        state.draftMode = '';
         updateDraftCount();
         return;
       }
       state.draftJobId = String(data.job_id || '');
+      state.draftMode = String(data.mode || mode);
       state.draftTimeout = Number(data.timeout_seconds) || state.draftTimeout;
       state.draftPollMs = Number(data.poll_interval_ms) || state.draftPollMs;
       setDraftRunning(true);
-      text($('si-draft-usage'), '拆解中… 0 / ' + state.draftTimeout + ' 秒（'
+      text($('si-draft-usage'), label + '中… 0 / ' + state.draftTimeout + ' 秒（'
         + (data.max_entries || 0) + ' 条上限）');
       state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
     }).catch(function (error) {
       fail(error.message || error);
       text($('si-draft-usage'), '—');
+      state.draftMode = '';
       updateDraftCount();
     });
   }
 
-  $('si-draft-run').addEventListener('click', runDraft);
+  $('si-draft-run').addEventListener('click', function () { submitLlmJob('draft'); });
+  $('si-summary-run').addEventListener('click', function () { submitLlmJob('summary'); });
   $('si-draft-cancel').addEventListener('click', function () {
     var jobId = state.draftJobId;
     if (!jobId) return;
@@ -720,6 +820,15 @@
     if (state.page < state.totalPages) { state.page++; load(); }
   });
   $('si-pv-run').addEventListener('click', runPreview);
+  $('si-select-all').addEventListener('change', function () {
+    var checked = $('si-select-all').checked;
+    state.pageIds.forEach(function (id) {
+      if (checked) { state.selected[id] = true; } else { delete state.selected[id]; }
+    });
+    load();  // 重渲染让每卡复选框与全选状态一致
+  });
+  $('si-batch-enable').addEventListener('click', function () { doBatchToggle(true); });
+  $('si-batch-disable').addEventListener('click', function () { doBatchToggle(false); });
   $('si-f-title').addEventListener('input', updateTokens);
   $('si-f-content').addEventListener('input', updateTokens);
   Array.prototype.forEach.call(document.querySelectorAll('[data-nav]'), function (button) {

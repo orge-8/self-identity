@@ -36,7 +36,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.7.0"
+SUPPORTED_CONFIG_VERSION = "1.8.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -310,8 +310,8 @@ class LLMSectionConfig(PluginConfigBase):
         ge=200,
         le=draft_si.MAX_DOCUMENT_CHARS,
         description=(
-            "单次拆解的文档字数上限（1500 字）。v1.7.0 起拆解在后台跑，不再受宿主 10 秒限制；"
-            "保留该上限是为了控制 token 成本与草稿质量，长文档建议分段拆解"
+            "单次拆解/摘要的文档字数上限（4000 字，v1.8.0 从 1500 抬高）。"
+            "拆解在后台跑，不再受宿主 10 秒限制；保留该上限是为了控制 token 成本与草稿质量"
         ),
     )
     max_entries: int = Field(
@@ -1764,6 +1764,30 @@ class SelfIdentityPlugin(MaiBotPlugin):
         guard = await self._api_guard()
         if guard is not None:
             return guard
+        return await self._submit_llm_job(document, mode="draft")
+
+    @API("lorebook_summarize", description="提交 LLM 摘要任务（允许概括改写，后台跑，立即返回 job_id）", version="1")
+    async def api_lorebook_summarize(self, document: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """提交摘要任务（v1.8.0）：与拆解**独立**的链路，允许概括改写。
+
+        校验改为「来源段号可溯源 + 2-gram 事实锚点」（draft_si.validate_summaries），
+        不做逐字摘录子串校验——摘要天然对不上逐字原文。
+        复用同一套后台 job 机制（提交→轮询→取消），同时只允许一个 job
+        （拆解与摘要共享槽位，防并发烧 token）。草稿不落盘，保存走 lorebook_save。
+        """
+        del kwargs
+        return await self._submit_llm_job(document, mode="summary")
+
+    async def _submit_llm_job(self, document: str, *, mode: str) -> Dict[str, Any]:
+        """拆解/摘要共用的提交逻辑：校验 + 建 job（毫秒级），模型在后台跑。
+
+        ``mode`` ∈ {"draft", "summary"}，决定提示词、校验器与条数自适应策略。
+        这是全插件**唯一**允许调用 ``ctx.llm`` 的链路入口（Q9 链路切分）：
+        5 个 Tool 与 4 个 Command 的代码路径零 LLM，回复行为不变。
+        """
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
         if not bool(getattr(self.config.llm, "enabled", False)):
             return {"ok": False, "error": "LLM 辅助未开启：请在配置页「LLM 辅助」里打开 enabled"}
         text = str(document or "").strip()
@@ -1774,7 +1798,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         if len(text) > limit_chars:
             return {
                 "ok": False,
-                "error": f"文档 {len(text)} 字，超过上限 {limit_chars} 字，请分段拆解",
+                "error": f"文档 {len(text)} 字，超过上限 {limit_chars} 字，请分段处理",
                 "limit": limit_chars,
             }
 
@@ -1783,19 +1807,22 @@ class SelfIdentityPlugin(MaiBotPlugin):
         if running is not None:
             return {
                 "ok": False,
-                "error": "已有一个拆解任务在跑，请等它完成或先取消",
+                "error": "已有一个拆解/摘要任务在跑，请等它完成或先取消",
                 "reason": "busy",
                 "job_id": running,
             }
 
-        configured = int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0)
-        configured = max(1, min(configured, draft_si.MAX_DRAFT_ENTRIES))
-        # ★ 慢模型根因修复：条数按文档长度自适应，短文档不让模型凑数铺满输出
-        max_entries = draft_si.suggest_entry_limit(text, configured)
+        if mode == "summary":
+            max_entries = draft_si.suggest_summary_limit(text)
+        else:
+            configured = int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0)
+            configured = max(1, min(configured, draft_si.MAX_DRAFT_ENTRIES))
+            # ★ 慢模型根因修复：条数按文档长度自适应，短文档不让模型凑数铺满输出
+            max_entries = draft_si.suggest_entry_limit(text, configured)
         timeout_seconds = self._draft_timeout_seconds()
 
         self._draft_seq += 1
-        job_id = f"draft-{self._draft_seq}"
+        job_id = f"{mode}-{self._draft_seq}"
         job: Dict[str, Any] = {
             "state": "running",
             "created": time.monotonic(),
@@ -1804,6 +1831,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "chars": len(text),
             "max_entries": max_entries,
             "timeout_seconds": timeout_seconds,
+            "mode": mode,
             "task": None,
         }
         self._draft_jobs[job_id] = job
@@ -1818,6 +1846,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "ok": True,
             "job_id": job_id,
             "state": "running",
+            "mode": mode,
             "chars": len(text),
             "max_entries": max_entries,
             "timeout_seconds": timeout_seconds,
@@ -1835,12 +1864,18 @@ class SelfIdentityPlugin(MaiBotPlugin):
         job = self._draft_jobs.get(job_id)
         if job is None:  # 已被取消/淘汰
             return
+        mode = str(job.get("mode") or "draft")
         try:
             payload, usage, attempts = await self._draft_generate(
-                document, max_entries, timeout_seconds
+                document, max_entries, timeout_seconds, mode=mode
             )
             items = draft_si.extract_json_array(payload)
-            result = draft_si.validate_drafts(items, document, max_entries)
+            if mode == "summary":
+                result = draft_si.validate_summaries(items, document, max_entries)
+                notice = draft_si.describe_summary_rejection(result)
+            else:
+                result = draft_si.validate_drafts(items, document, max_entries)
+                notice = draft_si.describe_rejection(result)
             self._llm_draft_stats["calls"] += attempts
             self._llm_draft_stats["prompt_tokens"] += usage.get("prompt_tokens", 0)
             self._llm_draft_stats["completion_tokens"] += usage.get("completion_tokens", 0)
@@ -1849,14 +1884,19 @@ class SelfIdentityPlugin(MaiBotPlugin):
             out.update(
                 {
                     "ok": True,
+                    "mode": mode,
                     "usage": usage,
                     "attempts": attempts,
-                    "notice": draft_si.describe_rejection(result),
+                    "notice": notice,
                     "max_entries": max_entries,
                 }
             )
             if not result.drafts:
-                out["error"] = "没有可用草稿：模型产出的内容都对不上原文，请检查文档或换模型"
+                out["error"] = (
+                    "没有可用摘要：模型产出的内容都对不上所标段落，请检查文档或换模型"
+                    if mode == "summary"
+                    else "没有可用草稿：模型产出的内容都对不上原文，请检查文档或换模型"
+                )
             job["payload"] = out
             job["state"] = "done"
         except asyncio.CancelledError:
@@ -1934,6 +1974,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "ok": True,
             "job_id": wanted,
             "state": state,
+            "mode": str(job.get("mode") or "draft"),
             "elapsed_seconds": round(elapsed, 1),
             "timeout_seconds": int(job.get("timeout_seconds") or 0),
             "chars": int(job.get("chars") or 0),
@@ -1951,23 +1992,32 @@ class SelfIdentityPlugin(MaiBotPlugin):
         return base
 
     async def _draft_generate(
-        self, document: str, max_entries: int, timeout_seconds: int = LLM_DRAFT_TIMEOUT_SECONDS
+        self, document: str, max_entries: int, timeout_seconds: int = LLM_DRAFT_TIMEOUT_SECONDS,
+        *, mode: str = "draft",
     ) -> Tuple[str, Dict[str, int], int]:
         """调 LLM 并做宽松抽取；解析失败最多补跑 1 次。返回 (文本, token 用量, 尝试次数)。
 
-        ⚠ 本方法是后台拆解链路的私有辅助，**不注册为组件**——
+        ⚠ 本方法是后台拆解/摘要链路的私有辅助，**不注册为组件**——
         全插件的 ``ctx.llm`` 调用点只有这一处，便于 AST 审计。
 
         v1.7.0：``timeout_seconds`` 是**后台任务**总预算（默认 90s，可配 10~300），
         不再是宿主 10s 硬墙下的 8.5s 自我了断。max_tokens 按条数自适应。
+        v1.8.0：``mode="summary"`` 走摘要提示词与摘要 token 预算（独立链路）。
         """
-        prompts = [
-            draft_si.build_prompt(document, max_entries),
-            draft_si.build_retry_prompt(document, max_entries),
-        ]
+        if mode == "summary":
+            prompts = [
+                draft_si.build_summary_prompt(document, max_entries),
+                draft_si.build_summary_retry_prompt(document, max_entries),
+            ]
+            max_tokens = draft_si.suggest_summary_max_tokens(max_entries)
+        else:
+            prompts = [
+                draft_si.build_prompt(document, max_entries),
+                draft_si.build_retry_prompt(document, max_entries),
+            ]
+            max_tokens = draft_si.suggest_max_tokens(max_entries)
         model_name = str(getattr(self.config.llm, "model_name", "") or "").strip()
         task_name = str(getattr(self.config.llm, "task_name", "") or "utils").strip() or "utils"
-        max_tokens = draft_si.suggest_max_tokens(max_entries)
         last_error: Optional[Exception] = None
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         # 总时限覆盖「首跑 + 补跑」：补跑不能把预算翻倍。
@@ -2089,6 +2139,52 @@ class SelfIdentityPlugin(MaiBotPlugin):
             if not ok:
                 return {"ok": False, "error": error}
             return {"ok": True, "entry": entry.to_dict()}
+
+    @API("lorebook_batch_toggle", description="批量启用/停用世界书条目（原子写盘）", version="1")
+    async def api_lorebook_batch_toggle(
+        self, entry_ids: Optional[List[str]] = None, enabled: bool = True, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """批量切换启用状态（v1.8.0）：一次锁内改完、一次原子写盘。
+
+        与单条 toggle 同口径：停用条目不参与检索与声明校验。
+        不存在的 id 会被收集进 ``missing`` 返回（不静默吞掉），
+        但只要有一个合法 id 就执行；全部非法才报错。
+        上限 100 条/次（宿主 webui_schema max_items 同值），防一次性全表翻转。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        if not isinstance(entry_ids, (list, tuple)) or not entry_ids:
+            return {"ok": False, "error": "缺少 entry_ids 数组"}
+        if len(entry_ids) > 100:
+            return {"ok": False, "error": "单次最多批量操作 100 条"}
+        wanted: List[str] = []
+        for raw in entry_ids:
+            target = str(raw or "").strip()
+            if target and target not in wanted:
+                wanted.append(target)
+        if not wanted:
+            return {"ok": False, "error": "entry_ids 里没有有效 id"}
+        async with self._book_lock:
+            book = self._book
+            if book is None:
+                return {"ok": False, "error": "世界书不可用"}
+            changed: List[str] = []
+            missing: List[str] = []
+            for target in wanted:
+                entry = book.find(target)
+                if entry is None:
+                    missing.append(target)
+                    continue
+                entry.enabled = bool(enabled)
+                changed.append(target)
+            if not changed:
+                return {"ok": False, "error": "条目都不存在：" + "、".join(missing[:5])}
+            ok, error = await self._save_book()
+            if not ok:
+                return {"ok": False, "error": error}
+            return {"ok": True, "changed": changed, "missing": missing, "enabled": bool(enabled)}
 
     @API("lorebook_preview", description="试跑世界书检索（不写盘）", version="1")
     async def api_lorebook_preview(self, query: str = "", limit: int = 5, **kwargs: Any) -> Dict[str, Any]:

@@ -657,7 +657,7 @@ def test_decorator_pairing_static():
     # 新增 lorebook_entries 命令与 10 个 WebUI API。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 12
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 14
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
@@ -665,7 +665,7 @@ def test_decorator_pairing_static():
     assert {p[1] for p in commands} == {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     assert {p[1] for p in apis} == {
         "lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-        "lorebook_draft", "lorebook_draft_status",
+        "lorebook_draft", "lorebook_draft_status", "lorebook_summarize", "lorebook_batch_toggle",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
     for _deco, comp_name, fn_name in pairs:
@@ -702,8 +702,9 @@ def test_component_registry_counts():
                      "lorebook_list",
                      "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
                      "lorebook_draft", "lorebook_draft_status",
+                     "lorebook_summarize", "lorebook_batch_toggle",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 21  # 5 Tool + 4 Command + 12 API（v1.7.0 增 lorebook_draft_status）
+    assert len(components) == 23  # 5 Tool + 4 Command + 14 API（v1.8.0 增 lorebook_summarize / lorebook_batch_toggle）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 世界书页因此被路由到命令函数。唯一性另见
@@ -1157,7 +1158,7 @@ def test_llm_assist_defaults_off():
     """v1.6.0：默认关闭——老用户升级后行为与 v1.5.0 完全一致。"""
     plugin = MODULE.create_plugin()
     assert plugin.config.llm.enabled is False, "LLM 辅助必须默认关闭"
-    assert plugin.config.llm.max_input_chars == MODULE.draft_si.MAX_DOCUMENT_CHARS == 1500
+    assert plugin.config.llm.max_input_chars == MODULE.draft_si.MAX_DOCUMENT_CHARS == 4000
     assert plugin.config.llm.max_entries == MODULE.draft_si.MAX_DRAFT_ENTRIES == 12
     assert plugin.config.llm.task_name == "utils"
     assert plugin.config.llm.model_name == ""
