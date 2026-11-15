@@ -12,7 +12,7 @@
 **回复链路零 LLM**：5 个 Tool 与 4 个 Command 都不调模型。LLM 辅助拆解 / 摘要
 **默认关闭**，且只作用于管理 WebUI（见「LLM 辅助拆解 / 摘要」）。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.8.1**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.8.2**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
 - 世界书条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
@@ -20,17 +20,17 @@
 
 **完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
 
-当前版本 **v1.8.1** 修真机报错「模型返回空内容」（推理模型兼容）：
+当前版本 **v1.8.2** 修推理模型「思考耗尽预算」被误杀的问题（真机 680=680 实证）：
 
 | 改了什么 | 一句话 |
 | --- | --- |
-| **reasoning 兜底抽取** | 推理模型把答案写进思考、正式回复为空时，从思考末尾抠完整 JSON 数组（取最后一个，举例不误取），后续防扩写/溯源校验不变 |
-| **补跑叠加思考预算** | 首跑失败后补跑 `max_tokens` +4096；首跑预算保持按条数自适应 |
-| **双空快速失败** | 正文与思考皆空 → 不重试（重试只重复烧思考 token），直接提示换非推理模型/调大预算，附 token 诊断 |
+| **耗尽型加量补跑** | 首跑把预算全烧在思考上（completion_tokens ≥ max_tokens）→ 追加思考预算补跑一次，不再直接判死 |
+| **真双空才快速失败** | 没烧满预算也没正文 → 加预算无意义，不重试，直接提示换非推理模型 |
+| **思考预算自适应** | 补跑加量取 `max(4096, 当前预算)`，长思考模型按规模翻倍 |
 
-上一版 **v1.8.0** 是管理效率升级：文档上限 1500 → **4000 字**；新增「生成摘要」独立链路（允许改写 + 段号溯源）；条目**批量启停**（单次 ≤100 条、一次原子写盘）。
+上一版 **v1.8.1** 修真机「模型返回空内容」：reasoning 兜底抽取（思考末尾的完整 JSON 数组）+ 双空诊断文案。**v1.8.0** 是管理效率升级：文档上限 4000 字、独立摘要链路、批量启停。
 
-> **升级注意**：`config_version` → `1.8.1`，组件数不变（23），配置结构零变化。
+> **升级注意**：`config_version` → `1.8.2`，组件数不变（23），配置结构零变化。
 > 从 v1.7.0 及更早升级：`[llm] max_input_chars` 默认 1500 → 4000，组件 21 → 23 ⇒ **必须完整重启 MaiBot**。`[llm] enabled` 仍默认 `false`。
 > 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -99,10 +99,10 @@
 **版本要求**：宿主 `1.3.19 ~ 1.4.5`，SDK `2.8.0 ~ 2.23.0`。低于 1.3.19 的宿主没有 custom WebUI 协议 v2，
 三页管理界面不可用；`personality.get_current` 缺失时诊断页的漂移比对降级为「不可用」，其它功能不受影响。
 
-> **从 v1.8.0 升级**：`config_version` 升到 `1.8.1`，组件数不变（23），配置结构零变化，
+> **从 v1.8.0 / v1.8.1 升级**：`config_version` 升到 `1.8.2`，组件数不变（23），配置结构零变化，
 > 世界书数据一行不动。建议完整重启以加载新代码。
 >
-> **从 v1.7.0 升级**：`config_version` 升到 `1.8.1`，`[llm] max_input_chars` 默认 1500 → **4000**
+> **从 v1.7.0 升级**：`config_version` 升到 `1.8.2`，`[llm] max_input_chars` 默认 1500 → **4000**
 > （旧配置显式写了 1500 的保持不变，可手动抬高）。组件数 21 → 23 ⇒ **必须完整重启**。
 > `enabled` 仍默认 false，世界书数据与旧配置一行不动。
 >
@@ -122,7 +122,7 @@
 ```toml
 [plugin]
 enabled = true
-config_version = "1.8.1"
+config_version = "1.8.2"
 debug = false
 
 [identity_image]
@@ -521,7 +521,7 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | 提示「已有一个拆解/摘要任务在跑」 | 同时只允许 1 个 job（**拆解与摘要共享槽位**，防狂点烧 token）。等它完成或点「取消任务」 |
 | 取件报「任务不存在或已过期」 | job 只在内存存 5 分钟，**MaiBot 重启也会丢**。重新提交即可（草稿不落盘是刻意设计） |
 | 拆解/摘要报「模型输出无法解析」 | 已自动补跑 1 次仍失败：换个指令跟随更好的模型；诊断页看 `parse_failures` 计数 |
-| **报「模型没有输出正文（推理模型常见…）」** | v1.8.1 新增的可操作提示：你配的是推理模型（deepseek-r1 / qwq / glm-z1 等），思考耗尽了输出预算。错误里附了本次输出 token 与预算对比。**换成非推理模型**最省事；坚持用推理模型就调大预算。旧版这里误报「模型返回空内容」且白烧一次补跑 |
+| **报「模型没有输出正文（推理模型常见…）」** | 你配的是推理模型（deepseek-r1 / qwq / glm-z1 等）。v1.8.2 起：首跑烧满预算会**自动追加思考预算补跑一次**，仍失败才报这个错（文案含「已追加预算重试仍耗尽」+ token 对比）。**换成非推理模型**最省事——拆解/摘要是搬运任务，不需要思考链 |
 | 拆解草稿全部被丢弃 | 模型没按要求给 `source_excerpt`，或摘录不是原文原句（防扩写强校验）。换模型或把文档写得更「陈述句」一些 |
 | 摘要全部被丢弃 | 模型没给 `source_paragraphs`、段号越界，或摘要与所标段落共享 2-gram < 3（视为编造）。换模型，或把叙事文档按情节分行写 |
 | 批量启停提示「有 N 条未生效」 | 勾选后条目被别处删了：`missing` 不静默吞，刷新列表核对即可。已生效的 N 条不受影响 |
@@ -559,7 +559,8 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | **拆解偷偷落盘 / 绕过审阅** | 草稿仅前端内存，零新增写盘路径；保存复用既有 `lorebook_save` | `test_api_does_not_write_any_file`（`data_dir.rglob` 前后对比） |
 | **关着开关仍烧 token** | `enabled=false` 与超长文档都在**调模型之前**拒绝 | `test_api_disabled_by_default_returns_readable_error`、`test_api_rejects_overlong_document`、`test_llm_assist_defaults_off` |
 | **LLM 输出坏 JSON 直接 500** | 宽松抽取（剥 json 围栏 / 截首 `[` 末 `]` / 兼容 `{"entries":[]}`）+ 最多补跑 1 次；`DraftParseError` 的 except **排在通用分支之前**，否则丢 `reason` 字段 | `test_extract_strips_json_fence`、`test_extract_accepts_wrapped_object`、`test_api_retries_once_on_bad_json`、`test_api_fails_after_two_bad_replies` |
-| **推理模型空回复误判 + 白烧补跑（v1.8.1）** | 宿主对「content 空 + reasoning 非空」返回 success=True；response 空时从 reasoning 兜底抠**最后一个**完整 JSON 数组（raw_decode，思考举例不误取），兜底文本走同一套防扩写/溯源校验；双空**不重试**直接给换模型建议 + token 诊断；补跑叠加思考预算 4096，首跑预算不变 | `test_api_reasoning_only_payload_recovers_drafts`、`test_reasoning_fallback_takes_last_array_not_example`、`test_api_reasoning_fabrication_still_rejected`、`test_api_both_empty_fails_fast_without_retry`、`test_api_retry_adds_thinking_budget` |
+| **推理模型空回复误判 + 白烧补跑（v1.8.1）** | 宿主对「content 空 + reasoning 非空」返回 success=True；response 空时从 reasoning 兜底抠**最后一个**完整 JSON 数组（raw_decode，思考举例不误取），兜底文本走同一套防扩写/溯源校验；补跑叠加思考预算，首跑预算不变 | `test_api_reasoning_only_payload_recovers_drafts`、`test_reasoning_fallback_takes_last_array_not_example`、`test_api_reasoning_fabrication_still_rejected`、`test_api_retry_adds_thinking_budget` |
+| **思考耗尽预算被误杀（v1.8.2）** | 真机 680=680 实证：烧满预算（completion≥max_tokens）是「加量能救」型，追加 max(4096, 当前预算) 补跑一次；真双空（没烧满也没正文）才快速失败；两次耗尽才报错并明示已追加预算 | `test_api_budget_exhausted_retries_with_thinking_budget`、`test_api_exhausted_twice_fails_with_retry_note`、`test_api_both_empty_fails_fast_without_retry`、`test_thinking_budget_adapts_to_current_budget` |
 | **宿主 10s 硬墙掐死慢模型** | 提交 API 只建 job 立即返回，模型在后台任务跑，取件 API 只查内存 ⇒ 两类请求都是毫秒级 | `test_submit_returns_immediately_without_waiting_model`、`test_status_api_never_calls_llm` |
 | **短文档也要求铺满输出** | 条数与 `max_tokens` 按文档长度自适应；摘录上限 160 字 | `test_short_document_gets_small_entry_limit`、`test_short_document_output_budget_is_small` |
 | **后台任务失控烧 token** | 同时只允许 1 个 job；job 表 ≤3 个 + 5 分钟 TTL；关开关/卸载自动取消 | `test_only_one_job_runs_at_a_time`、`test_job_slots_are_bounded`、`test_expired_jobs_are_pruned`、`test_disabling_switch_cancels_running_job`、`test_unload_cancels_running_job` |
@@ -593,17 +594,17 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.8.1，2026-11-15）
+## 交付实测（v1.8.2，2026-11-15）
 
-官方渠道核实（v1.8.0 交付当轮查证，本轮沿用同一基线复测）：
+官方渠道核实（**本轮重新查证**）：
 `api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）；
 `pypi.org/pypi/maibot-plugin-sdk/json` → **2.23.0**。
 
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
 | devkit 门禁 `gate.sh`（唯一入口） | devkit venv SDK 2.22.1 / Python 3.13.14 | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 59 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 拆解/摘要/批量 + 推理兼容） | SDK **2.23.0** 隔离环境 / Python 3.13.14 | **252 passed / 0 failed**（v1.8.0 为 238，新增 14 条推理兼容用例） |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 163 / FAIL 0**（v1.8.0 为 158，新增 5 条推理兼容断言） |
+| 全量 pytest（行为 + 审计 + 拆解/摘要/批量 + 推理兼容） | SDK **2.23.0** 隔离环境 / Python 3.13.14 | **256 passed / 0 failed**（v1.8.1 为 252，新增 4 条耗尽型用例） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 165 / FAIL 0**（v1.8.1 为 163，新增 2 条耗尽型断言） |
 | 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=23`、`caps=5`、`llm_handlers=0`、`instance=yes` |
 
 组件数 **23**（5 Tool + 4 Command + 14 API），capabilities **5 项**

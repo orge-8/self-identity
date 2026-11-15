@@ -112,6 +112,19 @@ class FakeHost:
         #: v1.8.1：推理模型的思考内容（宿主 payload 的 reasoning 字段）。
         #: 默认空；用例置非空 + llm_reply="" 复现「response 空、reasoning 非空」。
         self.llm_reasoning: str = ""
+        #: v1.8.2：llm.generate 桩的 completion_tokens（默认 80；
+        #: 置成首跑预算值可复现「思考烧满预算」的耗尽型场景）。
+        self.llm_completion_tokens: int = 80
+        #: v1.8.2：第 2 次及以后调用的回复覆盖（None=沿用 llm_reply）。
+        #: 耗尽型场景：首跑烧满预算、补跑拿到正文——单回复桩做不到。
+        #: ⚠ 序号用独立计数器 llm_call_seq（场景开始前归零），不能用
+        #: 全会话累计 calls_of 计数——前面场景已调过多次，首跑会被误判成补跑。
+        self.llm_reply_retry: Optional[str] = None
+        #: 第 2 次及以后调用的 reasoning / completion_tokens 覆盖
+        self.llm_reasoning_retry: Optional[str] = None
+        self.llm_completion_tokens_retry: Optional[int] = None
+        #: llm.generate 场景内调用序号（用例在场景开始前归零）
+        self.llm_call_seq: int = 0
         #: 每次 llm.generate 的延迟秒数（试超时分支）
         self.llm_delay: float = 0.0
 
@@ -145,10 +158,20 @@ class FakeHost:
             # SDK 会把整个 dict 原样交给插件 —— 所以这里不能包一层 "result"。
             if self.llm_delay:
                 await asyncio.sleep(self.llm_delay)
+            # v1.8.2：第 2 次及以后调用可用 *_retry 覆盖（耗尽→补跑场景）
+            self.llm_call_seq += 1
+            nth = self.llm_call_seq
+            reply = self.llm_reply_retry if (nth >= 2 and self.llm_reply_retry is not None) else self.llm_reply
+            reasoning = (self.llm_reasoning_retry
+                         if (nth >= 2 and self.llm_reasoning_retry is not None) else self.llm_reasoning)
+            completion = (self.llm_completion_tokens_retry
+                          if (nth >= 2 and self.llm_completion_tokens_retry is not None)
+                          else self.llm_completion_tokens)
             return {
-                "success": True, "response": self.llm_reply, "reasoning": self.llm_reasoning,
+                "success": True, "response": reply, "reasoning": reasoning,
                 "model": "fake-model",
-                "prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200,
+                "prompt_tokens": 120, "completion_tokens": completion,
+                "total_tokens": 120 + completion,
             }
         return {"success": True, "result": None}
 
@@ -582,18 +605,48 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("reasoning 兜底只调 1 次（不白烧补跑）",
           len(host.calls_of("llm.generate")) == calls_before_reasoning + 1,
           f"{calls_before_reasoning} → {len(host.calls_of('llm.generate'))}")
-    # 双空：正文与思考都没有可用内容 → 快速失败 + 可操作文案
-    host.llm_reasoning = "我需要分析文档……（思考耗尽预算，没写正文）"
+    # 真双空（v1.8.2 语义）：没烧满预算也没正文 → 快速失败 + 可操作文案。
+    # completion=80 < 首跑预算 230 ⇒ 真双空（烧满型见下方耗尽用例）。
+    host.llm_reasoning = "我需要分析文档……（没写正文）"
     calls_before_empty = len(host.calls_of("llm.generate"))
     empty_sub = await plugin.api_lorebook_draft(document=doc)
     empty_done = await poll_draft(plugin, empty_sub["job_id"])
-    check("正文与思考皆空快速失败（只调 1 次）",
+    check("真双空快速失败（只调 1 次）",
           empty_done.get("ok") is False and empty_done.get("reason") == "parse_failed"
           and len(host.calls_of("llm.generate")) == calls_before_empty + 1,
           str(empty_done)[:220])
     check("空回复文案可操作（换非推理模型 + token 诊断）",
           "非推理模型" in empty_done.get("error", "") and "80" in empty_done.get("error", ""),
           str(empty_done.get("error"))[:220])
+    # ---- v1.8.2：思考耗尽预算（真机 680=680）→ 加思考预算补跑，不再误杀
+    # 摘要 3 段 → 首跑预算 120+3*70=330；completion 置 330 构造烧满。
+    # ⚠ 双段桩必须在**提交前**配好：worker 提交后立即发首跑，事后改桩会竞态。
+    host.llm_reply = ""
+    host.llm_reasoning = "（长思考，烧满预算没写正文）"
+    host.llm_completion_tokens = 330
+    host.llm_reply_retry = json.dumps([
+        {"title": "身高", "content": "鸣澜身高一米六八。", "keys": ["身高", "多高"], "source_paragraphs": [2]},
+    ], ensure_ascii=False)
+    host.llm_reasoning_retry = ""
+    host.llm_completion_tokens_retry = 80
+    host.llm_call_seq = 0  # 场景内序号归零：首跑=1 用基础桩，补跑=2 用 retry 桩
+    calls_before_exhausted = len(host.calls_of("llm.generate"))
+    exh_sub = await plugin.api_lorebook_summarize(document=summary_doc)
+    exh_done = await poll_draft(plugin, exh_sub["job_id"])
+    exh_calls = host.calls_of("llm.generate")[calls_before_exhausted:]
+    check("思考耗尽预算时加量补跑成功（不再误杀）",
+          exh_done.get("ok") and len(exh_done.get("drafts", [])) == 1
+          and exh_done.get("attempts") == 2, str(exh_done)[:220])
+    check("耗尽型补跑预算 = 首跑 + max(4096, 首跑)",
+          len(exh_calls) == 2 and exh_calls[0].get("max_tokens") == 330
+          and exh_calls[1].get("max_tokens") == 330 + 4096,
+          str([c.get("max_tokens") for c in exh_calls])[:160])
+    host.llm_reply = "[]"
+    host.llm_reasoning = ""
+    host.llm_completion_tokens = 80
+    host.llm_reply_retry = None
+    host.llm_reasoning_retry = None
+    host.llm_completion_tokens_retry = None
     # 反向：response 有正文时绝不用 reasoning（哪怕思考里也有数组）
     host.llm_reply = reasoning_final
     host.llm_reasoning = '[{"title": "思考里的假条目", "content": "x", "keys": ["x"], "source_excerpt": "小镜在便利店上夜班。"}]'

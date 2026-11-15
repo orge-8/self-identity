@@ -1145,8 +1145,13 @@ def test_response_text_still_ignores_reasoning():
     assert draft_si.response_text_from_payload(payload) == '[{"title":"a"}]'
 
 
-def test_thinking_budget_is_positive_constant():
-    assert draft_si.thinking_token_budget() == draft_si.THINKING_TOKEN_BUDGET > 0
+def test_thinking_budget_adapts_to_current_budget():
+    """v1.8.2：加量取 max(4096, 当前预算)——思考量与任务难度正相关，
+    首跑烧满 N 说明思考至少需要 N，固定加 4096 对长思考模型不够。"""
+    assert draft_si.thinking_token_budget() == draft_si.THINKING_TOKEN_BUDGET == 4096
+    assert draft_si.thinking_token_budget(680) == 4096
+    assert draft_si.thinking_token_budget(5000) == 5000
+    assert draft_si.thinking_token_budget(-1) == 4096
     # 首跑预算保持 v1.7.0 自适应上限不变（思考预算只叠加在补跑上）
     assert draft_si.suggest_max_tokens(12) == draft_si.DEFAULT_MAX_TOKENS == 1200
 
@@ -1194,15 +1199,21 @@ def test_api_reasoning_fabrication_still_rejected(tmp_path: Path):
 
 
 def test_api_both_empty_fails_fast_without_retry(tmp_path: Path):
-    """★ 反向：正文与思考皆空 → 只调 1 次（重试只会重复烧思考 token）。"""
-    reply = _reasoning_reply("我需要分析文档……（思考耗尽预算，没写正文）", completion_tokens=400)
+    """★ 反向（v1.8.2 语义）：**真双空**——没烧满预算也没正文 → 只调 1 次。
+
+    加预算对这种模型无意义（它根本没在思考上花 token），快速失败。
+    注意与 test_api_budget_exhausted_retries_with_thinking_budget 的区分：
+    烧满预算（completion >= max_tokens）是耗尽型，要加量补跑。
+    """
+    # completion_tokens=50 远小于首跑预算（DOC 自适应 ≥230）⇒ 真双空
+    reply = _reasoning_reply("我需要分析文档……（没写正文）", completion_tokens=50)
     plugin, llm = _draft_plugin(tmp_path, [reply])
     result = _run_draft(plugin)
     assert result["ok"] is False and result["state"] == "failed"
     assert result["reason"] == "parse_failed"
-    assert len(llm.calls) == 1, "双空必须快速失败，不做无谓补跑"
+    assert len(llm.calls) == 1, "真双空必须快速失败，不做无谓补跑"
     assert "非推理模型" in result["error"]
-    assert "400" in result["error"] and "预算" in result["error"], "附 token 诊断佐证预算耗尽"
+    assert "50" in result["error"] and "预算" in result["error"], "附 token 诊断"
 
 
 def test_api_retry_adds_thinking_budget(tmp_path: Path):
@@ -1227,9 +1238,95 @@ def test_summary_api_reasoning_only_recovers(tmp_path: Path):
 
 
 def test_summary_api_both_empty_fails_fast(tmp_path: Path):
-    reply = _reasoning_reply("思考……没正文", completion_tokens=680)
+    """真双空（completion=50 < 摘要首跑预算 400）→ 快速失败。"""
+    reply = _reasoning_reply("思考……没正文", completion_tokens=50)
     plugin, llm = _draft_plugin(tmp_path, [reply])
     result = _run_summary(plugin)
     assert result["ok"] is False and result["reason"] == "parse_failed"
     assert len(llm.calls) == 1
     assert "非推理模型" in result["error"]
+
+
+# ══════════════════════════════════════════════════════════════ v1.8.2 耗尽型补跑
+#
+# ★ 真机报错复现（v1.8.1 部署后）：「模型没有输出正文……（本次输出 680
+# token，预算 680，疑似思考耗尽预算）」。680=680 证明思考烧满了预算——
+# 这种「加预算就能救」的情况被 v1.8.1 的双空快速失败误杀，思考预算
+# （+4096）永远没机会用上。v1.8.2 区分耗尽型与真双空。
+
+#: 8 段叙事 ⇒ 摘要上限 8 条 ⇒ 首跑预算 120+8×70=680，与真机报错数据吻合。
+#: ⚠ 用例设计教训：最初复用 4 段的 SUMMARY_DOC（预算 400），completion=680
+#: 反而**超过**预算，断言 base==680 直接失败。段数决定预算，必须对齐。
+SUMMARY_DOC_8 = SUMMARY_DOC + "\n" + "\n".join(
+    f"情节补充第{i}段：鸣澜在电台里又度过了一天。" for i in range(1, 5)
+)
+
+
+def test_api_budget_exhausted_retries_with_thinking_budget(tmp_path: Path):
+    """★ 真机场景复现（修复后）：首跑烧满预算 → 加思考预算补跑成功。
+
+    摘要 8 条首跑预算 680，completion_tokens=680 烧满（真机数据）。
+    修复前：直接报「模型没有输出正文」；修复后：补跑预算 680+4096=4776，
+    模型有足够额度写完思考 + 正文。
+    """
+    assert draft_si.suggest_summary_limit(SUMMARY_DOC_8) == 8
+    exhausted = _reasoning_reply("（长思考，烧满预算没写正文）", completion_tokens=680)
+    final = json.dumps([_summary_item()], ensure_ascii=False)
+    recovered = {"success": True, "response": final, "reasoning": "",
+                 "prompt_tokens": 100, "completion_tokens": 300, "total_tokens": 400}
+    plugin, llm = _draft_plugin(tmp_path, [exhausted, recovered])
+    result = _run_summary(plugin, SUMMARY_DOC_8)
+    assert result["ok"] is True and result["state"] == "done"
+    assert len(result["drafts"]) == 1
+    assert result["attempts"] == 2
+    assert len(llm.calls) == 2
+    base = draft_si.suggest_summary_max_tokens(result["max_entries"])
+    assert llm.calls[0]["max_tokens"] == base == 680, "首跑预算保持自适应"
+    assert llm.calls[1]["max_tokens"] == base + 4096, "补跑叠加思考预算"
+
+
+def test_api_exhausted_twice_fails_with_retry_note(tmp_path: Path):
+    """★ 反向：两次都烧满 → 失败，文案明示「已追加预算重试仍耗尽」。
+
+    不能无限加量（最多补跑 1 次的纪律不变）；思考长到 4776 都写不完
+    正文的模型，继续加量只是烧钱，该换模型了。
+
+    ⚠ 用例设计教训：第二次回复的 completion 必须 ≥ 补跑预算 4776 才算
+    「再次耗尽」；只给 680 会因 680<4776 被判成真双空（走另一条文案）。
+    """
+    first = _reasoning_reply("（长思考）", completion_tokens=680)
+    second = _reasoning_reply("（更长的思考）", completion_tokens=4776)
+    plugin, llm = _draft_plugin(tmp_path, [first, second])
+    result = _run_summary(plugin, SUMMARY_DOC_8)
+    assert result["ok"] is False and result["reason"] == "parse_failed"
+    assert len(llm.calls) == 2, "最多补跑 1 次，不能无限加量"
+    assert "已追加预算重试仍耗尽" in result["error"]
+    assert "非推理模型" in result["error"]
+    assert llm.calls[1]["max_tokens"] == 680 + 4096
+
+
+def test_api_exhausted_draft_mode_also_retries(tmp_path: Path):
+    """拆解链路同样享受耗尽型补跑（共享 _draft_generate）。"""
+    # 首跑预算与 api 内部同一函数算出，completion=预算 构造烧满
+    limit = draft_si.suggest_entry_limit(DOC)
+    base = draft_si.suggest_max_tokens(limit)
+    exhausted = _reasoning_reply("（长思考）", completion_tokens=base)
+    final = json.dumps([_item()], ensure_ascii=False)
+    recovered = {"success": True, "response": final, "reasoning": "",
+                 "prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300}
+    plugin, llm = _draft_plugin(tmp_path, [exhausted, recovered])
+    result = _run_draft(plugin)
+    assert result["ok"] is True and result["attempts"] == 2
+    assert llm.calls[0]["max_tokens"] == base
+    assert llm.calls[1]["max_tokens"] == base + draft_si.thinking_token_budget(base)
+
+
+def test_api_exhausted_retry_reasoning_fallback_still_works(tmp_path: Path):
+    """补跑后模型把答案写进思考末尾（response 仍空）→ 兜底链路接力。"""
+    exhausted = _reasoning_reply("（长思考）", completion_tokens=680)
+    final = json.dumps([_summary_item()], ensure_ascii=False)
+    recovered = _reasoning_reply("想完了，答案：\n" + final, completion_tokens=900)
+    plugin, llm = _draft_plugin(tmp_path, [exhausted, recovered])
+    result = _run_summary(plugin, SUMMARY_DOC_8)
+    assert result["ok"] is True and len(result["drafts"]) == 1
+    assert result["attempts"] == 2
