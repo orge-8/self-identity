@@ -28,6 +28,13 @@
             "query": { "type": "string", "max_length": 500 },
             "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
           }
+        },
+        "draft": {
+          "api": "lorebook_draft",
+          "version": "1",
+          "parameters": {
+            "document": { "type": "string", "required": true, "max_length": 1500 }
+          }
         }
       },
       "actions": {

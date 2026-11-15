@@ -84,6 +84,11 @@ class FakeHost:
     v1.4.0：插件零 LLM 依赖，FakeHost 不再提供 llm/message 桩——
     若插件误调这两类能力会落到兜底分支并被「零 LLM 调用」断言抓住。
 
+    v1.6.0：**回复链路仍然零 LLM**，但管理 API `lorebook_draft` 允许调一次。
+    因此这里补 `llm.generate` 桩（默认返回一段合法 JSON），并把断言拆成两段：
+    工具/命令跑完时 `llm.generate` 必须为 0；只有显式调拆解 API 后才允许非 0。
+    `message.*` 依旧无桩 —— 误调会落兜底并被断言抓住。
+
     v1.5.0：新增两个**只读/领取**桩，返回体键名严格按 SDK
     ``_CAPABILITY_RESULT_KEYS``：``webui.claim_upload → "upload"``、
     ``personality.get_current → "result"``。写错键名 SDK 会把整个 dict
@@ -102,6 +107,10 @@ class FakeHost:
             "name": "小镜", "personality": "活泼温柔又敬业",
             "reply_style": "口语短句", "behavior_style": "",
         }
+        #: llm.generate 桩的回复文本（用例可改写成坏 JSON 试补跑）
+        self.llm_reply: str = "[]"
+        #: 每次 llm.generate 的延迟秒数（试超时分支）
+        self.llm_delay: float = 0.0
 
     async def rpc_call(self, method: str, plugin_id: str = "", payload: Optional[dict] = None, **kw: Any) -> Any:
         kw2 = dict(payload or {})
@@ -127,6 +136,16 @@ class FakeHost:
         if capability == "personality.switch":
             # 只读边界：插件不该调它；调了就明确失败，让用例抓住
             return {"success": False, "error": "personality.switch is not allowed in smoke"}
+        if capability == "llm.generate":
+            # 键名按宿主 LLMCompletionResult.to_capability_payload()：
+            # response + 三个 token 字段。llm.generate 不在 _CAPABILITY_RESULT_KEYS 里，
+            # SDK 会把整个 dict 原样交给插件 —— 所以这里不能包一层 "result"。
+            if self.llm_delay:
+                await asyncio.sleep(self.llm_delay)
+            return {
+                "success": True, "response": self.llm_reply, "reasoning": "", "model": "fake-model",
+                "prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200,
+            }
         return {"success": True, "result": None}
 
     def calls_of(self, capability: str) -> List[dict]:
@@ -281,10 +300,11 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.verify_self_claim(claim="我叫雪见")
     check("verify_self_claim 名字冲突", result.get("state") == "冲突", str(result)[:160])
 
-    # ---- 零 LLM / 零消息能力（v1.4.0 起的硬边界）
+    # ---- 回复链路零 LLM / 全程零消息能力（v1.6.0：管理链路才允许调模型）
     check("迁移壳已移除", not hasattr(plugin, "compare_with_self_image"))
     check("卡片命令已移除", not hasattr(plugin, "cmd_persona_card"))
-    check("全程零 llm.generate 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
+    check("回复链路零 llm.generate 调用（工具跑完）", host.calls_of("llm.generate") == [],
+          str(host.calls_of("llm.generate"))[:160])
     check("全程零 message.get_recent 调用", host.calls_of("message.get_recent") == [], str(host.calls_of("message.get_recent"))[:160])
 
     # ---- Command：四条命令（管理员载荷 + stream_id → 拦截级别 2）
@@ -301,6 +321,8 @@ async def run_smoke(module: types.ModuleType) -> None:
     ok, text, level = await plugin.cmd_lorebook_entries(**admin_payload())
     check("/世界书 条目清单", ok and "我是谁" in text and "喜欢的食物" in text and level == 2, text[:220])
     check("send.text 已捕获 4 次", len(host.sent_texts) == 4, f"实际 {len(host.sent_texts)}")
+    check("4 条命令跑完仍零 llm.generate", host.calls_of("llm.generate") == [],
+          str(host.calls_of("llm.generate"))[:160])
 
     # ---- 鉴权 fail-closed：非管理员拿不到任何数据
     ok, text, level = await plugin.cmd_persona_status(stream_id="fake-stream", user_id="99999")
@@ -343,6 +365,83 @@ async def run_smoke(module: types.ModuleType) -> None:
     drift = await plugin.api_diagnostics()
     check("诊断报出人设漂移", len(drift["personality"]["differences"]) >= 2,
           str(drift["personality"])[:200])
+
+    # ---- LLM 辅助拆解（v1.6.0：仅管理链路，默认关）
+    doc = "小镜在便利店上夜班。她喜欢草莓蛋糕。她的口头禅是「要袋子吗」。"
+    off = await plugin.api_lorebook_draft(document=doc)
+    check("拆解默认关闭时拒绝", off.get("ok") is False and "未开启" in off.get("error", ""), str(off)[:160])
+    check("默认关闭时不烧 token", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
+    listed_off = await plugin.api_lorebook_list()
+    check("list 下发 llm_assist 开关（关）", listed_off["llm_assist"]["enabled"] is False,
+          str(listed_off.get("llm_assist"))[:160])
+
+    llm_config = default_config(module, tmp_root)
+    llm_config["llm"] = {"enabled": True}
+    plugin.set_plugin_config(llm_config)
+    await plugin.on_config_update("test", {}, "")
+    listed_on = await plugin.api_lorebook_list()
+    check("list 下发 llm_assist 开关（开）", listed_on["llm_assist"]["enabled"] is True,
+          str(listed_on.get("llm_assist"))[:160])
+    check("开关上限=1500/12", listed_on["llm_assist"]["max_input_chars"] == 1500
+          and listed_on["llm_assist"]["max_entries"] == 12, str(listed_on["llm_assist"])[:160])
+
+    too_long = await plugin.api_lorebook_draft(document="夜" * 1501)
+    check("超长文档在调模型前被拒", too_long.get("ok") is False and host.calls_of("llm.generate") == [],
+          str(too_long)[:160])
+    empty_doc = await plugin.api_lorebook_draft(document="   ")
+    check("空文档被拒", empty_doc.get("ok") is False, str(empty_doc)[:160])
+
+    host.llm_reply = json.dumps([
+        {"title": "夜班", "content": "小镜在便利店上夜班。", "keys": ["夜班", "工作"],
+         "source_excerpt": "小镜在便利店上夜班。"},
+        {"title": "编造的爱好", "content": "小镜会开飞机。", "keys": ["飞机"],
+         "source_excerpt": "小镜持有商用飞行执照。"},
+    ], ensure_ascii=False)
+    drafted = await plugin.api_lorebook_draft(document=doc)
+    check("拆解成功返回草稿", drafted.get("ok") and len(drafted["drafts"]) == 1, str(drafted)[:220])
+    check("编造摘录被丢弃", drafted.get("rejected") == 1, str(drafted.get("rejected")))
+    check("草稿带原文摘录", drafted["drafts"][0]["source_excerpt"] == "小镜在便利店上夜班。",
+          str(drafted["drafts"][0])[:200])
+    check("用量取宿主实测 token", drafted["usage"]["total_tokens"] == 200, str(drafted.get("usage")))
+    check("管理链路才调 llm.generate（1 次）", len(host.calls_of("llm.generate")) == 1,
+          f"实际 {len(host.calls_of('llm.generate'))}")
+    call_args = host.calls_of("llm.generate")[0]
+    check("拆解传 temperature/max_tokens", call_args.get("temperature") == 0.2
+          and call_args.get("max_tokens") == 2000, str(call_args)[:200])
+    check("prompt 用 document 围栏", "<document>" in str(call_args.get("prompt", "")), str(call_args)[:160])
+    check("拆解零新增写盘", not (host.paths.data_dir / "drafts.json").exists()
+          and not list(host.paths.data_dir.glob("*draft*")), str(list(host.paths.data_dir.iterdir()))[:200])
+    check("草稿未落进世界书", not any(e["title"] == "夜班" for e in (await plugin.api_lorebook_list())["entries"]),
+          "拆解 API 不应写 lorebook.json")
+
+    host.llm_reply = "这不是 JSON"
+    twice_bad = await plugin.api_lorebook_draft(document=doc)
+    check("坏 JSON 报错带 reason", twice_bad.get("ok") is False and twice_bad.get("reason") == "parse_failed",
+          str(twice_bad)[:200])
+    check("坏 JSON 只补跑 1 次（共 2 次）", len(host.calls_of("llm.generate")) == 3,
+          f"实际 {len(host.calls_of('llm.generate'))}")
+
+    host.llm_reply = "[]"
+    host.llm_delay = 9.0
+    slow = await plugin.api_lorebook_draft(document=doc)
+    check("超时返回结构化失败", slow.get("ok") is False and slow.get("reason") == "timeout", str(slow)[:200])
+    check("超时文案可操作", "删减" in slow.get("error", "") or "1500" in slow.get("error", ""), str(slow)[:200])
+    host.llm_delay = 0.0
+
+    diag_llm = (await plugin.api_diagnostics())["llm_assist"]
+    check("诊断暴露 llm 作用域", diag_llm["scope"] == "management_only", str(diag_llm)[:200])
+    # calls 只统计**成功拿到回复**的调用：超时与解析失败分别记 timeouts / parse_failures，
+    # 不重复计入 calls（否则成本统计会把失败调用也算成有效用量）。
+    check("诊断累计 calls/失败分项", diag_llm["stats"]["calls"] == 1
+          and diag_llm["stats"]["timeouts"] >= 1 and diag_llm["stats"]["parse_failures"] == 1,
+          str(diag_llm["stats"])[:200])
+    check("诊断累计 token 取实测值", diag_llm["stats"]["total_tokens"] == 200, str(diag_llm["stats"])[:200])
+
+    # 拆完关掉开关，后续段落回到「零 LLM」基线
+    back_off = default_config(module, tmp_root)
+    plugin.set_plugin_config(back_off)
+    await plugin.on_config_update("test", {}, "")
+    llm_calls_before_rest = len(host.calls_of("llm.generate"))
 
     # ---- WebUI API：图库列表 / 改标签 / 上传 / 删除
     gallery = await plugin.api_gallery_list(page=1)
@@ -394,15 +493,19 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.search_self_information(keyword="食物")
     check("配置热重载后世界书仍可用", result.get("success"), str(result)[:120])
 
-    # ---- 组件注册（v1.5.0：5 Tool + 4 Command + 10 API = 19）
+    check("图库/配置段落零新增 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_rest,
+          f"{llm_calls_before_rest} → {len(host.calls_of('llm.generate'))}")
+
+    # ---- 组件注册（v1.6.0：5 Tool + 4 Command + 11 API = 20）
     components = plugin.get_components()
     names = {c.get("name") for c in components}
     expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                       "verify_self_claim"}
     expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     expected_apis = {"lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    check("组件数=19", len(components) == 19, f"实际 {len(components)}：{sorted(names)}")
+                     "lorebook_draft", "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload",
+                     "diagnostics"}
+    check("组件数=20", len(components) == 20, f"实际 {len(components)}：{sorted(names)}")
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
     # 同名会互相覆盖 ⇒ 组件名必须跨类型全局唯一。
     check("组件名全局唯一（宿主 handler 映射不覆盖）", len(names) == len(components),

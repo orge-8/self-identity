@@ -615,7 +615,7 @@ def test_decorator_pairing_static():
     # 新增 lorebook_entries 命令与 10 个 WebUI API。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 10
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 11
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
@@ -623,6 +623,7 @@ def test_decorator_pairing_static():
     assert {p[1] for p in commands} == {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     assert {p[1] for p in apis} == {
         "lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
+        "lorebook_draft",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
     for _deco, comp_name, fn_name in pairs:
@@ -658,8 +659,9 @@ def test_component_registry_counts():
                      "persona_status", "persona_refresh", "persona_gallery", "lorebook_entries",
                      "lorebook_list",
                      "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
+                     "lorebook_draft",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 19  # 5 Tool + 4 Command + 10 API
+    assert len(components) == 20  # 5 Tool + 4 Command + 11 API（v1.6.0 增 lorebook_draft）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 世界书页因此被路由到命令函数。唯一性另见
@@ -1063,17 +1065,62 @@ def test_plugin_gallery_tag_flow(tmp_path: Path):
         asyncio.run(plugin.on_unload())
 
 
-def test_plugin_has_no_llm_or_message_capability():
-    """v1.4.0：零 LLM 依赖——manifest 不得再声明 llm.* / message.*，源码不得调用。"""
+def test_llm_capability_is_management_only():
+    """v1.6.0：LLM 只服务管理 WebUI，回复链路（Tool/Command）零 LLM。
+
+    取代 v1.4.0 的 ``test_plugin_has_no_llm_or_message_capability``——
+    那条断言禁止一切 llm.*，与「WebUI 新建条目用 LLM 辅助」直接冲突。
+    这里**显式改写纪律**而不是偷偷加能力：
+    - manifest 允许且只允许 ``llm.generate`` 这一项 LLM 能力；
+    - ``message.*`` 仍然全面禁止；
+    - Tool / Command 函数体内不得出现 ``ctx.llm``（AST 判定，非文本匹配）；
+    - VLM 模块 compare_si.py 不得复活。
+    """
+    import ast
     import json
-    import re
 
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest["capabilities"])
-    assert not [c for c in caps if c.startswith(("llm.", "message."))], f"仍声明 LLM/消息能力：{caps}"
+    assert not [c for c in caps if c.startswith("message.")], f"仍声明消息能力：{caps}"
+    llm_caps = {c for c in caps if c.startswith("llm.")}
+    assert llm_caps == {"llm.generate"}, f"LLM 能力面只应有 generate：{llm_caps}"
+
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
-    assert not re.search(r"self\.ctx\.(llm|message)\.", source), "源码仍在调用 llm/message 能力"
+    assert "self.ctx.message." not in source, "源码仍在调用 message 能力"
     assert not (PLUGIN_DIR / "compare_si.py").exists(), "VLM 模块应已删除"
+
+    tree = ast.parse(source)
+    reply_components: List[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        kinds = {
+            deco.func.id
+            for deco in node.decorator_list
+            if isinstance(deco, ast.Call) and isinstance(deco.func, ast.Name)
+        }
+        if not (kinds & {"Tool", "Command"}):
+            continue
+        for inner in ast.walk(node):
+            if (
+                isinstance(inner, ast.Attribute)
+                and isinstance(inner.value, ast.Attribute)
+                and inner.value.attr == "llm"
+            ):
+                reply_components.append(f"{node.name}:{inner.lineno}")
+    assert not reply_components, f"回复链路组件调用了 LLM：{reply_components}"
+
+
+def test_llm_assist_defaults_off():
+    """v1.6.0：默认关闭——老用户升级后行为与 v1.5.0 完全一致。"""
+    plugin = MODULE.create_plugin()
+    assert plugin.config.llm.enabled is False, "LLM 辅助必须默认关闭"
+    assert plugin.config.llm.max_input_chars == MODULE.draft_si.MAX_DOCUMENT_CHARS == 1500
+    assert plugin.config.llm.max_entries == MODULE.draft_si.MAX_DRAFT_ENTRIES == 12
+    assert plugin.config.llm.task_name == "utils"
+    assert plugin.config.llm.model_name == ""
+    # 自我了断必须早于宿主 WebUI 路由的 10s 硬超时
+    assert MODULE.LLM_DRAFT_TIMEOUT_MS < 10000
 
 
 # ══════════════════════════════════════════════════════════════ v1.5.0：世界书纯模块

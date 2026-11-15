@@ -22,8 +22,9 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from pydantic import field_validator
 
 if __package__:  # 包式加载（Runner 真机）
-    from . import fetch_si, gallery_si, identity_si, imageio_si, lorebook_si
+    from . import draft_si, fetch_si, gallery_si, identity_si, imageio_si, lorebook_si
 else:  # 平铺兜底（脚本直跑/本地测试）
+    import draft_si
     import fetch_si
     import gallery_si
     import identity_si
@@ -34,7 +35,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.5.0"
+SUPPORTED_CONFIG_VERSION = "1.6.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -55,6 +56,19 @@ WEBUI_THUMB_DATA_URL_LIMIT = 24000
 
 #: WebUI 单页最多返回几张图（返回体总量上限 512 KiB，必须自己先收敛）
 WEBUI_GALLERY_PAGE_SIZE = 12
+
+#: LLM 辅助拆解的自我了断时限（毫秒）。
+#: ⚠ 为什么是 8500 而不是更大：宿主 WebUI 路由
+#: ``src/webui/routers/plugin/webui_extensions.py::_invoke`` 把超时**写死**成
+#: ``invoke_api(..., timeout_ms=10000)`` + 外层 ``wait_for(timeout=11)``，
+#: 插件在 @API 里声明 timeout_ms **完全无效**（那只作用于 planner 直调组件）。
+#: 比宿主早 1.5s 返回结构化失败，用户看到的是「请删减文档」而不是 504 恐吓文案。
+#: ⚠ 诚实边界：宿主超时不取消 runner 里的 handler（runner_main._handle_invoke
+#: 无 wait_for），所以自我了断**并不能真正省下 token**，只是让失败可读。
+LLM_DRAFT_TIMEOUT_MS = 8500
+
+#: 拆解失败最多补跑几次（Q7：宽松抽取 + 最多补跑 1 次）
+LLM_DRAFT_MAX_RETRY = 1
 
 logger = logging.getLogger(f"plugin.{PLUGIN_ID}")
 
@@ -210,6 +224,57 @@ class LorebookSectionConfig(PluginConfigBase):
     )
 
 
+class LLMSectionConfig(PluginConfigBase):
+    """LLM 辅助拆解（v1.6.0，**默认关闭**，只作用于管理 WebUI）。
+
+    ⚠ 能力面边界（Q9/Q11 决策，宿主 1.4.5 源码核实）：
+    - **回复链路零 LLM**：5 个 Tool 与 4 个 Command 的代码路径里不得出现
+      ``ctx.llm``，由 ``test_llm_capability_is_management_only`` 做 AST 断言；
+    - ``llm.generate`` 能力**无条件声明**在 manifest 里——因为
+      ``test_manifest_capabilities_match_literal_ctx_calls`` 要求
+      「声明 == 用到」，而 manifest 是静态 JSON，无法按配置动态增减。
+      所以 enabled=False 时**能力仍声明、但代码不调用**，UI 也不渲染入口。
+
+    ⚠ 为什么默认关：v1.4.0 砍掉 VLM、v1.5.0 的卖点之一是「零 LLM 依赖」。
+    新增一条会烧 token 的路径不该默认打开，老用户升级后行为完全不变。
+    """
+
+    __ui_label__ = "LLM 辅助"
+    __ui_icon__ = "sparkles"
+    __ui_order__ = 7
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "在世界书页开启「LLM 辅助拆解」：粘贴设定文档 → 拆成多条草稿 → 逐条过审后保存。"
+            "默认关闭；关闭时回复行为与 v1.5.0 完全一致，且 WebUI 不显示该入口"
+        ),
+    )
+    model_name: str = Field(
+        default="",
+        description="指定模型名（留空 = 跟随宿主 task_name 对应的模型）。建议填快模型，10 秒内要出结果",
+    )
+    task_name: str = Field(
+        default="utils",
+        description="宿主任务名（model_name 留空时按此路由；宿主默认任务为 utils）",
+    )
+    max_input_chars: int = Field(
+        default=draft_si.MAX_DOCUMENT_CHARS,
+        ge=200,
+        le=draft_si.MAX_DOCUMENT_CHARS,
+        description=(
+            "单次拆解的文档字数上限。⚠ 上限被宿主锁死：WebUI 路由硬编码 10 秒超时，"
+            "插件无法调大。超过 1500 字请分段拆解，不要试图调高此项"
+        ),
+    )
+    max_entries: int = Field(
+        default=draft_si.MAX_DRAFT_ENTRIES,
+        ge=1,
+        le=draft_si.MAX_DRAFT_ENTRIES,
+        description="单次最多产出几条草稿（软上限，超出截断并提示）",
+    )
+
+
 class ProfileSectionConfig(PluginConfigBase):
     """身份档案（v1.5.0：作为世界书的**常驻条目**来源，不再渲染人设卡片）。
 
@@ -299,6 +364,7 @@ class SelfIdentityConfig(PluginConfigBase):
     general: GeneralSectionConfig = Field(default_factory=GeneralSectionConfig)
     admin: AdminSectionConfig = Field(default_factory=AdminSectionConfig)
     lorebook: LorebookSectionConfig = Field(default_factory=LorebookSectionConfig)
+    llm: LLMSectionConfig = Field(default_factory=LLMSectionConfig)
 
 
 
@@ -332,6 +398,16 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._legacy_fingerprint: str = ""
         self._legacy_warned: bool = False
         self._book_lock = asyncio.Lock()
+        # ── LLM 辅助拆解统计（v1.6.0，仅内存，不落盘）
+        self._llm_draft_stats: Dict[str, int] = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "timeouts": 0,
+            "parse_failures": 0,
+            "errors": 0,
+        }
 
     # ---------------------------------------------------------- 配置注入防御
 
@@ -1501,10 +1577,160 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 "token_budget": int(self.config.search.token_budget or 0),
                 "path": str(self._lorebook_path()),
                 "error": self._book_error,
+                # v1.6.0：随列表一并下发 LLM 辅助开关，前端据此决定是否渲染拆解区。
+                # 不另开一个 query —— 宿主 WebUI 每插件并发上限只有 2。
+                "llm_assist": {
+                    "enabled": bool(getattr(self.config.llm, "enabled", False)),
+                    "model_name": str(getattr(self.config.llm, "model_name", "") or ""),
+                    "task_name": str(getattr(self.config.llm, "task_name", "") or "utils"),
+                    "max_input_chars": int(
+                        getattr(self.config.llm, "max_input_chars", draft_si.MAX_DOCUMENT_CHARS) or 0
+                    ),
+                    "max_entries": int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0),
+                },
             }
         except Exception as exc:  # noqa: BLE001
             self._log("error", "api_lorebook_list 异常：%s: %s", type(exc).__name__, exc)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("lorebook_draft", description="LLM 辅助把设定文档拆成世界书草稿（只填表单，不落盘）", version="1")
+    async def api_lorebook_draft(self, document: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """把设定文档拆成多条草稿返回前端，**不写任何文件**。
+
+        这是全插件**唯一**允许调用 ``ctx.llm`` 的地方（Q9 链路切分）：
+        5 个 Tool 与 4 个 Command 的代码路径零 LLM，回复行为与 v1.5.0 一致。
+
+        流程：开关 → 长度 → LLM（8.5s 自我了断）→ 宽松抽取（失败补跑 1 次）
+        → 防扩写校验（source_excerpt 必须是原文子串）→ 返回草稿 + 真实 token 用量。
+
+        草稿只存在前端内存里，刷新即丢；保存仍走 ``lorebook_save``，
+        **零新增写盘路径**。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        if not bool(getattr(self.config.llm, "enabled", False)):
+            return {"ok": False, "error": "LLM 辅助未开启：请在配置页「LLM 辅助」里打开 enabled"}
+        text = str(document or "").strip()
+        if not text:
+            return {"ok": False, "error": "请粘贴设定文档"}
+        limit_chars = int(getattr(self.config.llm, "max_input_chars", draft_si.MAX_DOCUMENT_CHARS) or 0)
+        limit_chars = max(200, min(limit_chars, draft_si.MAX_DOCUMENT_CHARS))
+        if len(text) > limit_chars:
+            return {
+                "ok": False,
+                "error": (
+                    f"文档 {len(text)} 字，超过上限 {limit_chars} 字。"
+                    "宿主 WebUI 调用有 10 秒硬超时（插件无法调大），请分段拆解"
+                ),
+                "limit": limit_chars,
+            }
+        max_entries = int(getattr(self.config.llm, "max_entries", draft_si.MAX_DRAFT_ENTRIES) or 0)
+        max_entries = max(1, min(max_entries, draft_si.MAX_DRAFT_ENTRIES))
+        try:
+            payload, usage, attempts = await self._draft_generate(text, max_entries)
+        except asyncio.TimeoutError:
+            self._llm_draft_stats["timeouts"] += 1
+            return {
+                "ok": False,
+                "error": (
+                    f"模型 {LLM_DRAFT_TIMEOUT_MS / 1000:g} 秒内没返回。"
+                    "请把文档删减到 800 字以内重试，或在配置页换更快的模型"
+                ),
+                "reason": "timeout",
+            }
+        except draft_si.DraftParseError as exc:
+            # ⚠ 必须排在通用 except 之前：DraftParseError 是 ValueError 子类，
+            # 被通用分支吞掉就丢了 reason，前端无法区分「格式坏」与「模型挂」。
+            self._llm_draft_stats["parse_failures"] += 1
+            return {
+                "ok": False,
+                "error": f"模型输出无法解析（已尝试 {LLM_DRAFT_MAX_RETRY + 1} 次）：{exc}",
+                "reason": "parse_failed",
+            }
+        except Exception as exc:  # noqa: BLE001 - 管理 API 必须转可读错误
+            self._log("error", "api_lorebook_draft 异常：%s: %s", type(exc).__name__, exc)
+            self._llm_draft_stats["errors"] += 1
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        items = draft_si.extract_json_array(payload)
+        result = draft_si.validate_drafts(items, text, max_entries)
+        self._llm_draft_stats["calls"] += attempts
+        self._llm_draft_stats["prompt_tokens"] += usage.get("prompt_tokens", 0)
+        self._llm_draft_stats["completion_tokens"] += usage.get("completion_tokens", 0)
+        self._llm_draft_stats["total_tokens"] += usage.get("total_tokens", 0)
+        payload_out = result.to_payload()
+        payload_out.update(
+            {
+                "ok": True,
+                "usage": usage,
+                "attempts": attempts,
+                "notice": draft_si.describe_rejection(result),
+                "limit": limit_chars,
+                "max_entries": max_entries,
+            }
+        )
+        if not result.drafts:
+            payload_out["error"] = "没有可用草稿：模型产出的内容都对不上原文，请检查文档或换模型"
+        return payload_out
+
+    async def _draft_generate(
+        self, document: str, max_entries: int
+    ) -> Tuple[str, Dict[str, int], int]:
+        """调 LLM 并做宽松抽取；解析失败最多补跑 1 次。返回 (文本, token 用量, 尝试次数)。
+
+        ⚠ 本方法是 ``api_lorebook_draft`` 的私有辅助，**不注册为组件**——
+        全插件只有那一处 ``ctx.llm`` 调用点，便于 AST 审计。
+        """
+        prompts = [
+            draft_si.build_prompt(document, max_entries),
+            draft_si.build_retry_prompt(document, max_entries),
+        ]
+        model_name = str(getattr(self.config.llm, "model_name", "") or "").strip()
+        task_name = str(getattr(self.config.llm, "task_name", "") or "utils").strip() or "utils"
+        last_error: Optional[Exception] = None
+        usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        # 总时限覆盖「首跑 + 补跑」：不能因为补跑把 10s 硬墙撞穿
+        deadline = time.monotonic() + LLM_DRAFT_TIMEOUT_MS / 1000.0
+        for attempt, prompt in enumerate(prompts[: LLM_DRAFT_MAX_RETRY + 1], start=1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                # 预算耗尽（首跑吃掉了几乎全部时间）：这是超时，不是「模型没返回」。
+                # 早先版本在这里 break 后落到通用 RuntimeError，用户看到的文案
+                # 会误导他去查模型配置，而真正该做的是删减文档。
+                raise asyncio.TimeoutError()
+            try:
+                raw = await asyncio.wait_for(
+                    self.ctx.llm.generate(
+                        prompt,
+                        model_name=model_name,
+                        task_name=task_name,
+                        temperature=draft_si.DEFAULT_TEMPERATURE,
+                        max_tokens=draft_si.DEFAULT_MAX_TOKENS,
+                    ),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 交给上层转可读错误
+                raise exc
+            usage = draft_si.usage_from_payload(raw)
+            for key in usage_total:
+                usage_total[key] += usage.get(key, 0)
+            if isinstance(raw, Mapping) and raw.get("success") is False:
+                last_error = RuntimeError(str(raw.get("error") or "模型调用失败"))
+                continue
+            text = draft_si.response_text_from_payload(raw)
+            try:
+                draft_si.extract_json_array(text)
+            except draft_si.DraftParseError as exc:
+                last_error = exc
+                continue
+            return text, usage_total, attempt
+        if isinstance(last_error, draft_si.DraftParseError):
+            raise last_error
+        raise last_error or RuntimeError("模型没有返回可用内容")
 
     @API("lorebook_save", description="新建或更新世界书条目", version="1")
     async def api_lorebook_save(self, entry: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, Any]:
@@ -1830,6 +2056,17 @@ class SelfIdentityPlugin(MaiBotPlugin):
             "self_character": self._self_character(),
             "mode": "tool_lookup",
             "mode_note": "零 hook：条目不自动注入，靠 planner 调 search_self_information 进上下文",
+            "llm_assist": {
+                "enabled": bool(getattr(self.config.llm, "enabled", False)),
+                "model_name": str(getattr(self.config.llm, "model_name", "") or ""),
+                "task_name": str(getattr(self.config.llm, "task_name", "") or "utils"),
+                "max_input_chars": int(getattr(self.config.llm, "max_input_chars", 0) or 0),
+                "max_entries": int(getattr(self.config.llm, "max_entries", 0) or 0),
+                "timeout_ms": LLM_DRAFT_TIMEOUT_MS,
+                "scope": "management_only",
+                "scope_note": "只有管理 WebUI 的拆解 API 会调模型；Tool/Command 回复链路零 LLM",
+                "stats": dict(self._llm_draft_stats),
+            },
             "personality": drift,
         }
 

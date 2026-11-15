@@ -97,6 +97,23 @@
     background: var(--si-bg); border: 1px solid var(--si-border);
     border-radius: calc(var(--si-radius) - 4px); padding: 12px; max-height: 340px; overflow: auto; }
   .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 12px; font-size: 12.5px; color: var(--si-muted); }
+  /* ── LLM 辅助拆解（v1.6.0）：默认整块隐藏，配置开启后才显示 */
+  .si-draft { display: none; }
+  .si-draft.active { display: block; }
+  .si-badge-unverified { border-color: var(--si-warn); color: var(--si-warn); background: rgba(196,138,20,.10); font-weight: 650; }
+  .si-badge-done { border-color: var(--si-accent); color: var(--si-accent); }
+  .si-draft-card { border: 1px solid var(--si-border); border-left: 3px solid var(--si-warn);
+    border-radius: calc(var(--si-radius) - 2px); padding: 12px 14px; margin-bottom: 10px; background: var(--si-bg); }
+  .si-draft-card.done { border-left-color: var(--si-accent); opacity: .6; }
+  .si-draft-card.dropped { display: none; }
+  .si-draft-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 8px; }
+  .si-draft-col-label { font-size: 11px; color: var(--si-muted); margin-bottom: 4px; font-weight: 600; }
+  .si-draft-text { font-size: 12.5px; white-space: pre-wrap; line-height: 1.6;
+    background: var(--si-surface); border: 1px solid var(--si-border);
+    border-radius: calc(var(--si-radius) - 4px); padding: 8px 10px; max-height: 9em; overflow: auto; }
+  .si-draft-src { font-family: var(--si-font-mono); font-size: 11.5px; color: var(--si-muted); }
+  .si-counter { font-size: 11.5px; color: var(--si-muted); font-family: var(--si-font-mono); }
+  .si-counter.over { color: var(--si-danger); font-weight: 650; }
 </style>
 
 <div class="maibot-page si-root">
@@ -132,6 +149,34 @@
     <div class="si-kpi"><div class="si-kpi-label">分组</div><div class="si-kpi-value" id="si-k-groups">—</div>
       <div class="si-kpi-sub" id="si-k-path">—</div></div>
   </div>
+
+  <section class="si-card si-draft" id="si-draft">
+    <div class="si-card-header">
+      <h2 class="si-card-title">LLM 辅助拆解</h2>
+      <div class="si-nav">
+        <span class="si-badge" id="si-draft-model">—</span>
+        <span class="si-badge si-badge-unverified">草稿需逐条过审</span>
+      </div>
+    </div>
+    <div class="si-note" style="margin-bottom:12px">
+      粘贴一段设定文档，模型会把它拆成多条草稿。<strong>只搬运、不扩写</strong>：每条都附原文摘录，
+      对不上原文的会被自动丢弃。<strong>草稿只存在本页面内存里，刷新即丢失</strong>；
+      必须点「编辑这条」核对后保存，才会写入世界书。
+      文档上限 <span id="si-draft-limit">1500</span> 字（宿主 WebUI 调用有 10 秒硬超时，无法调大），长文档请分段拆解。
+    </div>
+    <div class="si-field">
+      <label class="si-label" for="si-draft-input">设定文档</label>
+      <textarea class="si-textarea" id="si-draft-input" maxlength="1500"
+        placeholder="粘贴人设文档原文，例如：小镜是港镇的看板娘，浅蓝长发……"></textarea>
+    </div>
+    <div class="si-toolbar">
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-run">拆解</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-draft-clear">清空草稿</button>
+      <span class="si-counter" id="si-draft-count">0 / 1500</span>
+      <span class="si-badge" id="si-draft-usage">—</span>
+    </div>
+    <div id="si-draft-list"></div>
+  </section>
 
   <section class="si-card si-editor" id="si-editor">
     <div class="si-card-header">
@@ -207,7 +252,7 @@
 
 <script>
 (function () {
-  var state = { page: 1, totalPages: 1, editing: null, groups: [] };
+  var state = { page: 1, totalPages: 1, editing: null, groups: [], drafts: [], draftSource: '', draftSeq: 0 };
   var $ = function (id) { return document.getElementById(id); };
 
   function fail(message) {
@@ -241,6 +286,7 @@
     text($('si-k-path'), data.path || '');
     text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
     if (data.error) fail(data.error);
+    applyDraftConfig(data.llm_assist);
 
     var select = $('si-group');
     var current = select.value;
@@ -347,7 +393,11 @@
     $('si-editor').classList.add('active');
     $('si-f-title').focus();
   }
-  function closeEditor() { $('si-editor').classList.remove('active'); state.editing = null; }
+  function closeEditor() {
+    $('si-editor').classList.remove('active');
+    state.editing = null;
+    state.draftSeq = 0;
+  }
   function updateTokens() {
     text($('si-f-tokens'), '约 ' + estimateTokens($('si-f-title').value + $('si-f-content').value) + ' token');
   }
@@ -371,6 +421,7 @@
     return window.maibot.action('save', { entry: payload }).then(function (data) {
       if (!data || !data.ok) { fail((data && data.error) || '保存失败'); return; }
       closeEditor();
+      markDraftDone();
       return load();
     }).catch(function (error) { fail(error.message || error); })
       .then(function () { $('si-save').disabled = false; });
@@ -406,7 +457,169 @@
       .then(function () { $('si-pv-run').disabled = false; });
   }
 
-  $('si-new').addEventListener('click', function () { openEditor(null); });
+  // ══════════════════════════════════════════════ LLM 辅助拆解（v1.6.0）
+  // 草稿只活在 state.drafts（页面内存），刷新即丢；保存仍走既有 save 绑定，
+  // 零新增写盘路径。水印「未经核实」只是 UI 提示，不落盘（make_entry 无此字段）。
+
+  function applyDraftConfig(config) {
+    // [llm].enabled=false 时整块不渲染（能力仍声明，但 UI 无入口）
+    var info = config || {};
+    if (!info.enabled) {
+      $('si-draft').classList.remove('active');
+      return;
+    }
+    $('si-draft').classList.add('active');
+    var limit = Math.min(Number(info.max_input_chars) || 1500, 1500);
+    $('si-draft-input').setAttribute('maxlength', String(limit));
+    text($('si-draft-limit'), limit);
+    text($('si-draft-model'), info.model_name || ('任务：' + (info.task_name || 'utils')));
+    updateDraftCount();
+    if (!state.drafts.length) renderDrafts();
+  }
+
+  function draftLimit() {
+    return Number($('si-draft-input').getAttribute('maxlength')) || 1500;
+  }
+
+  function updateDraftCount() {
+    var used = $('si-draft-input').value.length;
+    var limit = draftLimit();
+    var node = $('si-draft-count');
+    text(node, used + ' / ' + limit);
+    if (used > limit) { node.classList.add('over'); } else { node.classList.remove('over'); }
+    $('si-draft-run').disabled = used === 0 || used > limit;
+  }
+
+  function renderDrafts() {
+    var box = $('si-draft-list');
+    box.textContent = '';
+    if (!state.drafts.length) {
+      var empty = document.createElement('div');
+      empty.className = 'si-empty';
+      empty.textContent = '还没有草稿。粘贴文档后点「拆解」。';
+      box.appendChild(empty);
+      return;
+    }
+    state.drafts.forEach(function (draft) {
+      var card = document.createElement('div');
+      card.className = 'si-draft-card' + (draft.done ? ' done' : '') + (draft.dropped ? ' dropped' : '');
+
+      var head = document.createElement('div');
+      head.className = 'si-entry-head';
+      var title = document.createElement('span');
+      title.className = 'si-entry-title';
+      title.textContent = draft.title || '未命名';
+      head.appendChild(title);
+      var mark = document.createElement('span');
+      mark.className = 'si-badge ' + (draft.done ? 'si-badge-done' : 'si-badge-unverified');
+      mark.textContent = draft.done ? '已保存' : '⚠ 未经核实';
+      head.appendChild(mark);
+
+      var actions = document.createElement('div');
+      actions.className = 'si-entry-actions';
+      var edit = document.createElement('button');
+      edit.type = 'button'; edit.className = 'si-btn si-btn-sm si-btn-primary';
+      edit.textContent = draft.done ? '再看一次' : '编辑这条';
+      edit.addEventListener('click', function () { openDraft(draft); });
+      var drop = document.createElement('button');
+      drop.type = 'button'; drop.className = 'si-btn si-btn-sm si-btn-danger'; drop.textContent = '丢弃';
+      drop.addEventListener('click', function () { draft.dropped = true; renderDrafts(); });
+      actions.appendChild(edit); actions.appendChild(drop);
+      head.appendChild(actions);
+      card.appendChild(head);
+
+      // 原文 ↔ 条目并排：让管理员一眼看出模型有没有加料
+      var cols = document.createElement('div');
+      cols.className = 'si-draft-cols';
+      var left = document.createElement('div');
+      var leftLabel = document.createElement('div');
+      leftLabel.className = 'si-draft-col-label'; leftLabel.textContent = '拆解结果（将写入条目）';
+      var leftBody = document.createElement('div');
+      leftBody.className = 'si-draft-text';
+      leftBody.textContent = draft.content || '（无正文）';
+      left.appendChild(leftLabel); left.appendChild(leftBody);
+      var leftMeta = document.createElement('div');
+      leftMeta.className = 'si-entry-meta';
+      leftMeta.textContent = '关键词：' + ((draft.keys || []).join('、') || '无（保存前请补，否则永不命中）');
+      left.appendChild(leftMeta);
+
+      var right = document.createElement('div');
+      var rightLabel = document.createElement('div');
+      rightLabel.className = 'si-draft-col-label'; rightLabel.textContent = '原文依据（逐字摘自你的文档）';
+      var rightBody = document.createElement('div');
+      rightBody.className = 'si-draft-text si-draft-src';
+      rightBody.textContent = draft.source_excerpt || '（无）';
+      right.appendChild(rightLabel); right.appendChild(rightBody);
+
+      cols.appendChild(left); cols.appendChild(right);
+      card.appendChild(cols);
+      box.appendChild(card);
+    });
+  }
+
+  function openDraft(draft) {
+    // 复用现有单条编辑器：id 为空 = 新建态，保存后由 lorebook_save 分配 id
+    state.editing = null;
+    state.draftSeq = draft.seq;
+    openEditor({
+      id: '', title: draft.title, content: draft.content, keys: draft.keys,
+      group: '', secondary_keys: [], secondary_logic: 'and',
+      priority: 100, order: 100, scan_depth: 0, constant: false, enabled: true
+    });
+    state.editing = null;  // openEditor 会按 entry.id 设 editing，空 id 必须保持新建态
+    text($('si-editor-title'), '核对草稿后保存');
+  }
+
+  function markDraftDone() {
+    if (!state.draftSeq) return;
+    state.drafts.forEach(function (draft) {
+      if (draft.seq === state.draftSeq) draft.done = true;
+    });
+    state.draftSeq = 0;
+    renderDrafts();
+  }
+
+  function runDraft() {
+    var documentText = $('si-draft-input').value.trim();
+    if (!documentText) { fail('请先粘贴设定文档'); return; }
+    if (documentText.length > draftLimit()) {
+      fail('文档超过 ' + draftLimit() + ' 字上限，请分段拆解'); return;
+    }
+    clearFail();
+    $('si-draft-run').disabled = true;
+    text($('si-draft-usage'), '拆解中…（最多 8.5 秒）');
+    return window.maibot.query('draft', { document: documentText }).then(function (data) {
+      if (!data || !data.ok) {
+        fail((data && data.error) || '拆解失败');
+        text($('si-draft-usage'), '—');
+        return;
+      }
+      state.draftSource = documentText;
+      state.drafts = (data.drafts || []).map(function (item, index) {
+        return {
+          seq: index + 1, title: item.title || '', content: item.content || '',
+          keys: item.keys || [], source_excerpt: item.source_excerpt || '',
+          done: false, dropped: false
+        };
+      });
+      renderDrafts();
+      var usage = data.usage || {};
+      text($('si-draft-usage'), '本次 ' + (usage.total_tokens || 0) + ' token（入 '
+        + (usage.prompt_tokens || 0) + ' / 出 ' + (usage.completion_tokens || 0) + '）');
+      if (data.notice) fail('已丢弃部分产出：' + data.notice);
+    }).catch(function (error) {
+      fail(error.message || error);
+      text($('si-draft-usage'), '—');
+    }).then(function () { updateDraftCount(); });
+  }
+
+  $('si-draft-run').addEventListener('click', runDraft);
+  $('si-draft-clear').addEventListener('click', function () {
+    state.drafts = []; state.draftSeq = 0; renderDrafts(); text($('si-draft-usage'), '—');
+  });
+  $('si-draft-input').addEventListener('input', updateDraftCount);
+
+  $('si-new').addEventListener('click', function () { state.draftSeq = 0; openEditor(null); });
   $('si-cancel').addEventListener('click', closeEditor);
   $('si-save').addEventListener('click', doSave);
   $('si-reload').addEventListener('click', load);

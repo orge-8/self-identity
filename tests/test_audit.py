@@ -365,6 +365,24 @@ def test_readme_referenced_files_exist():
     assert (PLUGIN_DIR / "run_gates.py").exists() is False
 
 
+def test_readme_referenced_test_names_exist():
+    """★ README 里点名的复现用例必须真实存在（防「防护点表指向空气」）。
+
+    防护点表的价值全在「这条结论有哪个用例钉着」。用例改名/删除后表格不跟着改，
+    读者按名字去搜会一无所获，等于防护声明失去证据 —— 比没有表格更糟。
+    v1.6.0 新增本用例时，就抓出了 6 个手写臆造的名字。
+    """
+    readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
+    known = set()
+    for path in sorted((PLUGIN_DIR / "tests").glob("test_*.py")):
+        known.update(re.findall(r"^(?:async\s+)?def\s+(test_\w+)", path.read_text(encoding="utf-8"), re.M))
+    assert known, "没扫到任何用例名，用例本身失效"
+    referenced = set(re.findall(r"`(test_\w+)`", readme))
+    assert referenced, "README 未点名任何复现用例"
+    missing = sorted(referenced - known)
+    assert not missing, f"README 引用了不存在的用例：{missing}"
+
+
 def test_no_hardcoded_credentials_or_absolute_paths():
     """发布文件里不得出现凭据、绝对路径、个人 QQ 号。"""
     secret_re = re.compile(r"(sk-[A-Za-z0-9]{16,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[\"'][^\"']{8,}[\"'])", re.I)
@@ -424,7 +442,10 @@ def test_manifest_capabilities_match_literal_ctx_calls():
     """能力声明与源码里的字面量 ctx 调用必须一致（防真机 E_CAPABILITY_DENIED）。
 
     v1.5.0：新增 ``webui.claim_upload``（图库上传）与 ``personality.get_current``
-    （**只读**漂移检测）。LLM / message 能力仍必须为零（v1.4.0 移除 VLM）。
+    （**只读**漂移检测）。
+    v1.6.0：新增 ``llm.generate``——**仅**管理 WebUI 的拆解 API 使用。
+    ``message.*`` 仍必须为零。LLM 的链路边界由
+    ``test_llm_capability_is_management_only`` 用 AST 强制。
     """
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
@@ -434,12 +455,63 @@ def test_manifest_capabilities_match_literal_ctx_calls():
     declared = set(manifest["capabilities"])
     assert used <= declared, f"用到但未声明：{sorted(used - declared)}"
     assert declared <= used, f"声明但未用到：{sorted(declared - used)}"
-    assert declared == {"config.get", "send.text", "webui.claim_upload", "personality.get_current"}, (
-        f"能力面与 v1.5.0 设计不符：{sorted(declared)}"
-    )
-    assert not [cap for cap in declared if cap.startswith(("llm.", "message."))], "LLM/消息能力不该回来"
+    assert declared == {
+        "config.get", "send.text", "webui.claim_upload", "personality.get_current", "llm.generate",
+    }, f"能力面与 v1.6.0 设计不符：{sorted(declared)}"
+    assert not [cap for cap in declared if cap.startswith("message.")], "消息能力不该回来"
     # 只读边界：绝不能出现 personality.switch（Q2 决策：零写盘）
     assert "personality.switch" not in source, "漂移检测必须只读，不得切换宿主人设"
+
+
+def test_llm_calls_confined_to_draft_api():
+    """★ v1.6.0 核心边界：``ctx.llm`` 只允许出现在拆解 API 及其私有辅助里。
+
+    为什么用 AST 而不是文本匹配：文档字符串与本用例自身都会提到 ``ctx.llm``，
+    文本匹配会把注释当成调用（假阳性），也抓不到「换个方法名偷偷调」（假阴性）。
+
+    允许的落点只有两个：
+    - ``api_lorebook_draft``（@API 组件，管理 WebUI 专用）
+    - ``_draft_generate``（它的私有辅助，**不注册为组件**）
+    5 个 Tool 与 4 个 Command 必须零 LLM —— 这是 Q9「回复链路零 LLM」的强制。
+    """
+    import ast
+
+    source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    allowed = {"api_lorebook_draft", "_draft_generate"}
+    offenders: List[str] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.stack: List[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            # 匹配 self.ctx.llm.<任意>
+            if node.attr and isinstance(node.value, ast.Attribute) and node.value.attr == "llm":
+                inner = node.value.value
+                if (
+                    isinstance(inner, ast.Attribute)
+                    and inner.attr == "ctx"
+                    and isinstance(inner.value, ast.Name)
+                    and inner.value.id == "self"
+                ):
+                    owner = self.stack[-1] if self.stack else "<module>"
+                    if owner not in allowed:
+                        offenders.append(f"{owner} 第 {node.lineno} 行调用 ctx.llm.{node.attr}")
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    assert not offenders, "LLM 调用越出管理链路：\n" + "\n".join(offenders)
+
+    # 反向确认：拆解 API 里确实有调用（否则本用例是空转的假绿）
+    assert "self.ctx.llm.generate(" in source, "拆解 API 应当调用 llm.generate，用例失去意义"
 
 
 def test_no_request_rewriting_code_path():

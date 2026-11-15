@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "org.mai-mai.self-identity",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "name": "自我身份世界书",
-  "description": "为 Bot 提供工具式世界书（Lorebook）：条目落 data/plugins 下的 lorebook.json，支持主/次关键词（AND/OR/NOT）、常驻条目、分组、优先级、插入顺序、扫描深度与 token 预算裁剪；[profile] 自动生成常驻身份条目。配套多套装扮人设图库（按服饰/风格标签选图，原图进上下文前按长边压缩）与 QQ 头像，以及 verify_self_claim 声明校验（防人设漂移）。自带三页管理 WebUI（世界书条目 CRUD + 命中试跑 / 图库浏览上传删除改标签 / 诊断与宿主人设只读漂移比对）。保持零 hook：不改写任何模型请求，条目只在 planner 主动调用 search_self_information 时进入上下文——建议在宿主 behavior_style 里写一句「回答关于自己的问题前先查世界书」。图像身份判定由角色识别插件 char-recog 承担（配置 self_character 后给出识别指引）。全部命令需管理员鉴权（is_local_operator 或 admin_ids，fail-closed）。旧版 [general] infos 首启一次性幂等迁入世界书，旧配置不删除可回滚。",
+  "description": "为 Bot 提供工具式世界书（Lorebook）：条目落 data/plugins 下的 lorebook.json，支持主/次关键词（AND/OR/NOT）、常驻条目、分组、优先级、插入顺序、扫描深度与 token 预算裁剪；[profile] 自动生成常驻身份条目。配套多套装扮人设图库（按服饰/风格标签选图，原图进上下文前按长边压缩）与 QQ 头像，以及 verify_self_claim 声明校验（防人设漂移）。自带三页管理 WebUI（世界书条目 CRUD + 命中试跑 / 图库浏览上传删除改标签 / 诊断与宿主人设只读漂移比对）。保持零 hook：不改写任何模型请求，条目只在 planner 主动调用 search_self_information 时进入上下文——建议在宿主 behavior_style 里写一句「回答关于自己的问题前先查世界书」。图像身份判定由角色识别插件 char-recog 承担（配置 self_character 后给出识别指引）。全部命令需管理员鉴权（is_local_operator 或 admin_ids，fail-closed）。旧版 [general] infos 首启一次性幂等迁入世界书，旧配置不删除可回滚。v1.6.0 新增可选的 LLM 辅助拆解（默认关闭）：在世界书页粘贴设定文档，模型拆成多条草稿并附原文摘录，逐条过审后走既有保存路径落盘；只搬运禁止扩写，摘录对不上原文的草稿自动丢弃。该能力仅作用于管理 WebUI，5 个 Tool 与 4 个 Command 的回复链路零 LLM 调用。",
   "author": {
     "name": "orge-8",
     "url": "https://github.com/orge-8"
@@ -25,7 +25,8 @@
     "config.get",
     "send.text",
     "webui.claim_upload",
-    "personality.get_current"
+    "personality.get_current",
+    "llm.generate"
   ],
   "i18n": {
     "default_locale": "zh-CN"
