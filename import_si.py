@@ -81,7 +81,7 @@ _NON_FIELD_SUFFIX = ("说", "道", "问", "答", "喊", "叫", "想", "呢喃", 
 
 @dataclass
 class DraftEntry:
-    """一条导入草稿（未落盘，交给前端逐条过审）。"""
+    """一条导入草稿（未落盘，交给前端过目后一键入库或逐条保存）。"""
 
     title: str = ""
     content: str = ""

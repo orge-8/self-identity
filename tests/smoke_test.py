@@ -411,11 +411,31 @@ async def run_smoke(module: types.ModuleType) -> None:
           "llm_assist" not in listed_import and listed_import["import_assist"]["modes"] == ["field", "paragraph", "whole"],
           str(listed_import.get("import_assist"))[:200])
 
+    # ---- v1.10.0：草稿一键入库（batch_save）——这正是 WebUI「全部保存」走的路径
+    # 前端只发声明过的 6 个字段（宿主 schema 拒收 id/note 等未声明字段）
+    def _draft_payload(item):
+        return {key: item[key] for key in ("title", "content", "keys", "constant", "searchable", "enabled")}
+
+    batch_saved = await plugin.api_lorebook_batch_save(entries=[_draft_payload(d) for d in imported["drafts"]])
+    check("全部草稿一次批量入库", batch_saved.get("ok")
+          and len(batch_saved.get("saved", [])) == len(imported["drafts"])
+          and batch_saved.get("failed") == [], str(batch_saved)[:220])
+    listed_batch = await plugin.api_lorebook_list()
+    check("批量入库后条目真的在库里", {"姓名", "身高", "体重"} <= {e["title"] for e in listed_batch["entries"]},
+          str([e["title"] for e in listed_batch["entries"]])[:200])
+    batch_mixed = await plugin.api_lorebook_batch_save(entries=[
+        {"title": "混入合法", "content": "夜班的关东煮。"},
+        {"title": "", "content": "", "keys": []},  # 全空 → 进 failed，不拖垮整批
+    ])
+    check("坏草稿进 failed、合法照常入库", batch_mixed.get("ok")
+          and len(batch_mixed.get("saved", [])) == 1 and len(batch_mixed.get("failed", [])) == 1
+          and batch_mixed["failed"][0]["index"] == 1, str(batch_mixed)[:220])
+    batch_over = await plugin.api_lorebook_batch_save(
+        entries=[{"title": f"超{i}", "content": "x"} for i in range(module.MAX_IMPORT_ENTRIES + 1)])
+    check("超单次上限被拒", batch_over.get("ok") is False, str(batch_over)[:160])
+
     # ---- v1.9.0：本地语义检索（同义词搭桥，真机问法「你多高」）
-    # 先把字段草稿真正存进去（走既有 save 路径），再用**口语问法**检索。
-    for draft in imported["drafts"]:
-        saved = await plugin.api_lorebook_save(entry=draft)
-        check(f"草稿「{draft['title']}」可保存", saved.get("ok"), str(saved)[:160])
+    # 草稿已批量入库，直接用**口语问法**检索。
     spoken = await plugin.search_self_information(query="小镜，你多高？")
     check("口语问法「你多高」命中身高条目",
           spoken.get("success") and any("168cm" in m.get("content", "") for m in spoken["matches"]),
@@ -626,17 +646,18 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("★ 全程零 llm.generate（含管理链路）", host.calls_of("llm.generate") == [],
           f"共 {len(host.calls_of('llm.generate'))} 次")
 
-    # ---- 组件注册（v1.9.0：5 Tool + 4 Command + 12 API = 21）
-    # ⚠ 组件数从 23 变 21 ⇒ 真机必须**完整重启**，热重载不会重注册。
+    # ---- 组件注册（v1.10.0：5 Tool + 4 Command + 13 API = 22）
+    # ⚠ 组件数变化 ⇒ 真机必须**完整重启**，热重载不会重注册。
     components = plugin.get_components()
     names = {c.get("name") for c in components}
     expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                       "verify_self_claim"}
     expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
-    expected_apis = {"lorebook_list", "lorebook_import", "lorebook_save", "lorebook_delete", "lorebook_toggle",
+    expected_apis = {"lorebook_list", "lorebook_import", "lorebook_save", "lorebook_batch_save",
+                     "lorebook_delete", "lorebook_toggle",
                      "lorebook_preview", "lorebook_batch_toggle",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    check("组件数=21", len(components) == 21, f"实际 {len(components)}：{sorted(names)}")
+    check("组件数=22", len(components) == 22, f"实际 {len(components)}：{sorted(names)}")
     check("LLM 三件套不在组件表里",
           not (names & {"lorebook_draft", "lorebook_draft_status", "lorebook_summarize"}), str(sorted(names)))
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），

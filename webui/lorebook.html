@@ -97,7 +97,7 @@
     background: var(--si-bg); border: 1px solid var(--si-border);
     border-radius: calc(var(--si-radius) - 4px); padding: 12px; max-height: 340px; overflow: auto; }
   .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 12px; font-size: 12.5px; color: var(--si-muted); }
-  /* ── 批量导入（v1.9.0，纯规则切分、零 LLM）：草稿需逐条过审 */
+  /* ── 批量导入（v1.9.0，纯规则切分、零 LLM）：草稿过目后一键入库（v1.10.0） */
   .si-badge-unverified { border-color: var(--si-warn); color: var(--si-warn); background: rgba(196,138,20,.10); font-weight: 650; }
   .si-badge-done { border-color: var(--si-accent); color: var(--si-accent); }
   .si-draft-card { border: 1px solid var(--si-border); border-left: 3px solid var(--si-warn);
@@ -152,7 +152,7 @@
       <h2 class="si-card-title">批量导入（规则切分 · 零 LLM）</h2>
       <div class="si-nav">
         <span class="si-badge">确定性切分，不扩写不编造</span>
-        <span class="si-badge si-badge-unverified">草稿需逐条过审</span>
+        <span class="si-badge si-badge-unverified">草稿过目后一键入库</span>
       </div>
     </div>
     <div class="si-note" style="margin-bottom:12px">
@@ -160,7 +160,8 @@
       一条一行（<strong>推荐</strong>，标题就是字段名，检索命中率最高），其余文字聚合成备查条目；
       <strong>段落模式</strong>＝按行聚合成段，适合叙事/对话体；<strong>整篇模式</strong>＝整篇存 1 条备查。
       超过 <span id="si-import-ref">200</span> 字的条目自动标「备查」（不参与打分检索，按标题仍可取全文）。
-      <strong>草稿只存在本页面内存里，刷新即丢失</strong>；必须点「编辑这条」核对后保存，才会写入设定库。
+      <strong>草稿只存在本页面内存里，刷新即丢失</strong>；过目没问题就点「全部保存」一键入库，
+      要改哪条再点「编辑这条」（不想入库的勾掉或点「丢弃」）。
       文档上限 <span id="si-import-limit">20000</span> 字，单次最多 <span id="si-import-max">60</span> 条。
     </div>
     <div class="si-field">
@@ -180,6 +181,12 @@
       <button type="button" class="si-btn si-btn-sm" id="si-import-clear">清空草稿</button>
       <span class="si-counter" id="si-import-count">0 / 20000</span>
       <span class="si-badge" id="si-import-stat">—</span>
+    </div>
+    <div class="si-toolbar" id="si-draft-bar" style="display:none">
+      <label class="si-check"><input type="checkbox" id="si-draft-select-all" checked> 全选待存</label>
+      <span class="si-badge" id="si-draft-selected">待存 0 条</span>
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-save-all">全部保存</button>
+      <span class="si-counter" id="si-draft-progress"></span>
     </div>
     <div id="si-import-list"></div>
   </section>
@@ -245,7 +252,8 @@
   var state = {
     page: 1, totalPages: 1, editing: null,
     // v1.9.0 批量导入：草稿只活在页面内存，刷新即丢；保存走既有 save 绑定
-    drafts: [], draftSeq: 0, importLimit: 20000,
+    // v1.10.0：一键入库（batch_save 分片 ≤60 条/次）+ 每卡勾选（picked）
+    drafts: [], draftSeq: 0, importLimit: 20000, draftBusy: false,
     // v1.8.0：批量启停选中集合（按条目 id，跨刷新保留）/ 本页 id 快照 / 批量请求中
     selected: {}, pageIds: [], batchBusy: false
   };
@@ -429,7 +437,8 @@
     $('si-f-enabled').checked = entry ? !!entry.enabled : true;
     updateTokens();
     $('si-editor').classList.add('active');
-    $('si-f-title').focus();
+    $('si-editor').scrollIntoView({ block: 'start' });
+    $('si-f-title').focus({ preventScroll: true });
   }
   function closeEditor() {
     $('si-editor').classList.remove('active');
@@ -498,8 +507,8 @@
   // ══════════════════════════════════════════════ 批量导入（v1.9.0，纯规则）
   // 与 LLM 拆解的本质区别：切分是确定性的（同输入同输出），不扩写不编造，
   // 毫秒级返回——没有后台任务、没有轮询、没有 token 成本。
-  // 草稿只活在 state.drafts（页面内存），刷新即丢；保存仍走既有 save 绑定，
-  // 零新增写盘路径。「待过审」水印只是 UI 提示，不落盘。
+  // 草稿只活在 state.drafts（页面内存），刷新即丢；入库走 save（单条）或
+  // batch_save（一键，v1.10.0）。「待过审」水印只是 UI 提示，不落盘。
 
   function applyImportConfig(config) {
     var info = config || {};
@@ -518,12 +527,39 @@
     var node = $('si-import-count');
     text(node, used + ' / ' + state.importLimit);
     if (used > state.importLimit) { node.classList.add('over'); } else { node.classList.remove('over'); }
-    $('si-import-run').disabled = used === 0 || used > state.importLimit;
+    $('si-import-run').disabled = state.draftBusy || used === 0 || used > state.importLimit;
+  }
+
+  // v1.10.0：待入库草稿 = 未保存 && 未丢弃 && 勾选（默认全勾）
+  function pendingDrafts() {
+    return state.drafts.filter(function (draft) {
+      return !draft.done && !draft.dropped && draft.picked !== false;
+    });
+  }
+
+  function updateDraftBar() {
+    var alive = state.drafts.filter(function (draft) { return !draft.dropped; });
+    var bar = $('si-draft-bar');
+    // 全部处理完就收起工具条（已保存卡片仍留在列表里供核对）
+    bar.style.display = alive.some(function (draft) { return !draft.done; }) ? '' : 'none';
+    var pending = pendingDrafts();
+    text($('si-draft-selected'), '待存 ' + pending.length + ' 条');
+    $('si-draft-save-all').disabled = state.draftBusy || pending.length === 0;
+    text($('si-draft-save-all'), state.draftBusy ? '保存中…' : '全部保存');
+    var unsaved = alive.filter(function (draft) { return !draft.done; });
+    var allChecked = unsaved.length > 0 && unsaved.every(function (draft) { return draft.picked !== false; });
+    var someChecked = unsaved.some(function (draft) { return draft.picked !== false; });
+    var selectAll = $('si-draft-select-all');
+    selectAll.checked = allChecked;
+    selectAll.indeterminate = someChecked && !allChecked;
+    selectAll.disabled = state.draftBusy || unsaved.length === 0;
+    $('si-import-clear').disabled = state.draftBusy;
   }
 
   function renderDrafts() {
     var box = $('si-import-list');
     box.textContent = '';
+    updateDraftBar();
     if (!state.drafts.length) {
       var empty = document.createElement('div');
       empty.className = 'si-empty';
@@ -537,6 +573,21 @@
 
       var head = document.createElement('div');
       head.className = 'si-entry-head';
+      // v1.10.0：每卡勾选（不勾 = 这次不入库），已保存的不再显示勾选
+      if (!draft.done) {
+        var pickWrap = document.createElement('label');
+        pickWrap.className = 'si-check';
+        var pick = document.createElement('input');
+        pick.type = 'checkbox';
+        pick.checked = draft.picked !== false;
+        pick.disabled = state.draftBusy;
+        pick.addEventListener('change', function () {
+          draft.picked = pick.checked;
+          updateDraftBar();
+        });
+        pickWrap.appendChild(pick);
+        head.appendChild(pickWrap);
+      }
       var title = document.createElement('span');
       title.className = 'si-entry-title';
       title.textContent = draft.title || '未命名';
@@ -554,14 +605,28 @@
 
       var actions = document.createElement('div');
       actions.className = 'si-entry-actions';
+      if (!draft.done) {
+        // v1.10.0：就地入库，不开编辑器（内容过目没问题时的快捷路径）
+        var quick = document.createElement('button');
+        quick.type = 'button'; quick.className = 'si-btn si-btn-sm si-btn-primary';
+        quick.textContent = '保存这条';
+        quick.disabled = state.draftBusy;
+        quick.addEventListener('click', function () { saveDraftNow(draft); });
+        actions.appendChild(quick);
+      }
       var edit = document.createElement('button');
-      edit.type = 'button'; edit.className = 'si-btn si-btn-sm si-btn-primary';
+      edit.type = 'button'; edit.className = 'si-btn si-btn-sm';
       edit.textContent = draft.done ? '再看一次' : '编辑这条';
+      edit.disabled = state.draftBusy;
       edit.addEventListener('click', function () { openDraft(draft); });
-      var drop = document.createElement('button');
-      drop.type = 'button'; drop.className = 'si-btn si-btn-sm si-btn-danger'; drop.textContent = '丢弃';
-      drop.addEventListener('click', function () { draft.dropped = true; renderDrafts(); });
-      actions.appendChild(edit); actions.appendChild(drop);
+      actions.appendChild(edit);
+      if (!draft.done) {
+        var drop = document.createElement('button');
+        drop.type = 'button'; drop.className = 'si-btn si-btn-sm si-btn-danger'; drop.textContent = '丢弃';
+        drop.disabled = state.draftBusy;
+        drop.addEventListener('click', function () { draft.dropped = true; renderDrafts(); });
+        actions.appendChild(drop);
+      }
       head.appendChild(actions);
       card.appendChild(head);
 
@@ -599,6 +664,104 @@
     renderDrafts();
   }
 
+  function draftPayload(draft) {
+    // 与单条编辑器同口径：constant=false / enabled=true，searchable 随切分结果
+    return {
+      title: draft.title, content: draft.content, keys: draft.keys || [],
+      constant: false, searchable: draft.searchable !== false, enabled: true
+    };
+  }
+
+  // v1.10.0：单条就地入库（不开编辑器）——复用批量接口（1 条也走它，同一校验口径）
+  function saveDraftNow(draft) {
+    if (state.draftBusy || draft.done || draft.dropped) return;
+    state.draftBusy = true;
+    renderDrafts();
+    clearFail();
+    return window.maibot.action('batch_save', { entries: [draftPayload(draft)] })
+      .then(function (data) {
+        if (!data || !data.ok) {
+          var reason = (data && data.failed && data.failed.length && data.failed[0].error)
+            || (data && data.error) || '保存失败';
+          fail('「' + (draft.title || '未命名') + '」保存失败：' + reason);
+          return;
+        }
+        draft.done = true;
+        return load();
+      }).catch(function (error) { fail(error.message || error); })
+      .then(function () { state.draftBusy = false; renderDrafts(); });
+  }
+
+  // v1.10.0：一键入库。宿主参数硬上限 64KiB（webui_schema.MAX_ARGUMENT_BYTES），
+  // 所以按「条数 ≤60 且估算体积 ≤48KiB」双约束分片，逐片提交；
+  // 某片失败只影响该片（草稿保持待过审），后续片继续，最后汇总提示。
+  var BATCH_MAX_ENTRIES = 60;
+  var BATCH_SAFE_BYTES = 48 * 1024;
+
+  function chunkDrafts(list) {
+    var chunks = [], current = [], bytes = 2;  // 2 ≈ 外层 JSON 骨架
+    list.forEach(function (draft) {
+      var payload = draftPayload(draft);
+      // UTF-8 估算：CJK 3 字节/字，其余 1 字节，再加字段名等固定开销
+      var size = 3 * (payload.title.length + payload.content.length
+        + payload.keys.join('').length) + 120;
+      if (current.length && (current.length >= BATCH_MAX_ENTRIES || bytes + size > BATCH_SAFE_BYTES)) {
+        chunks.push(current); current = []; bytes = 2;
+      }
+      current.push(draft); bytes += size;
+    });
+    if (current.length) chunks.push(current);
+    return chunks;
+  }
+
+  function saveAllDrafts() {
+    var pending = pendingDrafts();
+    if (state.draftBusy || !pending.length) return;
+    var chunks = chunkDrafts(pending);
+    state.draftBusy = true;
+    renderDrafts();
+    clearFail();
+    var savedCount = 0, failedNotes = [];
+    var chain = Promise.resolve();
+    chunks.forEach(function (chunk, chunkIndex) {
+      chain = chain.then(function () {
+        text($('si-draft-progress'), '第 ' + (chunkIndex + 1) + ' / ' + chunks.length + ' 批…');
+        return window.maibot.action('batch_save', {
+          entries: chunk.map(draftPayload)
+        }).then(function (data) {
+          if (!data || !data.ok) {
+            failedNotes.push('第 ' + (chunkIndex + 1) + ' 批失败：' + ((data && data.error) || '未知错误'));
+            return;
+          }
+          savedCount += (data.saved || []).length;
+          // 按失败项的原始下标反推：不在 failed 里的就是入库成功的
+          var failedIndexes = {};
+          (data.failed || []).forEach(function (item) {
+            failedIndexes[item.index] = true;
+            failedNotes.push('「' + (item.title || '未命名') + '」：' + item.error);
+          });
+          chunk.forEach(function (draft, position) {
+            if (!failedIndexes[position]) draft.done = true;
+          });
+          renderDrafts();
+        }).catch(function (error) {
+          failedNotes.push('第 ' + (chunkIndex + 1) + ' 批失败：' + (error.message || error));
+        });
+      });
+    });
+    return chain.then(function () {
+      if (failedNotes.length) {
+        fail('入库 ' + savedCount + ' 条，' + failedNotes.length + ' 条未入库：'
+          + failedNotes.slice(0, 3).join('；') + (failedNotes.length > 3 ? '…' : ''));
+      }
+      text($('si-draft-progress'), savedCount ? '已入库 ' + savedCount + ' 条' : '');
+      return load();
+    }).then(function () {
+      state.draftBusy = false;
+      renderDrafts();
+    });
+  }
+
   function runImport() {
     var documentText = $('si-import-input').value.trim();
     if (!documentText) { fail('请先粘贴设定文档'); return; }
@@ -621,9 +784,10 @@
         return {
           seq: index + 1, title: item.title || '', content: item.content || '',
           keys: item.keys || [], searchable: item.searchable !== false,
-          note: item.note || '', done: false, dropped: false
+          note: item.note || '', done: false, dropped: false, picked: true
         };
       });
+      text($('si-draft-progress'), '');
       renderDrafts();
       text($('si-import-stat'), '切出 ' + (data.count || 0) + ' 条（备查 '
         + (data.reference_count || 0) + '）' + (data.truncated ? '，超限丢弃 ' + data.truncated + ' 条' : ''));
@@ -637,9 +801,19 @@
 
   $('si-import-run').addEventListener('click', runImport);
   $('si-import-clear').addEventListener('click', function () {
-    state.drafts = []; state.draftSeq = 0; renderDrafts(); text($('si-import-stat'), '—');
+    if (state.draftBusy) return;
+    state.drafts = []; state.draftSeq = 0; renderDrafts();
+    text($('si-import-stat'), '—'); text($('si-draft-progress'), '');
   });
   $('si-import-input').addEventListener('input', updateImportCount);
+  $('si-draft-save-all').addEventListener('click', saveAllDrafts);
+  $('si-draft-select-all').addEventListener('change', function () {
+    var checked = $('si-draft-select-all').checked;
+    state.drafts.forEach(function (draft) {
+      if (!draft.done && !draft.dropped) draft.picked = checked;
+    });
+    renderDrafts();
+  });
 
   $('si-new').addEventListener('click', function () { state.draftSeq = 0; openEditor(null); });
   $('si-cancel').addEventListener('click', closeEditor);

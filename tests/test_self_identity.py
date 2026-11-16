@@ -615,17 +615,19 @@ def test_decorator_pairing_static():
     apis = [p for p in pairs if p[0] == "API"]
     # v1.9.0：删 3 个 LLM API（lorebook_draft / lorebook_summarize / lorebook_draft_status），
     # 加 1 个纯规则导入 API（lorebook_import）⇒ API 14 → 12，组件总数 23 → 21。
+    # v1.10.0：加 lorebook_batch_save（草稿一键入库）⇒ API 13，组件总数 22。
     # ⚠ 组件数变更必须完整重启 MaiBot（热重载不会重注册）。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 12
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 13
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
     }
     assert {p[1] for p in commands} == {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     assert {p[1] for p in apis} == {
-        "lorebook_list", "lorebook_import", "lorebook_save", "lorebook_delete", "lorebook_toggle",
+        "lorebook_list", "lorebook_import", "lorebook_save", "lorebook_batch_save",
+        "lorebook_delete", "lorebook_toggle",
         "lorebook_preview", "lorebook_batch_toggle",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
@@ -663,10 +665,11 @@ def test_component_registry_counts():
                      "verify_self_claim",
                      "persona_status", "persona_refresh", "persona_gallery", "lorebook_entries",
                      "lorebook_list", "lorebook_import",
-                     "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
+                     "lorebook_save", "lorebook_batch_save",
+                     "lorebook_delete", "lorebook_toggle", "lorebook_preview",
                      "lorebook_batch_toggle",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 21  # 5 Tool + 4 Command + 12 API（v1.9.0：-3 LLM API，+1 规则导入 API）
+    assert len(components) == 22  # 5 Tool + 4 Command + 13 API（v1.10.0：+1 批量保存 API）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 设定库页因此被路由到命令函数。唯一性另见

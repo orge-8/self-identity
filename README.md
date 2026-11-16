@@ -14,7 +14,7 @@
 检索是本地确定性打分（同义词 + 三层加权），批量导入是纯规则切分。
 零 token 成本、零超时、同一输入永远同一输出，离线可用。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.9.3**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.10.0**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
 - 条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
@@ -22,12 +22,12 @@
 
 **完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
 
-当前版本 **v1.9.3**：**删掉为中间版本留的兼容拐棍**（旧检索链、只写不读的档案死状态、
-迁移期指纹告警），净删 262 行。**只保证一条升级路径：GitHub 仓库版 v1.3.3 → 当前版**，
-中间那些版本各自的过渡逻辑不再维护。
+当前版本 **v1.10.0**：**草稿一键入库**——批量导入切出的草稿过目没问题就点「全部保存」，
+不用再一条条点「编辑这条」再滚到下面点保存；要改哪条再进编辑器（编辑器现在会自动滚入视野）。
+后端新增 `lorebook_batch_save`：一把锁内改完、一次原子写盘，坏条目带序号回报不拖垮整批。
 
-上一版 v1.9.2 把旧叫法从命令别名、界面文案与代码注释里删净，统一为「设定库 / 设定条目」；
-v1.9.1 把显示名改成 **「自我设定库」**。
+上一版 v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径：GitHub 仓库版 v1.3.3 → 当前版**；
+v1.9.2 把旧叫法从命令别名、界面文案与代码注释里删净，统一为「设定库 / 设定条目」。
 
 > **⚠ 破坏性变更：`/世界书`、`/世界书状态`、`/世界书刷新`、`/世界书清单` 四个旧命令已删除，不再响应。**
 > 请改用 `/设定库`、`/设定库状态`、`/设定库刷新`。若宿主 `behavior_style`、群公告或你的肌肉记忆里
@@ -43,7 +43,7 @@ v1.9.1 把显示名改成 **「自我设定库」**。
 | --- | --- |
 | **本地语义检索** | 「澜姐你多高」能查到「身高：168cm」。靠内置同义词表（56 组）搭桥 + 关键词/标题/正文三层加权（20/10/6），不再要求用户把每种问法都写成关键词 |
 | **长故事分层** | 超过 200 字的条目自动标 **备查**：不参与打分检索（不制造噪声），只在按标题点名时给全文 |
-| **规则切分批量导入** | 粘整篇设定文档 → 按「字段 / 段落 / 整篇」三种切法出草稿 → 逐条过审保存。**零 LLM、确定性、不扩写**，毫秒返回 |
+| **规则切分批量导入** | 粘整篇设定文档 → 按「字段 / 段落 / 整篇」三种切法出草稿 → 过目后**「全部保存」一键入库**（v1.10.0，也可逐条改/存/丢弃）。**零 LLM、确定性、不扩写**，毫秒返回 |
 | **删掉整条 LLM 链路** | `draft_si.py`（837 行）、拆解/摘要/后台 job/补跑/推理兼容全部删除；capabilities 从 5 项降到 **4 项**（不含 `llm.generate`） |
 | **字段精简 11 → 6** | 删 `group`/`order`/`scan_depth`/`secondary_keys`/`secondary_logic`；`priority` 改为自动化不再手填；新增 `searchable` |
 
@@ -51,7 +51,11 @@ v1.9.1 把显示名改成 **「自我设定库」**。
 把思考碎片当答案。规则切分把这一整类故障从根上消掉了，而且导入是「把你写的字搬进条目」，
 本来就不需要模型改写。检索侧同理：同义词表是**可验证、可单测、离线可用**的，模型不是。
 
-> **v1.9.3 升级**：`config_version` → `1.9.3`，组件数与 capabilities **不变（21 / 4）**，
+> **v1.10.0 升级**：`config_version` → `1.10.0`，**组件数 21 → 22**（+`lorebook_batch_save` API）、
+> capabilities 不变（4 项）⇒ **必须完整重启 MaiBot**（热重载不重注册组件）。
+> 配置结构与 `lorebook.json` 数据结构零变化，**设定数据一条不动**。
+>
+> **v1.9.3 升级**：`config_version` → `1.9.3`，组件数与 capabilities 当时不变（21 / 4），
 > `lorebook.json` 数据结构零变化，**设定数据一条不动**。删掉的配置项 `warn_legacy_edits`
 > 会被静默忽略并在宿主重建配置时自动剔除，**不用手工改配置**。
 >
@@ -59,7 +63,7 @@ v1.9.1 把显示名改成 **「自我设定库」**。
 > 一次性建成设定库，之后条目本体在 `lorebook.json`。这条路径有端到端用例钉着
 > （`test_repo_v133_config_upgrades_to_current_end_to_end`：设定不丢 / 检索查得到 / 命令能用）。
 >
-> **⚠ 从 v1.8.x 升级**：`config_version` → `1.9.3`，**组件数 23 → 21、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
+> **⚠ 从 v1.8.x 升级**：`config_version` → `1.10.0`，**组件数 23 → 22、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
 > 旧 `[llm]` 节整节被忽略（`extra="ignore"`），旧条目里的 `group`/`order`/`scan_depth`/`secondary_*` 在下次保存时静默丢弃。
 > **设定库数据不丢**：标题/正文/关键词/启用/常驻原样保留，缺 `searchable` 的旧条目按 `true` 读入。
 > 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
@@ -77,11 +81,11 @@ v1.9.1 把显示名改成 **「自我设定库」**。
 | `/设定库` | Command | 文本条目清单（标题 + 关键词 + 常驻标记，给人看；编辑去 WebUI）。组件名 `lorebook_entries` |
 | `/设定库刷新` | Command | 重扫图库 + 重新读盘设定库 + 同步 profile 常驻条目 |
 | `/人设图库` | Command | 文本图库清单（带标签） |
-| 设定库页 | WebUI | 条目 CRUD、启停、**批量启停**（多选 + 全选本页）、搜索筛选、分页、**规则切分批量导入**（字段/段落/整篇三选一）、**命中试跑**（看这句话命中谁、同义词扩展成什么、被预算挤掉谁） |
+| 设定库页 | WebUI | 条目 CRUD、启停、**批量启停**（多选 + 全选本页）、搜索筛选、分页、**规则切分批量导入**（字段/段落/整篇三选一，草稿**一键入库**/逐条保存/勾选排除）、**命中试跑**（看这句话命中谁、同义词扩展成什么、被预算挤掉谁） |
 | 人设图库页 | WebUI | 缩略图浏览、上传、删除、改装扮标签、重扫 |
 | 诊断页 | WebUI | 设定库统计 / 备查条数 / 落盘路径 / 图库状态 / **宿主人设只读漂移比对** / 图像判定联动 / **检索与导入参数（零 LLM 徽章）** |
 
-组件合计 **21 个**（5 Tool + 4 Command + 12 API），capabilities **4 项**（不含 `llm.generate`）。
+组件合计 **22 个**（5 Tool + 4 Command + 13 API），capabilities **4 项**（不含 `llm.generate`）。
 图片 ID 为**纯内容哈希**（sha1 前 12 位）：改名/挪目录不换 ID，改内容才换。
 
 ## 零 hook 的代价与对冲
@@ -147,7 +151,7 @@ v1.9.1 把显示名改成 **「自我设定库」**。
 ```toml
 [plugin]
 enabled = true
-config_version = "1.9.3"
+config_version = "1.10.0"
 debug = false
 
 [identity_image]
@@ -400,15 +404,25 @@ synonyms = [
 
 ### 规则切分批量导入（零 LLM）
 
-设定库页顶部「批量导入」：**粘整篇设定文档 → 选切法 → 出草稿 → 逐条过审 → 点保存才落盘**。
+设定库页顶部「批量导入」：**粘整篇设定文档 → 选切法 → 出草稿 → 过目 → 「全部保存」一键入库**。
 
 ```
 粘贴文档(≤20000 字) → 选模式
    ├─ 字段模式（推荐）：「身高：168cm」一行一条，标题就是字段名；剩下的叙事聚合成备查条目
    ├─ 段落模式：按非空行聚合成约 200 字一段，适合叙事/对话体
    └─ 整篇模式：整篇存 1 条备查，用你给的标题命名
-   → 草稿卡片 → 点「编辑这条」进单条编辑器 → 改完点保存 → 走既有 lorebook_save 落盘
+   → 草稿卡片（默认全勾）
+      ├─ 都没问题 → 点「全部保存」→ lorebook_batch_save 原子入库（v1.10.0）
+      ├─ 个别要改 → 点「编辑这条」进编辑器（自动滚入视野）→ 保存走 lorebook_save
+      ├─ 个别不想入库 → 勾掉或点「丢弃」
+      └─ 只想存某一条 → 点该卡「保存这条」（就地入库，不开编辑器）
 ```
+
+**一键入库的工程边界**（v1.10.0，用官方 v1.4.5 校验器实测钉死）：
+宿主对单次 action 参数有 **64KiB** 硬上限，所以前端按「≤60 条且估算体积 ≤48KiB」
+双约束自动分片、逐片提交；某片失败只影响该片（草稿保持待过审并提示原因），不会整批丢。
+后端一把锁内改完、**一次原子写盘**；坏条目带序号进 `failed` 回报，合法条目照常入库；
+只收新建（带 id 拒绝，防误覆盖已有条目）；库满时超额部分明确回报，不静默截断。
 
 **为什么不再用模型**：v1.6.0~v1.8.3 四个版本都在修模型的毛病（超时、烧空预算、
 输出关键词列表当条目、把思考碎片当答案）。而导入这件事的本质是**把你写的字搬进条目**，
@@ -432,9 +446,10 @@ synonyms = [
 猜错会把一句话劈成两半。这条边界有专门用例钉着（`test_paragraph_mode_does_not_split_within_a_line`），
 不是漏做。想要细粒度就把文档按句分行，或改用字段模式。
 
-**仍然保留的审阅纪律**：草稿只在**浏览器页面内存**里，**刷新即丢**；零新增写盘路径，
-保存复用既有 `lorebook_save`。规则切分不会编造，但**切得合不合你的意**仍要你自己看——
-标题起得对不对、该不该进备查层，点保存前过一眼。
+**仍然保留的审阅纪律**：草稿只在**浏览器页面内存**里，**刷新即丢**；
+入库只有两条路——单条 `lorebook_save` 与批量 `lorebook_batch_save`（同一套 `make_entry`
+严格校验，批量只是把 N 次写盘合成一次原子写盘）。规则切分不会编造，但**切得合不合你的意**
+仍要你自己看——标题起得对不对、该不该进备查层，点「全部保存」前过一眼。
 
 ## 人设图与多套装扮（不同服饰 / 画风）
 
@@ -580,7 +595,9 @@ synonyms = [
 | 导入报「没有切出任何条目」 | 文档全是空白/空行。粘真实内容再试 |
 | 批量启停提示「有 N 条未生效」 | 勾选后条目被别处删了：`missing` 不静默吞，刷新列表核对即可。已生效的 N 条不受影响 |
 | 批量启停报「单次最多批量操作 100 条」 | 刻意上限（防一次性全表翻转），分批勾选处理 |
-| 导入成功但刷新后草稿没了 | **预期行为**：草稿只在页面内存里。要留就逐条点保存 |
+| 导入成功但刷新后草稿没了 | **预期行为**：草稿只在页面内存里。要留就点「全部保存」一键入库 |
+| 全部保存提示「M 条未入库」 | 失败条目带原因回报（字段不合法/库满等），**已入库的不受影响**；按提示改完那几条再单独保存 |
+| 全部保存提示「第 N 批失败」 | 宿主单次参数 64KiB 上限或网络异常，只影响该批；草稿仍是待过审状态，重点一次「全部保存」即可（已保存的不会重复入库） |
 | 导入会不会自己编设定 | **结构上不会**：每条正文都是你粘的原文的子串，有用例逐行验证。但切分粒度与标题仍需你过目 |
 
 ## 防护点
@@ -604,6 +621,8 @@ synonyms = [
 | 把插件挂在回复主链上 | **零 hook、零请求改写、全链路零 LLM**；能力面 **4 项**，不含 `llm.*` 与 `message.*` | `test_no_hook_component_static`、`test_plugin_never_registers_request_rewriting_components`、`test_plugin_is_llm_free_everywhere` |
 | **LLM 残件复活（v1.9.0）** | AST 扫**全部 .py 的全部函数**，`ctx.llm` 命中数必须为 **0**（白名单为空，不再是「限定在某几个函数里」）；`draft_si.py` 必须不存在；caps 必须恰为 4 项。**用例自带判别力探针**：先喂一段真含 `ctx.llm.generate` 的代码给匹配器，抓不到就判本用例假绿 | `test_no_ctx_llm_anywhere`（含探针）、`test_plugin_is_llm_free_everywhere`、`test_llm_draft_module_is_gone` |
 | **导入编造设定** | 结构上不可能：切分只搬运原文，用例**逐条验证正文是原文子串** | `test_no_fabrication_possible`、`test_every_draft_can_be_saved_as_entry` |
+| **批量入库半截落盘 / 幽灵条目（v1.10.0）** | 一把锁内改完、**一次原子写盘**；写盘失败回滚内存追加；坏条目带序号进 `failed` 不拖垮整批；只收新建（带 id 拒绝）；库满超额明确回报不静默截断 | `test_batch_save_single_atomic_write`、`test_batch_save_write_failure_rolls_back_memory`、`test_batch_save_bad_entries_isolated_not_fatal`、`test_batch_save_capacity_overflow_reported` |
+| **批量与单条校验口径漂移** | 两条路同走 `make_entry` 严格校验；webui 绑定 schema 逐字段与单条 save 比对（去掉 id） | `test_batch_save_matches_single_save_semantics`、`test_webui_json_declares_batch_save_binding` |
 | **导入结果不可复现** | 同一文档跑 10 次，输出**逐字节相同**（规则切分无随机、无模型） | `test_split_is_deterministic`、`test_rank_entries_is_deterministic` |
 | **对话被误判成字段** | 字段模式排除「说/道/问…」与句末标点，标签 ≤6 字、整行 ≤120 字 | `test_field_mode_does_not_mistake_dialogue_for_field`、`test_field_mode_accepts_both_colon_widths` |
 | **导入偷偷落盘 / 绕过审阅** | 草稿仅前端内存，零新增写盘路径；保存复用既有 `lorebook_save`；冒烟对 `data_dir` 做前后快照比对 | `test_payload_shape_matches_frontend_contract` + 冒烟「导入零写盘」断言 |
@@ -646,37 +665,36 @@ synonyms = [
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.9.3，2026-11-16）
+## 交付实测（v1.10.0，2026-11-17）
 
 官方渠道核实（**本轮重新查证**）：
-`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）；
+`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**；
 `pypi.org/pypi/maibot-plugin-sdk/json` → **2.23.0**。
 
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
-| devkit 门禁 `gate.sh`（唯一入口） | devkit venv | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 57 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停） | SDK **2.23.0** 隔离环境 | **198 passed / 0 failed**（v1.9.2 为 204：删 7 个已删功能用例，新增 1 条仓库版升级验收） |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 160 / FAIL 0**（v1.9.2 为 161：删掉 1 条死状态断言） |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.3` |
+| devkit 门禁 `gate.sh`（唯一入口） | devkit venv | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 58 / WARN 0 / FAIL 0**） |
+| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停/保存） | SDK **2.23.0** 隔离环境 | **207 passed / 0 failed**（v1.9.3 为 198：新增 9 个批量保存用例） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 160 / FAIL 0**（导入落库段改走 batch_save 真实路径，+4 检查 −4 旧检查） |
+| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=22`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.10.0` |
+| 宿主 WebUI 真实校验器（`webui_schema`） | MaiBot **v1.4.5** 源码 | 三页声明加载 OK；`batch_save` 绑定实测：60 短条一次过 / 单条 20000 汉字顶格恰好过 / 两条顶格拒（64KiB）/ 带 id 拒 / 61 条拒 |
+| 前端分片函数字节量单测 | Node 22（页面同一份代码） | 60 短条 → 1 片；3 条顶格长文 → 3 片；混合 60 条 → 3 片且每片 < 64KiB |
 
-组件数 **21**（5 Tool + 4 Command + 12 API），capabilities **4 项**
+组件数 **22**（5 Tool + 4 Command + 13 API），capabilities **4 项**
 （`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`）。
 `host_application` = **1.3.19 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（均按实测收敛，无占位大数）。
 
-**反向验证**（确认守卫不是假绿，逐条实测）：
+**反向验证**（确认守卫不是假绿，逐条实测后还原）：
 
 | 探针 | 结果 |
 | --- | --- |
-| 把 `PLUGIN_ID` 改成别的值 | `test_display_rename_keeps_plugin_id_and_data_dir` **FAILED** ✅ |
-| 去掉清单命令正则的 `$` 锚点（让 `/设定库状态` 被清单吃掉） | `test_command_aliases_are_unambiguous_and_backward_compatible` **FAILED** ✅ |
-| 塞回一个零引用死函数 | `test_no_dead_public_helpers_left_behind` **FAILED** ✅ |
-| 把旧称写回 `lorebook_si.py` 注释 | `test_retired_lorebook_term_is_gone_from_code_and_ui` **FAILED** ✅ |
-| 把已下线的旧别名塞回清单命令正则 | `test_command_aliases_are_unambiguous_and_backward_compatible` **FAILED**（旧名必须已失效）✅ |
-| 把 `auto_migrate` 默认值改成 `False`（切断首启建库） | `test_repo_v133_config_upgrades_to_current_end_to_end` **FAILED**（`仓库版条目「身高」升级后丢了：[]`）✅ |
-| 去掉 CHANGELOG 一处历史退役标注 / 在最新小节塞假用例 | `test_changelog_referenced_test_names_exist` 两次都 **FAILED** ✅ |
+| 批量保存退化为逐条写盘 | `test_batch_save_single_atomic_write` + `test_batch_save_write_failure_rolls_back_memory` **FAILED** ✅ |
+| 一条坏条目拖垮整批 | `test_batch_save_bad_entries_isolated_not_fatal` + `test_batch_save_matches_single_save_semantics` **FAILED** ✅ |
+| 容量超额静默截断（不进 failed） | `test_batch_save_capacity_overflow_reported` **FAILED** ✅ |
+| 删掉前端体积分片约束（只按条数分片） | `test_lorebook_html_has_draft_batch_save_ui` **FAILED** ✅ |
 
-还原后 198 全绿，探针痕迹已 grep 清零。`test_no_ctx_llm_anywhere` 另内置判别力探针，
-防「白名单为空 + 匹配器失效」组合出永久绿。
+还原后 207 全绿。历史版本的反向验证记录见 [CHANGELOG.md](CHANGELOG.md) 对应小节；
+`test_no_ctx_llm_anywhere` 另内置判别力探针，防「白名单为空 + 匹配器失效」组合出永久绿。
 
 > **各版本实测抓出的真实缺陷**（含根因、修法与反向验证记录）已迁入
 > [CHANGELOG.md](CHANGELOG.md) 的对应版本小节，此处不再重复维护。
@@ -692,7 +710,7 @@ python -m pytest plugins/self-identity/tests/test_self_identity.py -q  # 行为�
 python -m pytest plugins/self-identity/tests/test_audit.py -q          # 审计用例
 python -m pytest plugins/self-identity/tests/test_search.py -q         # 本地语义检索（同义词/加权/兜底/备查）
 python -m pytest plugins/self-identity/tests/test_import.py -q         # 规则切分导入（三模式/确定性/防编造）
-python -m pytest plugins/self-identity/tests/test_batch_toggle.py -q   # 批量启停
+python -m pytest plugins/self-identity/tests/test_batch_toggle.py -q   # 批量启停 + 批量保存（一键入库）
 python plugins/self-identity/tests/smoke_test.py                       # 包式加载冒烟 + 真机探针
 ```
 

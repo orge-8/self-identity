@@ -62,6 +62,32 @@
             }
           }
         },
+        "batch_save": {
+          "api": "lorebook_batch_save",
+          "version": "1",
+          "parameters": {
+            "entries": {
+              "type": "array",
+              "required": true,
+              "max_items": 60,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "title": { "type": "string", "max_length": 120 },
+                  "content": { "type": "string", "max_length": 20000 },
+                  "keys": {
+                    "type": "array",
+                    "max_items": 40,
+                    "items": { "type": "string", "max_length": 60 }
+                  },
+                  "constant": { "type": "boolean" },
+                  "searchable": { "type": "boolean" },
+                  "enabled": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
         "remove": {
           "api": "lorebook_delete",
           "version": "1",

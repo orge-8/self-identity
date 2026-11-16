@@ -42,7 +42,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.9.3"
+SUPPORTED_CONFIG_VERSION = "1.10.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -292,8 +292,8 @@ class ImportSectionConfig(PluginConfigBase):
     """批量导入（v1.9.0，**纯规则切分、零 LLM**）。
 
     替代 v1.6.0~v1.8.3 的 LLM 辅助拆解：粘贴整篇设定文档 → 按规则切成
-    多条草稿 → 逐条过审后走既有保存路径。切分是确定性的，不会扩写、
-    不会编造，因此**不需要**防扩写校验那一整套复杂度。
+    多条草稿 → 过目后一键入库（v1.10.0 批量保存）或逐条改后保存。
+    切分是确定性的，不会扩写、不会编造，因此**不需要**防扩写校验那一整套复杂度。
     """
 
     __ui_label__ = "批量导入"
@@ -1613,7 +1613,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 "path": str(self._lorebook_path()),
                 "error": self._book_error,
                 # v1.9.0：批量导入是纯规则切分（毫秒级、零 token），
-                # 没有开关——粘贴文档选切法即可，草稿逐条过审后走既有保存路径。
+                # 没有开关——粘贴文档选切法即可，草稿过目后一键入库或逐条保存。
                 "import_assist": {
                     "max_input_chars": int(import_cfg.max_input_chars or MAX_IMPORT_CHARS),
                     "max_entries": int(import_cfg.max_entries or MAX_IMPORT_ENTRIES),
@@ -1638,7 +1638,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
         确定性切分：不扩写、不编造，因此没有防扩写校验/重试/后台任务——
         毫秒级返回，天然在宿主 WebUI 10s 硬墙内。草稿只存前端内存，
-        保存仍走 ``lorebook_save``，**零新增写盘路径**。
+        **本 API 不写盘**；入库走 ``lorebook_save``（单条）或
+        ``lorebook_batch_save``（一键，v1.10.0）。
         超过 reference_chars 的条目自动 ``searchable=False``（备查层）。
         """
         del kwargs
@@ -1709,6 +1710,74 @@ class SelfIdentityPlugin(MaiBotPlugin):
         except Exception as exc:  # noqa: BLE001
             self._log("error", "api_lorebook_save 异常：%s: %s", type(exc).__name__, exc)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("lorebook_batch_save", description="批量新建设定条目（草稿一键入库，原子写盘）", version="1")
+    async def api_lorebook_batch_save(
+        self, entries: Optional[List[Dict[str, Any]]] = None, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """批量新建条目（v1.10.0）：草稿一键入库，免逐条点开编辑器再保存。
+
+        与单条 ``lorebook_save`` 同口径走 ``make_entry`` 严格校验（source 一律
+        webui）；区别只在**一把锁内改完、一次原子写盘**，不会留下半截状态。
+
+        - 只接受新建（带 id 的条目会被拒绝进 ``failed``，防误覆盖已有条目）；
+        - 坏条目不拖垮整批：逐条校验，失败的带序号进 ``failed`` 返回，
+          合法条目照常入库（全失败才 ok=False）；
+        - 单次上限 ``MAX_IMPORT_ENTRIES``（60）条——与单次切分上限同值，
+          且保证正文全顶格时参数体积仍在宿主 64KiB 参数上限内；
+          更多条目由前端分片多次调用；
+        - 容量按 MAX_ENTRIES 预检，装不下的进 ``failed``，绝不静默截断。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        if not isinstance(entries, (list, tuple)) or not entries:
+            return {"ok": False, "error": "缺少 entries 数组"}
+        if len(entries) > MAX_IMPORT_ENTRIES:
+            return {"ok": False, "error": f"单次最多保存 {MAX_IMPORT_ENTRIES} 条，请分批"}
+        parsed: List[lorebook_si.LoreEntry] = []
+        valid_indexes: List[int] = []
+        failed: List[Dict[str, Any]] = []
+        for index, raw in enumerate(entries):
+            if not isinstance(raw, Mapping):
+                failed.append({"index": index, "title": "", "error": "条目必须是对象"})
+                continue
+            title = str(raw.get("title") or "").strip()[:120]
+            if str(raw.get("id") or "").strip():
+                failed.append({"index": index, "title": title, "error": "批量保存只接受新建，不接受已有条目 id"})
+                continue
+            try:
+                parsed.append(lorebook_si.make_entry(dict(raw), source="webui"))
+                valid_indexes.append(index)
+            except lorebook_si.EntryValidationError as exc:
+                failed.append({"index": index, "title": title, "error": str(exc)})
+        if not parsed:
+            return {"ok": False, "error": "没有可保存的条目", "saved": [], "failed": failed}
+        async with self._book_lock:
+            book = self._book
+            if book is None:
+                return {"ok": False, "error": "设定库不可用"}
+            room = lorebook_si.MAX_ENTRIES - len(book.entries)
+            if len(parsed) > room:
+                # 装不下的按原始序号进 failed（不静默截断），能装多少装多少
+                for position in range(max(0, room), len(parsed)):
+                    index = valid_indexes[position]
+                    title = str(entries[index].get("title") or "").strip()[:120]
+                    failed.append({"index": index, "title": title,
+                                   "error": f"条目数已达上限 {lorebook_si.MAX_ENTRIES}"})
+                parsed = parsed[: max(0, room)]
+                if not parsed:
+                    return {"ok": False, "error": f"条目数已达上限 {lorebook_si.MAX_ENTRIES}",
+                            "saved": [], "failed": failed}
+            book.entries.extend(parsed)
+            ok, error = await self._save_book()
+            if not ok:
+                # 写盘失败：回滚内存追加，避免内存与磁盘漂移
+                ids = {entry.id for entry in parsed}
+                book.entries = [entry for entry in book.entries if entry.id not in ids]
+                return {"ok": False, "error": error}
+            return {"ok": True, "saved": [entry.to_dict() for entry in parsed], "failed": failed}
 
     @API("lorebook_delete", description="删除设定条目", version="1")
     async def api_lorebook_delete(self, entry_id: str = "", **kwargs: Any) -> Dict[str, Any]:
