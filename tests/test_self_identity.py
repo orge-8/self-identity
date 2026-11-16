@@ -986,7 +986,7 @@ def test_status_command_reports_tool_mode_and_linkage(tmp_path: Path):
     text = asyncio.run(_status_text(plugin))
     assert "运行模式：工具检索" in text
     assert "不自动注入" in text and "search_self_information" in text
-    assert "世界书条目：" in text and "token 预算：" in text
+    assert "设定条目：" in text and "token 预算：" in text
     assert "上下文长边上限：" in text
     assert "身份档案卡" not in text, "卡片渲染已删，状态里不该再提"
     assert "主动注入" not in text
@@ -1590,7 +1590,7 @@ def test_corrupt_lorebook_is_preserved_and_reported(tmp_path: Path):
     result = asyncio.run(plugin.search_self_information(query="你是谁"))
     assert not result.get("success")
     text = asyncio.run(_status_text(plugin))
-    assert "世界书异常" in text
+    assert "设定库异常" in text
 
 
 def test_profile_sync_does_not_overwrite_webui_edits(tmp_path: Path):
@@ -1627,7 +1627,7 @@ def test_legacy_config_edit_warns_once(tmp_path: Path):
     plugin._check_legacy_edits()
     plugin._check_legacy_edits()
     assert len(warnings) == 1, f"WARNING 应只打一次：{warnings}"
-    assert "世界书" in warnings[0]
+    assert "设定库" in warnings[0]
 
 
 @pytest.mark.parametrize("payload,expected", [

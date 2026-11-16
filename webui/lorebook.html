@@ -117,7 +117,7 @@
     <div class="si-brand">
       <div class="si-brand-icon" aria-hidden="true">书</div>
       <div>
-        <h1 class="si-brand-title">世界书 · Bot 的自我设定条目</h1>
+        <h1 class="si-brand-title">设定库 · Bot 的自我设定条目</h1>
         <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）· 全链路零 LLM</div>
       </div>
     </div>
@@ -134,7 +134,7 @@
   <div class="si-note">
     条目保存在宿主 <code>data/plugins/</code> 下的 <code>lorebook.json</code>（不在插件目录里，整目录替换不丢）。
     <strong>模型不主动调 <code>search_self_information</code> 时，条目不会进上下文</strong>——
-    建议在宿主 <code>[personality] behavior_style</code> 里写一句「回答关于自己的问题前先查世界书」。
+    建议在宿主 <code>[personality] behavior_style</code> 里写一句「回答关于自己的问题前先查设定库」。
     检索是<strong>本地语义检索</strong>：「你多高」能查到「身高」条目（同义词搭桥），专属说法可在配置「检索」节追加同义词。
   </div>
 
@@ -160,7 +160,7 @@
       一条一行（<strong>推荐</strong>，标题就是字段名，检索命中率最高），其余文字聚合成备查条目；
       <strong>段落模式</strong>＝按行聚合成段，适合叙事/对话体；<strong>整篇模式</strong>＝整篇存 1 条备查。
       超过 <span id="si-import-ref">200</span> 字的条目自动标「备查」（不参与打分检索，按标题仍可取全文）。
-      <strong>草稿只存在本页面内存里，刷新即丢失</strong>；必须点「编辑这条」核对后保存，才会写入世界书。
+      <strong>草稿只存在本页面内存里，刷新即丢失</strong>；必须点「编辑这条」核对后保存，才会写入设定库。
       文档上限 <span id="si-import-limit">20000</span> 字，单次最多 <span id="si-import-max">60</span> 条。
     </div>
     <div class="si-field">

@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""self-identity：自我身份档案插件入口。
+"""self-identity：自我设定库插件入口（显示名「自我设定库」，v1.9.1 起）。
+
+⚠ 插件 ID 与目录名仍是 ``org.mai-mai.self-identity`` / ``self-identity``，
+**刻意不随显示名改**：宿主 ``plugin_runtime/runner/plugin_paths.py`` 按
+``data/plugins/<plugin_id>/`` 分配 data_dir，改 ID 会让真机 lorebook.json
+变成空库（设定全丢）。代码内部术语沿用 lorebook（世界书）同理不动。
 
 本文件是唯一允许出现 ``self.ctx`` 的地方（check_plugin.py 只扫本文件推导
 能力声明）。plugin.py 只做装配：生命周期、Tool/Command 注册、依赖注入；
@@ -37,7 +42,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.9.0"
+SUPPORTED_CONFIG_VERSION = "1.9.1"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -208,7 +213,7 @@ class SearchConfig(PluginConfigBase):
     token_budget: int = Field(
         default=DEFAULT_TOKEN_BUDGET, ge=0, le=32000,
         description=(
-            "一次世界书检索的 token 预算（0 = 不限）。常驻条目先占位，"
+            "一次设定检索的 token 预算（0 = 不限）。常驻条目先占位，"
             "其余按检索分数高的先保留；装不下的整条省略，不截断正文"
         ),
     )
@@ -257,7 +262,7 @@ class AdminSectionConfig(PluginConfigBase):
         description="允许使用本插件命令的管理员 QQ（可写纯数字 QQ 号，或带 qq: 前缀的形式）",
         json_schema_extra={
             "label": "管理员 QQ 列表",
-            "hint": "留空 = 只有本机操作者能用这些命令（fail-closed）。世界书 WebUI 走宿主登录态，不受此名单影响。",
+            "hint": "留空 = 只有本机操作者能用这些命令（fail-closed）。设定库 WebUI 走宿主登录态，不受此名单影响。",
         },
     )
 
@@ -270,14 +275,14 @@ class LorebookSectionConfig(PluginConfigBase):
     database.save 只认宿主自有模型，插件不能建表。⇒ 插件唯一的可写落点是自有文件。
     """
 
-    __ui_label__ = "世界书"
+    __ui_label__ = "设定库"
     __ui_icon__ = "book-open"
     __ui_order__ = 6
 
     auto_migrate: bool = Field(
         default=True,
         description=(
-            "首次启动时把旧版 [general] infos 与 [profile] 一次性导入世界书"
+            "首次启动时把旧版 [general] infos 与 [profile] 一次性导入设定库"
             "（幂等：lorebook.json 已存在就不再导入；旧配置不删除，可回滚）"
         ),
     )
@@ -345,7 +350,7 @@ class ProfileSectionConfig(PluginConfigBase):
         default="",
         description=(
             "角色识别插件（char-recog）里代表 Bot 自己的角色名（如「鸣澜」）。"
-            "填写后 /世界书状态 会给出识别指引文本（图片标注为该角色即是你，"
+            "填写后 /设定库状态 会给出识别指引文本（图片标注为该角色即是你，"
             "需要确认时调用 recognize_character_image）。留空 = 不联动，行为与旧版一致。"
             "名字必须与 char-recog 的 characters 配置完全一致，且该角色模型已训练启用"
         ),
@@ -390,12 +395,12 @@ class GeneralSectionConfig(PluginConfigBase):
 
     infos: List[IdentityInfoItem] = Field(
         default_factory=list,
-        description="【v1.5.0 起只读兼容】旧版自我信息列表；首次启动会一次性导入世界书，之后请在世界书 WebUI 编辑",
+        description="【v1.5.0 起只读兼容】旧版自我信息列表；首次启动会一次性导入设定库，之后请在设定库 WebUI 编辑",
         json_schema_extra={
             "label": "自我信息条目（旧版）",
             # webui 的可视化模式只渲染 label/hint/placeholder，不渲染 description（webui 契约）
             "hint": (
-                "⚠ v1.5.0 起条目已迁到世界书（侧栏「世界书」页编辑）。"
+                "⚠ v1.5.0 起条目已迁到设定库（侧栏「设定库」页编辑）。"
                 "本节仅作旧配置兼容与回滚保留：lorebook.json 存在时这里改了也不生效。"
             ),
         },
@@ -426,7 +431,7 @@ class SelfIdentityConfig(PluginConfigBase):
 
 
 class SelfIdentityPlugin(MaiBotPlugin):
-    """自我身份世界书插件：条目检索 + 人设图库 + 头像获取 + 声明自检 + 管理 WebUI。
+    """自我设定库插件：条目检索 + 人设图库 + 头像获取 + 声明自检 + 管理 WebUI。
 
     v1.5.0 定位变更：从「人设卡片」转向**工具式世界书**——
     条目落 ``data_dir/lorebook.json``，由 custom WebUI 全功能管理；
@@ -578,7 +583,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             book = self._book
             self._log(
                 "info",
-                "自我身份世界书已加载：条目 %d（常驻 %d），人设图 %d 张，缩略图引擎=%s"
+                "自我设定库已加载：条目 %d（常驻 %d），人设图 %d 张，缩略图引擎=%s"
                 "（零 hook：不改写模型请求，条目靠工具检索进上下文）",
                 len(book.entries) if book else 0,
                 sum(1 for entry in book.entries if entry.constant) if book else 0,
@@ -598,7 +603,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._avatar_cache = None
         self._book = None
         self._thumb_cache.clear()
-        self._log("info", "自我身份世界书已卸载")
+        self._log("info", "自我设定库已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
         """配置热重载：真重载 infos 与图库目录（参考插件的空函数已修正）。
@@ -618,7 +623,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             book = self._book
             self._log(
                 "info",
-                "配置已更新（scope=%s）：世界书条目 %d，人设图 %d 张（缩略图生成 %d 张）",
+                "配置已更新（scope=%s）：设定条目 %d，人设图 %d 张（缩略图生成 %d 张）",
                 scope,
                 len(book.entries) if book else len(infos),
                 count,
@@ -699,12 +704,12 @@ class SelfIdentityPlugin(MaiBotPlugin):
         except ValueError as exc:
             # 关键：**不覆盖坏文件**。保留原文件让用户能手工救回，插件降级运行。
             self._book_error = str(exc)
-            self._log("error", "世界书加载失败（原文件已保留，未覆盖）：%s", exc)
+            self._log("error", "设定库加载失败（原文件已保留，未覆盖）：%s", exc)
             return self._book
         if book is None:
             if not bool(getattr(self.config.lorebook, "auto_migrate", True)):
                 self._book = lorebook_si.LoreBook()
-                self._log("info", "世界书为空且已关闭自动迁移；请在 WebUI 新建条目")
+                self._log("info", "设定库为空且已关闭自动迁移；请在 WebUI 新建条目")
             else:
                 self._book = lorebook_si.migrate_from_config(
                     infos=self._raw_infos(), profile=self.config.profile, log=self._log
@@ -713,7 +718,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 lorebook_si.save_lorebook(path, self._book)
                 self._book_error = ""
             except OSError as exc:
-                self._book_error = f"世界书写盘失败：{exc}"
+                self._book_error = f"设定库写盘失败：{exc}"
                 self._log("error", "%s（条目仅在内存中生效，重启会丢失）", self._book_error)
         else:
             self._book = book
@@ -729,11 +734,11 @@ class SelfIdentityPlugin(MaiBotPlugin):
     async def _save_book(self) -> Tuple[bool, str]:
         """把内存世界书原子落盘（调用方须持锁）。"""
         if self._book is None:
-            return False, "世界书尚未初始化"
+            return False, "设定库尚未初始化"
         try:
             await asyncio.to_thread(lorebook_si.save_lorebook, self._lorebook_path(), self._book)
         except OSError as exc:
-            self._book_error = f"世界书写盘失败：{exc}"
+            self._book_error = f"设定库写盘失败：{exc}"
             self._log("error", self._book_error)
             return False, self._book_error
         self._book_error = ""
@@ -775,8 +780,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._legacy_warned = True
             self._log(
                 "warning",
-                "检测到 config 里的 [general] infos 被改动，但条目已迁到世界书（%s）——"
-                "这里的修改不会生效，请在侧栏「世界书」页编辑",
+                "检测到 config 里的 [general] infos 被改动，但条目已迁到设定库（%s）——"
+                "这里的修改不会生效，请在侧栏「设定库」页编辑",
                 self._lorebook_path(),
             )
 
@@ -971,8 +976,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
         "search_self_information",
         description=(
             "【回答任何关于你自己的问题前必须先调用本工具】"
-            "查询 Bot 自己的世界书设定（名字、外貌、性格、喜好、背景、人际关系、口癖等）。"
-            "世界书条目不会自动出现在上下文里——不调用本工具，你就等于不知道这些设定，"
+            "查询 Bot 自己的设定库（名字、外貌、性格、喜好、背景、人际关系、口癖等）。"
+            "设定条目不会自动出现在上下文里——不调用本工具，你就等于不知道这些设定，"
             "凭印象作答会出现人设漂移。"
             "当有人问“你是谁 / 你多大了 / 你喜欢什么 / 你从哪来”，"
             "或你要描述自己的形象、经历、偏好时，先调用本工具再回答。"
@@ -1011,7 +1016,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             entries = self._entries()
             if not entries:
                 return _unavailable_result(
-                    "世界书还没有任何条目。请管理员在侧栏「世界书」页新建条目，"
+                    "设定库还没有任何条目。请管理员在侧栏「设定库」页新建条目，"
                     "或在插件配置的「身份档案」节填写 profile（会生成常驻身份条目）。"
                 )
 
@@ -1047,7 +1052,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             kept, dropped = lorebook_si.apply_budget(hits, int(search_cfg.token_budget or 0))
             if not kept:
                 return _unavailable_result(
-                    "没有命中的世界书条目。可换个说法（用 query 传对方原话），"
+                    "没有命中的设定条目。可换个说法（用 query 传对方原话），"
                     "或用 title 按条目标题直接取；管理员也可在配置「检索」节追加同义词。"
                 )
             serialized = [
@@ -1072,7 +1077,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             }
         except Exception as exc:  # noqa: BLE001 - 工具异常必须转可读错误
             self._log("error", "search_self_information 异常：%s: %s", type(exc).__name__, exc)
-            return _unavailable_result(f"世界书检索暂时不可用：{type(exc).__name__}: {exc}")
+            return _unavailable_result(f"设定检索暂时不可用：{type(exc).__name__}: {exc}")
 
     # ---------------------------------------------------------- Tool：浏览图库
 
@@ -1377,8 +1382,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
     @Command(
         "persona_status",
-        description="查看世界书与图库状态（仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:世界书状态|人设状态|自我状态)\s*$",
+        description="查看设定库与图库状态（仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:设定库状态|设定状态|世界书状态|人设状态|自我状态)\s*$",
     )
     async def cmd_persona_status(self, **kwargs: Any) -> Tuple[bool, str, int]:
         """汇报世界书条目 / 常驻数 / 预算 / 图库 / 运行模式（仅管理员）。"""
@@ -1393,9 +1398,9 @@ class SelfIdentityPlugin(MaiBotPlugin):
             entries = self._entries()
             constants = [entry for entry in entries if entry.constant]
             lines = [
-                "📖 自我身份世界书状态",
+                "📖 自我设定库状态",
                 f"配置版本：{self.config.plugin.config_version}",
-                f"世界书条目：{len(entries)} 条（常驻 {len(constants)}，备查 "
+                f"设定条目：{len(entries)} 条（常驻 {len(constants)}，备查 "
                 f"{sum(1 for entry in entries if not entry.searchable)}，停用 "
                 f"{sum(1 for entry in entries if not entry.enabled)}）",
                 f"token 预算：{self.config.search.token_budget or '不限'}",
@@ -1410,7 +1415,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 f"条目文件：{self._lorebook_path()}",
             ]
             if self._book_error:
-                lines.append(f"⚠ 世界书异常：{self._book_error}")
+                lines.append(f"⚠ 设定库异常：{self._book_error}")
             lines.extend(self._gallery_status_lines())
             lines.extend(self._recognition_status_lines())
             return await self._reply(kwargs, "\n".join(lines))
@@ -1465,8 +1470,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
     @Command(
         "persona_refresh",
-        description="重扫图库并重载世界书（热生效，仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:世界书刷新|人设刷新|刷新人设)\s*$",
+        description="重扫图库并重载设定库（热生效，仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:设定库刷新|设定刷新|世界书刷新|人设刷新|刷新人设)\s*$",
     )
     async def cmd_persona_refresh(self, **kwargs: Any) -> Tuple[bool, str, int]:
         """重扫图库 + 重新读盘世界书 + 同步 profile 常驻条目（仅管理员）。"""
@@ -1480,14 +1485,14 @@ class SelfIdentityPlugin(MaiBotPlugin):
             count, stats = await self._refresh_gallery()
             entries = self._entries()
             lines = [
-                "🔄 世界书与图库已刷新",
-                f"世界书条目：{len(entries)} 条（常驻 {sum(1 for e in entries if e.constant)}）",
+                "🔄 设定库与图库已刷新",
+                f"设定条目：{len(entries)} 条（常驻 {sum(1 for e in entries if e.constant)}）",
                 f"人设图库：{count} 张（生成缩略图 {stats.get('generated', 0)} 张"
                 f"，失败 {stats.get('thumb_failed', 0)} 张）",
                 f"刷新时间：{self._format_ts(self._last_refresh_ts)}",
             ]
             if self._book_error:
-                lines.append(f"⚠ 世界书异常：{self._book_error}")
+                lines.append(f"⚠ 设定库异常：{self._book_error}")
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "cmd_persona_refresh 异常：%s: %s", type(exc).__name__, exc)
@@ -1500,7 +1505,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             book = lorebook_si.load_lorebook(path, log=self._log)
         except ValueError as exc:
             self._book_error = str(exc)
-            self._log("error", "世界书重新读盘失败（原文件已保留）：%s", exc)
+            self._log("error", "设定库重新读盘失败（原文件已保留）：%s", exc)
             return
         if book is None:
             self._book = lorebook_si.migrate_from_config(
@@ -1509,7 +1514,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             try:
                 lorebook_si.save_lorebook(path, self._book)
             except OSError as exc:
-                self._book_error = f"世界书写盘失败：{exc}"
+                self._book_error = f"设定库写盘失败：{exc}"
             return
         self._book = book
         self._book_error = ""
@@ -1542,8 +1547,8 @@ class SelfIdentityPlugin(MaiBotPlugin):
         # WebUI 世界书页拿到 Tuple 而不是 dict，直接崩。
         # 复现与回归见 tests/test_audit.py::test_component_names_are_globally_unique。
         "lorebook_entries",
-        description="列出世界书条目标题与关键词（仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:世界书|世界书清单|条目清单)\s*$",
+        description="列出设定条目标题与关键词（仅管理员）",
+        pattern=r"^\s*[/／]\s*(?:设定库|设定清单|世界书|世界书清单|条目清单)\s*$",
     )
     async def cmd_lorebook_entries(self, **kwargs: Any) -> Tuple[bool, str, int]:
         """文本条目清单（给人看；编辑请去 WebUI）。"""
@@ -1556,9 +1561,9 @@ class SelfIdentityPlugin(MaiBotPlugin):
             if not entries:
                 return await self._reply(
                     kwargs,
-                    "世界书还没有条目。请在侧栏「世界书」页新建，或在「身份档案」节填 profile。",
+                    "设定库还没有条目。请在侧栏「设定库」页新建，或在「身份档案」节填 profile。",
                 )
-            lines = [f"📖 世界书共 {len(entries)} 条（编辑请在侧栏「世界书」页）："]
+            lines = [f"📖 设定库共 {len(entries)} 条（编辑请在侧栏「设定库」页）："]
             for index, entry in enumerate(entries, start=1):
                 marks: List[str] = []
                 if entry.constant:
@@ -1577,7 +1582,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             return await self._reply(kwargs, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "cmd_lorebook_entries 异常：%s: %s", type(exc).__name__, exc)
-            return await self._reply(kwargs, f"读取世界书失败：{type(exc).__name__}: {exc}")
+            return await self._reply(kwargs, f"读取设定库失败：{type(exc).__name__}: {exc}")
 
     # ══════════════════════════════════════════════════════════ WebUI API（v1.5.0）
     #
@@ -1593,10 +1598,10 @@ class SelfIdentityPlugin(MaiBotPlugin):
         if self._book is None:
             await self._ensure_lorebook()
         if self._book is None:
-            return {"ok": False, "error": self._book_error or "世界书不可用"}
+            return {"ok": False, "error": self._book_error or "设定库不可用"}
         return None
 
-    @API("lorebook_list", description="分页列出世界书条目", version="1")
+    @API("lorebook_list", description="分页列出设定条目", version="1")
     async def api_lorebook_list(
         self, page: int = 1, search: str = "", **kwargs: Any
     ) -> Dict[str, Any]:
@@ -1703,7 +1708,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             payload["error"] = "没有切出任何条目：文档为空或全是无效行"
         return payload
 
-    @API("lorebook_save", description="新建或更新世界书条目", version="1")
+    @API("lorebook_save", description="新建或更新设定条目", version="1")
     async def api_lorebook_save(self, entry: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, Any]:
         """保存条目：``entry.id`` 为空 = 新建；否则按 id 覆盖。"""
         del kwargs
@@ -1718,7 +1723,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             async with self._book_lock:
                 book = self._book
                 if book is None:
-                    return {"ok": False, "error": "世界书不可用"}
+                    return {"ok": False, "error": "设定库不可用"}
                 existing = book.find(entry_id) if entry_id else None
                 if entry_id and existing is None:
                     return {"ok": False, "error": f"条目不存在：{entry_id}"}
@@ -1742,7 +1747,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "api_lorebook_save 异常：%s: %s", type(exc).__name__, exc)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    @API("lorebook_delete", description="删除世界书条目", version="1")
+    @API("lorebook_delete", description="删除设定条目", version="1")
     async def api_lorebook_delete(self, entry_id: str = "", **kwargs: Any) -> Dict[str, Any]:
         """按 id 删除条目（id 经正则校验，绝不参与路径拼接）。"""
         del kwargs
@@ -1760,7 +1765,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             ok, error = await self._save_book()
         return {"ok": True} if ok else {"ok": False, "error": error}
 
-    @API("lorebook_toggle", description="启用/停用世界书条目", version="1")
+    @API("lorebook_toggle", description="启用/停用设定条目", version="1")
     async def api_lorebook_toggle(self, entry_id: str = "", enabled: bool = True, **kwargs: Any) -> Dict[str, Any]:
         """切换条目启用状态（停用条目不参与检索与声明校验）。"""
         del kwargs
@@ -1779,7 +1784,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 return {"ok": False, "error": error}
             return {"ok": True, "entry": entry.to_dict()}
 
-    @API("lorebook_batch_toggle", description="批量启用/停用世界书条目（原子写盘）", version="1")
+    @API("lorebook_batch_toggle", description="批量启用/停用设定条目（原子写盘）", version="1")
     async def api_lorebook_batch_toggle(
         self, entry_ids: Optional[List[str]] = None, enabled: bool = True, **kwargs: Any
     ) -> Dict[str, Any]:
@@ -1808,7 +1813,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         async with self._book_lock:
             book = self._book
             if book is None:
-                return {"ok": False, "error": "世界书不可用"}
+                return {"ok": False, "error": "设定库不可用"}
             changed: List[str] = []
             missing: List[str] = []
             for target in wanted:
@@ -1825,7 +1830,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 return {"ok": False, "error": error}
             return {"ok": True, "changed": changed, "missing": missing, "enabled": bool(enabled)}
 
-    @API("lorebook_preview", description="试跑世界书检索（不写盘）", version="1")
+    @API("lorebook_preview", description="试跑设定检索（不写盘）", version="1")
     async def api_lorebook_preview(self, query: str = "", limit: int = 5, **kwargs: Any) -> Dict[str, Any]:
         """给管理员看「这句话会命中哪些条目、为什么命中、被预算挤掉哪些」。
 
@@ -2088,7 +2093,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         count, _stats = await self._refresh_gallery()
         return {"ok": True, "name": destination.name, "total": count, "tags": list(wanted)}
 
-    @API("diagnostics", description="世界书 / 图库 / 宿主人设漂移诊断", version="1")
+    @API("diagnostics", description="设定库 / 图库 / 宿主人设漂移诊断", version="1")
     async def api_diagnostics(self, **kwargs: Any) -> Dict[str, Any]:
         """诊断面板数据：本地状态 + ``personality.get_current`` **只读**漂移检测。
 

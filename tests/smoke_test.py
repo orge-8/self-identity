@@ -300,17 +300,17 @@ async def run_smoke(module: types.ModuleType) -> None:
 
     # ---- Command：四条命令（管理员载荷 + stream_id → 拦截级别 2）
     ok, text, level = await plugin.cmd_persona_status(**admin_payload())
-    check("/世界书状态 拦截级别=2", ok and level == 2, f"ok={ok} level={level}")
-    check("/世界书状态 文本完整", "世界书条目：" in text and "人设图库" in text, text[:200])
-    check("/世界书状态 报工具检索模式", "运行模式：工具检索" in text and "不自动注入" in text, text[-300:])
-    check("/世界书状态 报联动对象", "图像判定：联动角色识别插件" in text and "小镜" in text, text[-260:])
-    check("/世界书状态 附识别指引", "recognize_character_image" in text and "behavior_style" in text, text[-300:])
+    check("/设定库状态 拦截级别=2", ok and level == 2, f"ok={ok} level={level}")
+    check("/设定库状态 文本完整", "设定条目：" in text and "人设图库" in text, text[:200])
+    check("/设定库状态 报工具检索模式", "运行模式：工具检索" in text and "不自动注入" in text, text[-300:])
+    check("/设定库状态 报联动对象", "图像判定：联动角色识别插件" in text and "小镜" in text, text[-260:])
+    check("/设定库状态 附识别指引", "recognize_character_image" in text and "behavior_style" in text, text[-300:])
     ok, text, level = await plugin.cmd_persona_refresh(**admin_payload())
-    check("/世界书刷新 成功", ok and "已刷新" in text and level == 2, text[:160])
+    check("/设定库刷新 成功", ok and "已刷新" in text and level == 2, text[:160])
     ok, text, level = await plugin.cmd_persona_gallery(**admin_payload())
     check("/人设图库 清单", ok and "persona_0.png" in text and level == 2, text[:200])
     ok, text, level = await plugin.cmd_lorebook_entries(**admin_payload())
-    check("/世界书 条目清单", ok and "我是谁" in text and "喜欢的食物" in text and level == 2, text[:220])
+    check("/设定库 条目清单", ok and "我是谁" in text and "喜欢的食物" in text and level == 2, text[:220])
     check("send.text 已捕获 4 次", len(host.sent_texts) == 4, f"实际 {len(host.sent_texts)}")
     check("4 条命令跑完仍零 llm.generate", host.calls_of("llm.generate") == [],
           str(host.calls_of("llm.generate"))[:160])
@@ -678,7 +678,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("配置页存在 [general] 节", bool(general) and str(general.get("title", "")).startswith("自我信息"),
           str(general.get("title")))
     check("配置页有权限节", "admin" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
-    check("配置页有世界书节", "lorebook" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
+    check("配置页有设定库节", "lorebook" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
     check("配置页已删 max_card_chars",
           "max_card_chars" not in ((schema.get("sections") or {}).get("profile", {}).get("fields") or {}),
           str(sorted(((schema.get("sections") or {}).get("profile", {}).get("fields") or {}))))

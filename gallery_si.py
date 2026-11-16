@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import random
 import re
-import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -401,8 +400,3 @@ def render_gallery_text(records: List[SelfImageRecord], thumbnail_ready_label: s
             "带「默认」标签的那张是基准参考图。"
         )
     return "\n".join(lines)
-
-
-def refresh_timestamp() -> float:
-    """取当前时间戳（独立出来方便测试注入）。"""
-    return time.time()

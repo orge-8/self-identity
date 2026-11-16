@@ -43,6 +43,7 @@ def _load_plugin_package() -> types.ModuleType:
 
 
 MODULE = _load_plugin_package()
+lorebook_si = MODULE.lorebook_si
 fetch_si = MODULE.fetch_si
 gallery_si = MODULE.gallery_si
 identity_si = MODULE.identity_si
@@ -494,6 +495,147 @@ def test_changelog_referenced_test_names_exist():
     ]
     assert probe_names, "退役标注判据失效，本用例是假绿"
     assert RETIRED_MARKER in (probe_line + RETIRED_MARKER)
+
+
+def test_display_rename_keeps_plugin_id_and_data_dir():
+    """★ v1.9.1：显示名改「自我设定库」，但**插件 ID 绝不能跟着改**。
+
+    宿主源码事实（`plugin_runtime/runner/plugin_paths.py::build_plugin_paths`）：
+    ``data_dir = <项目根>/data/plugins/<plugin_id>/``。
+    改 ID ⇒ 真机换到一个空目录 ⇒ **lorebook.json 里全部设定瞬间「消失」**
+    （文件还在旧目录，但插件读不到，用户看到的就是设定丢了）。
+
+    所以本用例把三件事钉死：
+    1. `PLUGIN_ID` 与 manifest.id 一致且仍是历史值（改它必须是有意识的数据迁移）；
+    2. 显示名（manifest.name / webui workspace_title）已是新名；
+    3. 落盘文件名仍是 lorebook.json（改名同样会让旧数据读不到）。
+    """
+    manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
+    assert MODULE.PLUGIN_ID == "org.mai-mai.self-identity", (
+        "插件 ID 变了！宿主 data_dir 绑定 ID，改它会让真机设定库变空库"
+    )
+    assert manifest["id"] == MODULE.PLUGIN_ID
+    assert manifest["name"] == "自我设定库", "显示名应为「自我设定库」"
+    assert manifest["urls"]["repository"].endswith("/self-identity"), "仓库名刻意不改"
+
+    declaration = json.loads((PLUGIN_DIR / "webui.json").read_text(encoding="utf-8"))
+    assert declaration["workspace_title"] == "自我设定库"
+    assert lorebook_si.LOREBOOK_FILENAME == "lorebook.json", (
+        "落盘文件名变了会让旧数据读不到（等同丢数据）"
+    )
+
+
+def test_command_aliases_are_unambiguous_and_backward_compatible():
+    """★ v1.9.1：改名加了新命令别名，必须**新旧都能用且互不抢匹配**。
+
+    风险很具体：`/设定库` 是清单命令的别名，而 `/设定库状态` 是状态命令。
+    正则交替分支若让短名先匹配、又漏了 `$` 锚点，`/设定库状态` 就会被
+    清单命令吃掉。冒烟是**直调方法**的，跑不到正则，只能靠本用例拦。
+
+    同时钉住旧命令不失效——真机用户与宿主 behavior_style 里可能还写着旧名。
+    """
+    import inspect
+
+    patterns = {}
+    for name in ("cmd_persona_status", "cmd_persona_refresh", "cmd_persona_gallery", "cmd_lorebook_entries"):
+        fn = getattr(MODULE.SelfIdentityPlugin, name)
+        src = inspect.getsource(fn)
+        found = re.search(r'pattern=r"([^"]+)"', src)
+        assert found, f"{name} 没找到 pattern"
+        patterns[name] = found.group(1)
+
+    expected = {
+        "/设定库状态": "cmd_persona_status",
+        "/设定状态": "cmd_persona_status",
+        "/世界书状态": "cmd_persona_status",
+        "/人设状态": "cmd_persona_status",
+        "/自我状态": "cmd_persona_status",
+        "/设定库刷新": "cmd_persona_refresh",
+        "/设定刷新": "cmd_persona_refresh",
+        "/世界书刷新": "cmd_persona_refresh",
+        "/人设刷新": "cmd_persona_refresh",
+        "/刷新人设": "cmd_persona_refresh",
+        "/设定库": "cmd_lorebook_entries",
+        "/设定清单": "cmd_lorebook_entries",
+        "/世界书": "cmd_lorebook_entries",
+        "/世界书清单": "cmd_lorebook_entries",
+        "/条目清单": "cmd_lorebook_entries",
+        "/人设图库": "cmd_persona_gallery",
+        "/图库清单": "cmd_persona_gallery",
+    }
+    for command, want in expected.items():
+        hits = [name for name, pattern in patterns.items() if re.match(pattern, command)]
+        assert hits == [want], f"{command} 匹配到 {hits}，应恰好是 [{want}]"
+        # 全角斜杠与前导空格也要认
+        assert re.match(patterns[want], "／ " + command[1:]), f"{command} 的全角/空格变体不认"
+
+    # 反向探针：确认「唯一匹配」判据有牙——去掉 $ 锚点后 /设定库状态 会被清单吃掉
+    loose = patterns["cmd_lorebook_entries"].replace(r"\s*$", "")
+    assert re.match(loose, "/设定库状态"), "锚点探针失效，本用例是假绿"
+
+
+def test_no_dead_public_helpers_left_behind():
+    """★ v1.9.1：大切除之后不许留下没人调用的残件。
+
+    v1.9.0 删掉整条 LLM 链路（draft_si.py 837 行 + plugin.py 417 行）后，
+    实测扫出两个零引用的 leftovers：`gallery_si.refresh_timestamp`
+    （注释写着「独立出来方便测试注入」，但**没有任何测试注入它**）与
+    `identity_si.ClaimVerdict.is_conflict`（调用方一律直接比 `state`）。
+
+    死代码的坏处不是占几行，而是**让读者以为它有用**：下一个人会照着
+    「方便测试注入」的注释去写注入，或者以为 `is_conflict` 是推荐入口。
+
+    判据：模块级函数与类方法，在**全部 .py（含 tests）**里除定义处外
+    零出现即判死。豁免两类真实存在的情形：
+    - 装饰器注册的钩子（pydantic `field_validator` 等，如 `_split_keyword_string`）；
+    - 组件入口（`@Tool` / `@Command` / `@API` / 生命周期）由宿主按名调用。
+    """
+    import ast
+
+    sources = {p: p.read_text(encoding="utf-8") for p in sorted(PLUGIN_DIR.glob("*.py"))}
+    sources.update({p: p.read_text(encoding="utf-8") for p in sorted((PLUGIN_DIR / "tests").glob("*.py"))})
+    assert sources, "没扫到源码，用例本身失效"
+
+    hook_decorators = {"field_validator", "validator", "model_validator", "Tool", "Command", "API", "HookHandler"}
+    lifecycle = {"on_load", "on_unload", "on_config_update", "get_components", "build_default_config", "create_plugin"}
+
+    def _decorator_names(node) -> set:
+        names = set()
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Attribute):
+                names.add(target.attr)
+            elif isinstance(target, ast.Name):
+                names.add(target.id)
+        return names
+
+    dead: List[str] = []
+    for path in sorted(PLUGIN_DIR.glob("*.py")):
+        tree = ast.parse(sources[path])
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            name = node.name
+            if name.startswith("__") or name in lifecycle:
+                continue
+            if _decorator_names(node) & hook_decorators:
+                continue
+            uses = 0
+            for text in sources.values():
+                uses += len(re.findall(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text))
+                uses -= len(re.findall(r"def\s+" + re.escape(name) + r"\s*\(", text))
+            if uses == 0:
+                dead.append(f"{path.name}::{name}")
+
+    assert not dead, f"存在零引用的死代码（删掉，或说明为何保留）：{dead}"
+
+    # 判别力探针：确认「零引用」判据真的能抓到死函数，而不是恒真
+    probe_src = "def ghost_helper_never_called():\n    return 1\n"
+    probe_tree = ast.parse(probe_src)
+    probe_name = next(n.name for n in ast.walk(probe_tree) if isinstance(n, ast.FunctionDef))
+    probe_uses = len(re.findall(r"(?<!\w)" + re.escape(probe_name) + r"(?!\w)", probe_src))
+    probe_uses -= len(re.findall(r"def\s+" + re.escape(probe_name) + r"\s*\(", probe_src))
+    assert probe_uses == 0, "死代码判据失效，本用例是假绿"
 
 
 def test_no_hardcoded_credentials_or_absolute_paths():

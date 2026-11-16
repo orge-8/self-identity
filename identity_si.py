@@ -317,10 +317,6 @@ class ClaimVerdict:
     conflicts: Tuple[str, ...] = ()
     claim: str = ""
 
-    @property
-    def is_conflict(self) -> bool:
-        return self.state == CLAIM_CONFLICT
-
     def summary(self) -> str:
         """给模型看的一句话结论 + 依据。"""
         lines = [f"判定：{self.state}"]
@@ -333,7 +329,7 @@ class ClaimVerdict:
             lines.append("冲突点：")
             lines.extend(f"  - {item}" for item in self.conflicts)
         if self.state == CLAIM_NO_RECORD and not self.conflicts:
-            lines.append("档案里没有相关内容；如需补充，请在 WebUI 的 infos / profile 里登记。")
+            lines.append("设定库里没有相关内容；如需补充，请管理员在 WebUI 的「设定库」页新建条目。")
         return "\n".join(lines)
 
 

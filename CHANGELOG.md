@@ -15,6 +15,93 @@
 
 ---
 
+## v1.9.1（2026-11-16）
+
+**一句话**：显示名从「自我身份世界书」改为 **「自我设定库」**（贴合 v1.9.0 的按需检索定位），
+并对照 GitHub 仓库清理死代码与运行时残留。**插件 ID、仓库名、落盘文件名一律不动**。
+
+### 为什么只改显示名，不改 ID
+
+宿主源码事实（`plugin_runtime/runner/plugin_paths.py::build_plugin_paths`）：
+
+```python
+data_dir = ensure_child_path(data_root / safe_plugin_id, data_root)   # data/plugins/<plugin_id>/
+```
+
+**改 ID ⇒ 真机换到一个空目录 ⇒ lorebook.json 里的设定全部「消失」**（文件还在旧目录，但插件读不到）。
+同理 `lorebook.json` 文件名也不能改。所以本次只动「人看的名字」：
+
+| 改了 | 没改（刻意） |
+| --- | --- |
+| `manifest.name` → 自我设定库 | 插件 ID `org.mai-mai.self-identity` |
+| `webui.json` workspace_title / 页标题 | 仓库名 `orge-8/self-identity` |
+| 三页 WebUI 可见文案、配置页 label/hint | 落盘文件名 `lorebook.json` |
+| 工具描述、命令输出、日志、错误提示 | 代码内部术语 lorebook / `*_si` 模块名 |
+| README 产品名、命令表、故障排查文案 | 组件名（`lorebook_*`，改名等于换组件） |
+
+### 命令别名：加新名，旧名全部保留
+
+| 命令 | 新别名 | 旧别名（仍可用） |
+| --- | --- | --- |
+| 状态 | `/设定库状态`、`/设定状态` | `/世界书状态`、`/人设状态`、`/自我状态` |
+| 刷新 | `/设定库刷新`、`/设定刷新` | `/世界书刷新`、`/人设刷新`、`/刷新人设` |
+| 清单 | `/设定库`、`/设定清单` | `/世界书`、`/世界书清单`、`/条目清单` |
+| 图库 | 不变 | `/人设图库`、`/图库清单` |
+
+**17 个别名逐一验证唯一匹配**（含全角斜杠与前导空格变体）。
+风险点很具体：`/设定库` 是清单别名，`/设定库状态` 是状态命令——
+正则若漏 `$` 锚点，状态命令会被清单吃掉。冒烟是**直调方法**的跑不到正则，
+所以新增 `test_command_aliases_are_unambiguous_and_backward_compatible` 专门拦这一类。
+
+### 清理（对照 GitHub 远端 + AST 死代码扫描）
+
+远端 `origin/main` 仍停在 **v1.3.3**（含早已删除的 `compare_si.py`、caps 里还有 `llm.generate`
+与 `message.get_recent`）。本地已无这些文件，**push 时会随本次提交一并消失**（本轮按边界不 push）。
+
+AST 扫全部模块级函数与类方法（含 tests 在内统计引用），抓出并删除 2 处死代码：
+
+| 删除项 | 为什么是死的 |
+| --- | --- |
+| `gallery_si.refresh_timestamp()` | docstring 写着「独立出来方便测试注入」，但**没有任何测试注入它**；连带删掉已无用的 `import time` |
+| `identity_si.ClaimVerdict.is_conflict` | 零引用 property，调用方一律直接比 `state == CLAIM_CONFLICT` |
+
+**刻意保留**：`plugin.py::_split_keyword_string` 虽然「零引用」，但它是 pydantic
+`@field_validator` 装饰器注册的钩子，删了会让「关键词写成字符串」的旧配置解析失败。
+新守卫因此豁免装饰器注册与组件入口两类。
+
+另修正一处过时文案：`verify_self_claim` 无记录时仍提示「请在 WebUI 的 infos / profile 里登记」
+（v1.5.0 起 infos 已只读兼容），改为「请管理员在 WebUI 的「设定库」页新建条目」。
+
+运行时残留：清理 `.pytest_tmp`（23 MB 用例临时目录）与 `.pytest_cache`，目录体积 **23 MB → 3.2 MB**；
+`.gitignore` 补 `.pytest_tmp/`。核对 `git ls-files` 无多余跟踪文件。
+
+### 新增守卫（都做了反向验证）
+
+| 用例 | 钉住什么 | 反向验证 |
+| --- | --- | --- |
+| `test_display_rename_keeps_plugin_id_and_data_dir` | ID / 仓库名 / 落盘文件名不得随显示名改 | 把 `PLUGIN_ID` 改成别的值 → **FAILED** ✅ |
+| `test_command_aliases_are_unambiguous_and_backward_compatible` | 17 别名唯一匹配 + 旧名不失效 + 全角变体 | 去掉清单命令的 `$` 锚点 → **FAILED** ✅ |
+| `test_no_dead_public_helpers_left_behind` | 零引用函数不得留下（豁免装饰器钩子与组件入口） | 塞回一个死函数 → **FAILED** ✅ |
+
+三条用例都内置判别力探针，防「判据恒真」型假绿。
+
+### 交付实测（2026-11-16）
+
+| 项目 | 结果 |
+| --- | --- |
+| devkit `gate.sh`（唯一入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 57 / WARN 0 / FAIL 0） |
+| 全量 pytest（SDK 2.23.0 隔离） | **203 passed / 0 failed**（v1.9.0 为 200，新增 3 条守卫） |
+| 包式加载冒烟 | **PASS 161 / FAIL 0** |
+| MaiBot **v1.4.5** 官方宿主 `PluginLoader` 探针 | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`PLUGIN_VERSION=1.9.1` |
+
+### 升级注意
+
+- `config_version` → `1.9.1`；**组件数与 capabilities 不变（21 / 4）**，配置结构零变化，数据一行不动。
+- 侧栏工作区名与页签名会变成「自我设定库」，**旧命令全部继续可用**，宿主 `behavior_style` 里写的旧引导语不用改。
+- 建议完整重启以加载新代码（虽然本次没有组件/能力面变更）。
+
+---
+
 ## v1.9.0（2026-11-16）
 
 **一句话**：定位调整——从「注入式世界书」改成**按需检索的自我设定库**（像记忆库一样，Bot 想查哪条查哪条），

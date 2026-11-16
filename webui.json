@@ -1,12 +1,12 @@
 {
   "schema_version": 2,
   "required_capabilities": ["custom_pages", "image_upload", "structured_arguments"],
-  "workspace_title": "自我身份世界书",
+  "workspace_title": "自我设定库",
   "pages": [
     {
       "id": "lorebook",
       "mode": "custom",
-      "title": "世界书",
+      "title": "设定库",
       "description": "管理 Bot 的自我设定条目：关键词、常驻、备查与 token 预算试跑；粘贴整篇设定文档按规则批量导入（零 LLM）。条目落 data/plugins 目录，整目录替换不丢。",
       "icon": "list",
       "entry": "webui/lorebook.html",
@@ -65,7 +65,7 @@
         "remove": {
           "api": "lorebook_delete",
           "version": "1",
-          "confirmation": "确认删除该世界书条目？",
+          "confirmation": "确认删除该设定条目？",
           "parameters": {
             "entry_id": { "type": "string", "required": true, "max_length": 64 }
           }
@@ -145,7 +145,7 @@
       "id": "diagnostics",
       "mode": "custom",
       "title": "诊断",
-      "description": "世界书统计、落盘路径、图库状态，以及与宿主当前人设的只读漂移比对（不修改任何宿主配置）。",
+      "description": "设定库统计、落盘路径、图库状态，以及与宿主当前人设的只读漂移比对（不修改任何宿主配置）。",
       "icon": "chart",
       "entry": "webui/diagnostics.html",
       "layout": "document",
