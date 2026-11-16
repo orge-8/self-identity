@@ -71,6 +71,7 @@
     background: var(--si-soft); color: var(--si-fg); white-space: nowrap; }
   .si-badge-const { border-color: var(--si-accent); color: var(--si-accent); }
   .si-badge-off { border-color: var(--si-warn); color: var(--si-warn); }
+  .si-badge-ref { border-color: var(--si-primary); color: var(--si-primary); }
   .si-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
   .si-input, .si-select, .si-textarea { padding: 7px 11px; border-radius: calc(var(--si-radius) - 4px);
     border: 1px solid var(--si-border); background: var(--si-bg); color: var(--si-fg);
@@ -79,7 +80,6 @@
   .si-field { margin-bottom: 12px; }
   .si-label { display: block; font-size: 12px; color: var(--si-muted); margin-bottom: 5px; }
   .si-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .si-grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
   .si-entry { border: 1px solid var(--si-border); border-radius: calc(var(--si-radius) - 2px);
     padding: 12px 14px; margin-bottom: 10px; background: var(--si-bg); }
   .si-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
@@ -97,20 +97,16 @@
     background: var(--si-bg); border: 1px solid var(--si-border);
     border-radius: calc(var(--si-radius) - 4px); padding: 12px; max-height: 340px; overflow: auto; }
   .si-pager { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 12px; font-size: 12.5px; color: var(--si-muted); }
-  /* ── LLM 辅助拆解（v1.6.0）：默认整块隐藏，配置开启后才显示 */
-  .si-draft { display: none; }
-  .si-draft.active { display: block; }
+  /* ── 批量导入（v1.9.0，纯规则切分、零 LLM）：草稿需逐条过审 */
   .si-badge-unverified { border-color: var(--si-warn); color: var(--si-warn); background: rgba(196,138,20,.10); font-weight: 650; }
   .si-badge-done { border-color: var(--si-accent); color: var(--si-accent); }
   .si-draft-card { border: 1px solid var(--si-border); border-left: 3px solid var(--si-warn);
     border-radius: calc(var(--si-radius) - 2px); padding: 12px 14px; margin-bottom: 10px; background: var(--si-bg); }
   .si-draft-card.done { border-left-color: var(--si-accent); opacity: .6; }
   .si-draft-card.dropped { display: none; }
-  .si-draft-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 8px; }
-  .si-draft-col-label { font-size: 11px; color: var(--si-muted); margin-bottom: 4px; font-weight: 600; }
   .si-draft-text { font-size: 12.5px; white-space: pre-wrap; line-height: 1.6;
     background: var(--si-surface); border: 1px solid var(--si-border);
-    border-radius: calc(var(--si-radius) - 4px); padding: 8px 10px; max-height: 9em; overflow: auto; }
+    border-radius: calc(var(--si-radius) - 4px); padding: 8px 10px; max-height: 9em; overflow: auto; margin-top: 8px; }
   .si-draft-src { font-family: var(--si-font-mono); font-size: 11.5px; color: var(--si-muted); }
   .si-counter { font-size: 11.5px; color: var(--si-muted); font-family: var(--si-font-mono); }
   .si-counter.over { color: var(--si-danger); font-weight: 650; }
@@ -122,7 +118,7 @@
       <div class="si-brand-icon" aria-hidden="true">书</div>
       <div>
         <h1 class="si-brand-title">世界书 · Bot 的自我设定条目</h1>
-        <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）</div>
+        <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）· 全链路零 LLM</div>
       </div>
     </div>
     <div class="si-nav">
@@ -139,48 +135,53 @@
     条目保存在宿主 <code>data/plugins/</code> 下的 <code>lorebook.json</code>（不在插件目录里，整目录替换不丢）。
     <strong>模型不主动调 <code>search_self_information</code> 时，条目不会进上下文</strong>——
     建议在宿主 <code>[personality] behavior_style</code> 里写一句「回答关于自己的问题前先查世界书」。
+    检索是<strong>本地语义检索</strong>：「你多高」能查到「身高」条目（同义词搭桥），专属说法可在配置「检索」节追加同义词。
   </div>
 
   <div class="si-kpi-row">
     <div class="si-kpi"><div class="si-kpi-label">条目总数</div><div class="si-kpi-value" id="si-k-total">—</div>
       <div class="si-kpi-sub" id="si-k-shown">当前筛选 —</div></div>
     <div class="si-kpi"><div class="si-kpi-label">token 预算</div><div class="si-kpi-value" id="si-k-budget">—</div>
-      <div class="si-kpi-sub">常驻先占位，priority 大的先保留</div></div>
-    <div class="si-kpi"><div class="si-kpi-label">分组</div><div class="si-kpi-value" id="si-k-groups">—</div>
+      <div class="si-kpi-sub">常驻先占位，分数高的先保留</div></div>
+    <div class="si-kpi"><div class="si-kpi-label">备查条目</div><div class="si-kpi-value" id="si-k-refs">—</div>
       <div class="si-kpi-sub" id="si-k-path">—</div></div>
   </div>
 
-  <section class="si-card si-draft" id="si-draft">
+  <section class="si-card" id="si-import">
     <div class="si-card-header">
-      <h2 class="si-card-title">LLM 辅助拆解 / 摘要</h2>
+      <h2 class="si-card-title">批量导入（规则切分 · 零 LLM）</h2>
       <div class="si-nav">
-        <span class="si-badge" id="si-draft-model">—</span>
+        <span class="si-badge">确定性切分，不扩写不编造</span>
         <span class="si-badge si-badge-unverified">草稿需逐条过审</span>
       </div>
     </div>
     <div class="si-note" style="margin-bottom:12px">
-      粘贴一段设定文档，两种模式：<strong>拆解</strong>＝只搬运不扩写，每条附原文摘录，
-      对不上原文的自动丢弃；<strong>生成摘要</strong>＝<em>允许概括改写</em>，每条标注来源段号，
-      与所标段落对不上的自动丢弃（改写可能失真，<strong>务必逐条核对</strong>）。
+      粘贴整篇设定文档，选一种切法：<strong>字段模式</strong>＝识别「姓名：鸣澜」这类字段行，
+      一条一行（<strong>推荐</strong>，标题就是字段名，检索命中率最高），其余文字聚合成备查条目；
+      <strong>段落模式</strong>＝按行聚合成段，适合叙事/对话体；<strong>整篇模式</strong>＝整篇存 1 条备查。
+      超过 <span id="si-import-ref">200</span> 字的条目自动标「备查」（不参与打分检索，按标题仍可取全文）。
       <strong>草稿只存在本页面内存里，刷新即丢失</strong>；必须点「编辑这条」核对后保存，才会写入世界书。
-      文档上限 <span id="si-draft-limit">4000</span> 字。
-      <strong>任务在后台跑</strong>（时限 <span id="si-draft-timeout">90</span> 秒），慢模型也能用；
-      期间可以离开本页，但<strong>刷新会丢失未保存的草稿</strong>。
+      文档上限 <span id="si-import-limit">20000</span> 字，单次最多 <span id="si-import-max">60</span> 条。
     </div>
     <div class="si-field">
-      <label class="si-label" for="si-draft-input">设定文档</label>
-      <textarea class="si-textarea" id="si-draft-input" maxlength="4000"
-        placeholder="粘贴人设文档原文，例如：鸣澜是 FMInfinity 共鸣电台的无线电技术员……"></textarea>
+      <label class="si-label" for="si-import-input">设定文档</label>
+      <textarea class="si-textarea" id="si-import-input" maxlength="20000"
+        placeholder="粘贴人设文档原文，例如：&#10;姓名：鸣澜&#10;身高：168cm&#10;体重：51KG&#10;……"></textarea>
     </div>
     <div class="si-toolbar">
-      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-draft-run">拆解（只搬运）</button>
-      <button type="button" class="si-btn si-btn-sm" id="si-summary-run">生成摘要（允许改写）</button>
-      <button type="button" class="si-btn si-btn-sm si-btn-danger" id="si-draft-cancel" style="display:none">取消任务</button>
-      <button type="button" class="si-btn si-btn-sm" id="si-draft-clear">清空草稿</button>
-      <span class="si-counter" id="si-draft-count">0 / 4000</span>
-      <span class="si-badge" id="si-draft-usage">—</span>
+      <select class="si-select" id="si-import-mode" style="max-width:220px">
+        <option value="field">字段模式（推荐：字段行→条目）</option>
+        <option value="paragraph">段落模式（叙事/对话体）</option>
+        <option value="whole">整篇模式（全文备查）</option>
+      </select>
+      <input class="si-input" id="si-import-title" style="max-width:200px" maxlength="60"
+        placeholder="整篇模式的标题（可留空）">
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-import-run">切分导入</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-import-clear">清空草稿</button>
+      <span class="si-counter" id="si-import-count">0 / 20000</span>
+      <span class="si-badge" id="si-import-stat">—</span>
     </div>
-    <div id="si-draft-list"></div>
+    <div id="si-import-list"></div>
   </section>
 
   <section class="si-card si-editor" id="si-editor">
@@ -191,36 +192,15 @@
         <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-save">保存</button>
       </div>
     </div>
-    <div class="si-grid2">
-      <div class="si-field"><label class="si-label" for="si-f-title">标题</label>
-        <input class="si-input" id="si-f-title" maxlength="120" placeholder="如「喜欢的食物」"></div>
-      <div class="si-field"><label class="si-label" for="si-f-group">分组</label>
-        <input class="si-input" id="si-f-group" maxlength="40" placeholder="如「喜好」「背景」"></div>
-    </div>
+    <div class="si-field"><label class="si-label" for="si-f-title">标题</label>
+      <input class="si-input" id="si-f-title" maxlength="120" placeholder="如「身高」「喜欢的食物」"></div>
     <div class="si-field"><label class="si-label" for="si-f-content">正文（会原样进模型上下文）</label>
       <textarea class="si-textarea" id="si-f-content" maxlength="20000" placeholder="用陈述句写设定，别写指令"></textarea></div>
-    <div class="si-grid2">
-      <div class="si-field"><label class="si-label" for="si-f-keys">主关键词（逗号分隔，OR 命中）</label>
-        <input class="si-input" id="si-f-keys" placeholder="食物,喜欢,吃什么"></div>
-      <div class="si-field"><label class="si-label" for="si-f-secondary">次要关键词（逗号分隔）</label>
-        <input class="si-input" id="si-f-secondary" placeholder="可留空"></div>
-    </div>
-    <div class="si-grid3">
-      <div class="si-field"><label class="si-label" for="si-f-logic">次要逻辑</label>
-        <select class="si-select" id="si-f-logic">
-          <option value="and">AND（全部出现）</option>
-          <option value="or">OR（任一出现）</option>
-          <option value="not">NOT（出现即排除）</option>
-        </select></div>
-      <div class="si-field"><label class="si-label" for="si-f-priority">优先级（大的先保留）</label>
-        <input class="si-input" id="si-f-priority" type="number" min="0" max="10000" value="100"></div>
-      <div class="si-field"><label class="si-label" for="si-f-order">插入顺序（小的在前）</label>
-        <input class="si-input" id="si-f-order" type="number" min="0" max="10000" value="100"></div>
-      <div class="si-field"><label class="si-label" for="si-f-depth">扫描深度（0=不限）</label>
-        <input class="si-input" id="si-f-depth" type="number" min="0" max="1000" value="0"></div>
-    </div>
+    <div class="si-field"><label class="si-label" for="si-f-keys">关键词（逗号分隔，可留空——标题与正文也参与检索）</label>
+      <input class="si-input" id="si-f-keys" placeholder="身高,多高,个子"></div>
     <div class="si-toolbar">
       <label class="si-check"><input type="checkbox" id="si-f-constant"> 常驻（每次检索都参与）</label>
+      <label class="si-check"><input type="checkbox" id="si-f-searchable" checked> 参与检索（不勾＝备查：只按标题取，不参与打分）</label>
       <label class="si-check"><input type="checkbox" id="si-f-enabled" checked> 启用</label>
       <span class="si-badge" id="si-f-tokens">约 0 token</span>
     </div>
@@ -231,7 +211,6 @@
       <span class="si-badge" id="si-mode">工具检索（不自动注入）</span></div>
     <div class="si-toolbar">
       <input class="si-input" id="si-search" style="max-width:240px" placeholder="搜索标题 / 正文 / 关键词">
-      <select class="si-select" id="si-group" style="max-width:180px"><option value="">全部分组</option></select>
       <button type="button" class="si-btn si-btn-sm" id="si-filter">筛选</button>
       <button type="button" class="si-btn si-btn-sm" id="si-reload">刷新</button>
     </div>
@@ -253,21 +232,20 @@
     <div class="si-card-header"><h2 class="si-card-title">命中试跑</h2>
       <span class="si-badge">只读，不写盘</span></div>
     <div class="si-toolbar">
-      <input class="si-input" id="si-pv-query" style="max-width:360px" placeholder="输入一句用户可能说的话，如「你喜欢吃什么呀」">
+      <input class="si-input" id="si-pv-query" style="max-width:360px" placeholder="输入一句用户可能说的话，如「澜姐，你多高？」">
       <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-pv-run">试跑</button>
       <span class="si-badge" id="si-pv-tokens">—</span>
     </div>
-    <div class="si-pre" id="si-pv-out">输入一句话后点「试跑」，可看到命中条目、命中原因与被预算挤掉的条目。</div>
+    <div class="si-pre" id="si-pv-out">输入一句话后点「试跑」，可看到同义词扩展、命中条目、命中原因与被预算挤掉的条目。</div>
   </section>
 </div>
 
 <script>
 (function () {
   var state = {
-    page: 1, totalPages: 1, editing: null, groups: [],
-    drafts: [], draftSource: '', draftSeq: 0, draftMode: '',
-    // v1.7.0 后台拆解：job id / 轮询定时器 / 时限与间隔（均由后端下发）
-    draftJobId: '', draftTimer: 0, draftTimeout: 90, draftPollMs: 2000,
+    page: 1, totalPages: 1, editing: null,
+    // v1.9.0 批量导入：草稿只活在页面内存，刷新即丢；保存走既有 save 绑定
+    drafts: [], draftSeq: 0, importLimit: 20000,
     // v1.8.0：批量启停选中集合（按条目 id，跨刷新保留）/ 本页 id 快照 / 批量请求中
     selected: {}, pageIds: [], batchBusy: false
   };
@@ -300,32 +278,20 @@
     text($('si-k-total'), data.all_total);
     text($('si-k-shown'), '当前筛选 ' + data.total + ' 条');
     text($('si-k-budget'), data.token_budget ? data.token_budget : '不限');
-    text($('si-k-groups'), (data.groups || []).length);
+    var refs = (data.entries || []).filter(function (e) { return e.searchable === false; }).length;
+    text($('si-k-refs'), refs + '（本页）');
     text($('si-k-path'), data.path || '');
     text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
     if (data.error) fail(data.error);
-    applyDraftConfig(data.llm_assist);
+    applyImportConfig(data.import_assist);
     // v1.8.0：快照本页 id（全选本页只作用于当前页）
     state.pageIds = (data.entries || []).map(function (entry) { return entry.id; });
     updateBatchBar();
 
-    var select = $('si-group');
-    var current = select.value;
-    select.textContent = '';
-    var all = document.createElement('option');
-    all.value = ''; all.textContent = '全部分组';
-    select.appendChild(all);
-    (data.groups || []).forEach(function (name) {
-      var option = document.createElement('option');
-      option.value = name; option.textContent = name;
-      select.appendChild(option);
-    });
-    select.value = current;
-
     if (!data.entries || !data.entries.length) {
       var empty = document.createElement('div');
       empty.className = 'si-empty';
-      empty.textContent = '没有条目。点右上角「+ 新建条目」开始，或在插件配置的「身份档案」节填 profile 生成常驻身份条目。';
+      empty.textContent = '没有条目。点右上角「+ 新建条目」开始，或用上方「批量导入」粘贴整篇设定文档。';
       box.appendChild(empty);
       updateBatchBar();  // 空页隐藏批量条，避免残留计数
       return;
@@ -357,15 +323,15 @@
         badge.className = 'si-badge si-badge-const'; badge.textContent = '常驻';
         head.appendChild(badge);
       }
+      if (entry.searchable === false) {
+        var ref = document.createElement('span');
+        ref.className = 'si-badge si-badge-ref'; ref.textContent = '备查';
+        head.appendChild(ref);
+      }
       if (!entry.enabled) {
         var off = document.createElement('span');
         off.className = 'si-badge si-badge-off'; off.textContent = '停用';
         head.appendChild(off);
-      }
-      if (entry.group) {
-        var group = document.createElement('span');
-        group.className = 'si-badge'; group.textContent = entry.group;
-        head.appendChild(group);
       }
       var actions = document.createElement('div');
       actions.className = 'si-entry-actions';
@@ -390,11 +356,8 @@
 
       var meta = document.createElement('div');
       meta.className = 'si-entry-meta';
-      var secondary = (entry.secondary_keys || []).length
-        ? ' ｜ 次要[' + entry.secondary_logic + ']：' + entry.secondary_keys.join('、') : '';
-      meta.textContent = '主关键词：' + ((entry.keys || []).join('、') || '无') + secondary
-        + ' ｜ priority ' + entry.priority + ' ｜ order ' + entry.order
-        + ' ｜ 深度 ' + (entry.scan_depth || '不限') + ' ｜ 约 ' + entry.token_estimate + ' token';
+      meta.textContent = '关键词：' + ((entry.keys || []).join('、') || '无')
+        + ' ｜ 约 ' + entry.token_estimate + ' token';
       card.appendChild(meta);
       box.appendChild(card);
     });
@@ -448,7 +411,7 @@
   function load() {
     clearFail();
     return window.maibot.query('list', {
-      page: state.page, group: $('si-group').value, search: $('si-search').value.slice(0, 120)
+      page: state.page, search: $('si-search').value.slice(0, 120)
     }).then(function (data) {
       if (!data || !data.ok) { fail((data && data.error) || '读取失败'); return; }
       renderList(data);
@@ -459,15 +422,10 @@
     state.editing = entry ? entry.id : null;
     text($('si-editor-title'), entry ? '编辑条目' : '新建条目');
     $('si-f-title').value = entry ? (entry.title || '') : '';
-    $('si-f-group').value = entry ? (entry.group || '') : '';
     $('si-f-content').value = entry ? (entry.content || '') : '';
     $('si-f-keys').value = entry ? (entry.keys || []).join(',') : '';
-    $('si-f-secondary').value = entry ? (entry.secondary_keys || []).join(',') : '';
-    $('si-f-logic').value = entry ? (entry.secondary_logic || 'and') : 'and';
-    $('si-f-priority').value = entry ? entry.priority : 100;
-    $('si-f-order').value = entry ? entry.order : 100;
-    $('si-f-depth').value = entry ? (entry.scan_depth || 0) : 0;
     $('si-f-constant').checked = entry ? !!entry.constant : false;
+    $('si-f-searchable').checked = entry ? entry.searchable !== false : true;
     $('si-f-enabled').checked = entry ? !!entry.enabled : true;
     updateTokens();
     $('si-editor').classList.add('active');
@@ -487,14 +445,9 @@
       title: $('si-f-title').value.trim(),
       content: $('si-f-content').value.trim(),
       keys: splitKeys($('si-f-keys').value),
-      secondary_keys: splitKeys($('si-f-secondary').value),
-      secondary_logic: $('si-f-logic').value,
       constant: $('si-f-constant').checked,
-      enabled: $('si-f-enabled').checked,
-      priority: Number($('si-f-priority').value) || 0,
-      order: Number($('si-f-order').value) || 0,
-      group: $('si-f-group').value.trim(),
-      scan_depth: Number($('si-f-depth').value) || 0
+      searchable: $('si-f-searchable').checked,
+      enabled: $('si-f-enabled').checked
     };
     if (state.editing) payload.id = state.editing;
     $('si-save').disabled = true;
@@ -530,74 +483,51 @@
     return window.maibot.query('preview', { query: $('si-pv-query').value.slice(0, 500), limit: 5 })
       .then(function (data) {
         if (!data || !data.ok) { fail((data && data.error) || '试跑失败'); return; }
-        text($('si-pv-out'), data.text || '（无命中）');
+        var out = data.text || '（无命中）';
+        // v1.9.0：展示同义词扩展过程，让「为什么命中」可解释
+        if (data.synonym_notes && data.synonym_notes.length) {
+          out = '同义词扩展：' + data.synonym_notes.join('；') + '\n检索文本：' + (data.expanded || '') + '\n\n' + out;
+        }
+        text($('si-pv-out'), out);
         text($('si-pv-tokens'), '占用 ' + data.used_tokens + ' / ' + (data.token_budget || '不限')
           + ' token，省略 ' + (data.dropped || []).length + ' 条');
       }).catch(function (error) { fail(error.message || error); })
       .then(function () { $('si-pv-run').disabled = false; });
   }
 
-  // ══════════════════════════════════════════════ LLM 辅助拆解（v1.6.0）
+  // ══════════════════════════════════════════════ 批量导入（v1.9.0，纯规则）
+  // 与 LLM 拆解的本质区别：切分是确定性的（同输入同输出），不扩写不编造，
+  // 毫秒级返回——没有后台任务、没有轮询、没有 token 成本。
   // 草稿只活在 state.drafts（页面内存），刷新即丢；保存仍走既有 save 绑定，
-  // 零新增写盘路径。水印「未经核实」只是 UI 提示，不落盘（make_entry 无此字段）。
+  // 零新增写盘路径。「待过审」水印只是 UI 提示，不落盘。
 
-  function applyDraftConfig(config) {
-    // [llm].enabled=false 时整块不渲染（能力仍声明，但 UI 无入口）
+  function applyImportConfig(config) {
     var info = config || {};
-    if (!info.enabled) {
-      $('si-draft').classList.remove('active');
-      // 开关被关掉：后端已取消在跑任务，前端也必须停轮询，否则会一直查不到 job
-      if (state.draftJobId) stopDraftPolling();
-      return;
-    }
-    $('si-draft').classList.add('active');
-    // v1.8.0：上限 1500 → 4000（覆盖真实设定文档），与后端 MAX_DOCUMENT_CHARS 同源
-    var limit = Math.min(Number(info.max_input_chars) || 4000, 4000);
-    $('si-draft-input').setAttribute('maxlength', String(limit));
-    text($('si-draft-limit'), limit);
-    text($('si-draft-timeout'), Number(info.timeout_seconds) || 90);
-    state.draftTimeout = Number(info.timeout_seconds) || 90;
-    state.draftPollMs = Number(info.poll_interval_ms) || 2000;
-    text($('si-draft-model'), info.model_name || ('任务：' + (info.task_name || 'utils')));
-    updateDraftCount();
+    var limit = Math.min(Number(info.max_input_chars) || 20000, 20000);
+    state.importLimit = limit;
+    $('si-import-input').setAttribute('maxlength', String(limit));
+    text($('si-import-limit'), limit);
+    text($('si-import-max'), Number(info.max_entries) || 60);
+    text($('si-import-ref'), Number(info.reference_chars) || 200);
+    updateImportCount();
     if (!state.drafts.length) renderDrafts();
   }
 
-  function draftLimit() {
-    return Number($('si-draft-input').getAttribute('maxlength')) || 4000;
-  }
-
-  function modeLabel(mode) {
-    return mode === 'summary' ? '摘要' : '拆解';
-  }
-
-  function updateDraftCount() {
-    var used = $('si-draft-input').value.length;
-    var limit = draftLimit();
-    var node = $('si-draft-count');
-    text(node, used + ' / ' + limit);
-    if (used > limit) { node.classList.add('over'); } else { node.classList.remove('over'); }
-    // 运行中一律禁用提交：后端同时只允许一个 job（拆解/摘要共享槽位），重复点只会拿到 busy
-    var busy = state.draftJobId !== '' || used === 0 || used > limit;
-    $('si-draft-run').disabled = busy;
-    $('si-summary-run').disabled = busy;
-  }
-
-  function setDraftRunning(running) {
-    $('si-draft-cancel').style.display = running ? '' : 'none';
-    var isSummary = state.draftMode === 'summary';
-    $('si-draft-run').textContent = running && !isSummary ? '拆解中…' : '拆解（只搬运）';
-    $('si-summary-run').textContent = running && isSummary ? '摘要中…' : '生成摘要（允许改写）';
-    updateDraftCount();
+  function updateImportCount() {
+    var used = $('si-import-input').value.length;
+    var node = $('si-import-count');
+    text(node, used + ' / ' + state.importLimit);
+    if (used > state.importLimit) { node.classList.add('over'); } else { node.classList.remove('over'); }
+    $('si-import-run').disabled = used === 0 || used > state.importLimit;
   }
 
   function renderDrafts() {
-    var box = $('si-draft-list');
+    var box = $('si-import-list');
     box.textContent = '';
     if (!state.drafts.length) {
       var empty = document.createElement('div');
       empty.className = 'si-empty';
-      empty.textContent = '还没有草稿。粘贴文档后点「拆解（只搬运）」或「生成摘要（允许改写）」。';
+      empty.textContent = '还没有草稿。粘贴文档、选切法后点「切分导入」。';
       box.appendChild(empty);
       return;
     }
@@ -613,8 +543,14 @@
       head.appendChild(title);
       var mark = document.createElement('span');
       mark.className = 'si-badge ' + (draft.done ? 'si-badge-done' : 'si-badge-unverified');
-      mark.textContent = draft.done ? '已保存' : '⚠ 未经核实';
+      mark.textContent = draft.done ? '已保存' : '待过审';
       head.appendChild(mark);
+      if (!draft.searchable) {
+        var refBadge = document.createElement('span');
+        refBadge.className = 'si-badge si-badge-ref';
+        refBadge.textContent = '备查（长文）';
+        head.appendChild(refBadge);
+      }
 
       var actions = document.createElement('div');
       actions.className = 'si-entry-actions';
@@ -629,46 +565,26 @@
       head.appendChild(actions);
       card.appendChild(head);
 
-      // 原文 ↔ 条目并排：让管理员一眼看出模型有没有加料
-      var cols = document.createElement('div');
-      cols.className = 'si-draft-cols';
-      var isSummary = state.draftMode === 'summary';
-      var left = document.createElement('div');
-      var leftLabel = document.createElement('div');
-      leftLabel.className = 'si-draft-col-label';
-      leftLabel.textContent = isSummary ? '摘要结果（允许改写，将写入条目）' : '拆解结果（将写入条目）';
-      var leftBody = document.createElement('div');
-      leftBody.className = 'si-draft-text';
-      leftBody.textContent = draft.content || '（无正文）';
-      left.appendChild(leftLabel); left.appendChild(leftBody);
-      var leftMeta = document.createElement('div');
-      leftMeta.className = 'si-entry-meta';
-      leftMeta.textContent = '关键词：' + ((draft.keys || []).join('、') || '无（保存前请补，否则永不命中）');
-      left.appendChild(leftMeta);
+      var body = document.createElement('div');
+      body.className = 'si-draft-text';
+      body.textContent = draft.content || '（无正文）';
+      card.appendChild(body);
 
-      var right = document.createElement('div');
-      var rightLabel = document.createElement('div');
-      rightLabel.className = 'si-draft-col-label';
-      rightLabel.textContent = isSummary ? '来源依据（所标段号，改写请逐条核对）' : '原文依据（逐字摘自你的文档）';
-      var rightBody = document.createElement('div');
-      rightBody.className = 'si-draft-text si-draft-src';
-      rightBody.textContent = draft.source_excerpt || '（无）';
-      right.appendChild(rightLabel); right.appendChild(rightBody);
-
-      cols.appendChild(left); cols.appendChild(right);
-      card.appendChild(cols);
+      var meta = document.createElement('div');
+      meta.className = 'si-entry-meta';
+      meta.textContent = '关键词：' + ((draft.keys || []).join('、') || '无')
+        + ' ｜ ' + (draft.note || '规则切分') + ' ｜ ' + draft.content.length + ' 字';
+      card.appendChild(meta);
       box.appendChild(card);
     });
   }
 
   function openDraft(draft) {
     // 复用现有单条编辑器：id 为空 = 新建态，保存后由 lorebook_save 分配 id
-    state.editing = null;
     state.draftSeq = draft.seq;
     openEditor({
       id: '', title: draft.title, content: draft.content, keys: draft.keys,
-      group: '', secondary_keys: [], secondary_logic: 'and',
-      priority: 100, order: 100, scan_depth: 0, constant: false, enabled: true
+      constant: false, searchable: draft.searchable !== false, enabled: true
     });
     state.editing = null;  // openEditor 会按 entry.id 设 editing，空 id 必须保持新建态
     text($('si-editor-title'), '核对草稿后保存');
@@ -683,129 +599,47 @@
     renderDrafts();
   }
 
-  // ★ v1.7.0：提交 → 轮询取件。宿主 WebUI 单次请求硬超时 10 秒，
-  // 但后台任务不受此限；提交与每次查询都是毫秒级请求，慢模型照样能用。
-  function stopDraftPolling() {
-    if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = 0; }
-    state.draftJobId = '';
-    state.draftMode = '';
-    setDraftRunning(false);
-  }
-
-  function applyDraftResult(data, documentText) {
-    // v1.8.0：mode 以后端回包为准（摘要条目的 source_excerpt 是「依据段 N」而非逐字摘录）
-    state.draftMode = String(data.mode || state.draftMode || 'draft');
-    state.draftSource = documentText;
-    state.drafts = (data.drafts || []).map(function (item, index) {
-      return {
-        seq: index + 1, title: item.title || '', content: item.content || '',
-        keys: item.keys || [], source_excerpt: item.source_excerpt || '',
-        done: false, dropped: false
-      };
-    });
-    renderDrafts();
-    var usage = data.usage || {};
-    text($('si-draft-usage'), '本次 ' + (usage.total_tokens || 0) + ' token（入 '
-      + (usage.prompt_tokens || 0) + ' / 出 ' + (usage.completion_tokens || 0) + '）');
-    if (data.error) fail(data.error);
-    if (data.notice) fail('已丢弃部分产出：' + data.notice);
-  }
-
-  function pollDraft(documentText) {
-    var jobId = state.draftJobId;
-    if (!jobId) return;
-    var label = modeLabel(state.draftMode);
-    window.maibot.query('draft_status', { job_id: jobId }).then(function (data) {
-      if (state.draftJobId !== jobId) return;  // 已被取消/替换，丢弃这次回包
-      if (!data || !data.ok) {
-        fail((data && data.error) || ('查询' + label + '进度失败'));
-        text($('si-draft-usage'), '—');
-        stopDraftPolling();
-        return;
-      }
-      if (data.state === 'running' || data.state === 'cancelling') {
-        var waited = Math.round(data.elapsed_seconds || 0);
-        var budget = data.timeout_seconds || state.draftTimeout;
-        text($('si-draft-usage'), label + '中… ' + waited + ' / ' + budget + ' 秒（'
-          + (data.max_entries || 0) + ' 条上限）');
-        // 前端兜底时限：比后端多给 15 秒，避免后端刚要返回就被前端判死
-        if (waited > budget + 15) {
-          fail('等待超过 ' + (budget + 15) + ' 秒，已停止查询。可在配置页调大「后台拆解时限」或换更快的模型');
-          stopDraftPolling();
-          return;
-        }
-        state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
-        return;
-      }
-      if (data.state === 'done') {
-        // 先取 mode 再停轮询：stopDraftPolling 会清 draftMode，渲染标签依赖它
-        state.draftMode = String(data.mode || state.draftMode || 'draft');
-        stopDraftPolling();
-        applyDraftResult(data, documentText);
-      } else {
-        stopDraftPolling();
-        fail(data.error || (label + '失败'));
-        text($('si-draft-usage'), '—');
-      }
-    }).catch(function (error) {
-      if (state.draftJobId !== jobId) return;
-      fail(error.message || error);
-      text($('si-draft-usage'), '—');
-      stopDraftPolling();
-    });
-  }
-
-  // v1.8.0：拆解与摘要共用提交骨架，仅 query 绑定与文案不同。
-  // 后端共享一个 job 槽位（防并发烧 token），前端两个按钮同步禁用。
-  function submitLlmJob(mode) {
-    var label = modeLabel(mode);
-    var documentText = $('si-draft-input').value.trim();
+  function runImport() {
+    var documentText = $('si-import-input').value.trim();
     if (!documentText) { fail('请先粘贴设定文档'); return; }
-    if (documentText.length > draftLimit()) {
-      fail('文档超过 ' + draftLimit() + ' 字上限，请分段处理'); return;
+    if (documentText.length > state.importLimit) {
+      fail('文档超过 ' + state.importLimit + ' 字上限，请分段导入'); return;
     }
-    if (state.draftJobId) { fail('已有一个拆解/摘要任务在跑，请先等它完成或取消'); return; }
     clearFail();
-    state.draftMode = mode;
-    text($('si-draft-usage'), '提交中…');
-    var binding = mode === 'summary' ? 'summarize' : 'draft';
-    return window.maibot.query(binding, { document: documentText }).then(function (data) {
+    $('si-import-run').disabled = true;
+    text($('si-import-stat'), '切分中…');
+    var params = { document: documentText, mode: $('si-import-mode').value };
+    var wholeTitle = $('si-import-title').value.trim();
+    if (wholeTitle) params.title = wholeTitle;
+    return window.maibot.query('import', params).then(function (data) {
       if (!data || !data.ok) {
-        fail((data && data.error) || ('提交' + label + '失败'));
-        text($('si-draft-usage'), '—');
-        state.draftMode = '';
-        updateDraftCount();
+        fail((data && data.error) || '切分失败');
+        text($('si-import-stat'), '—');
         return;
       }
-      state.draftJobId = String(data.job_id || '');
-      state.draftMode = String(data.mode || mode);
-      state.draftTimeout = Number(data.timeout_seconds) || state.draftTimeout;
-      state.draftPollMs = Number(data.poll_interval_ms) || state.draftPollMs;
-      setDraftRunning(true);
-      text($('si-draft-usage'), label + '中… 0 / ' + state.draftTimeout + ' 秒（'
-        + (data.max_entries || 0) + ' 条上限）');
-      state.draftTimer = setTimeout(function () { pollDraft(documentText); }, state.draftPollMs);
+      state.drafts = (data.drafts || []).map(function (item, index) {
+        return {
+          seq: index + 1, title: item.title || '', content: item.content || '',
+          keys: item.keys || [], searchable: item.searchable !== false,
+          note: item.note || '', done: false, dropped: false
+        };
+      });
+      renderDrafts();
+      text($('si-import-stat'), '切出 ' + (data.count || 0) + ' 条（备查 '
+        + (data.reference_count || 0) + '）' + (data.truncated ? '，超限丢弃 ' + data.truncated + ' 条' : ''));
+      if (data.error) fail(data.error);
+      if (data.truncated) fail('有 ' + data.truncated + ' 条因超出单次条数上限被丢弃，可分段再导入');
     }).catch(function (error) {
       fail(error.message || error);
-      text($('si-draft-usage'), '—');
-      state.draftMode = '';
-      updateDraftCount();
-    });
+      text($('si-import-stat'), '—');
+    }).then(function () { updateImportCount(); });
   }
 
-  $('si-draft-run').addEventListener('click', function () { submitLlmJob('draft'); });
-  $('si-summary-run').addEventListener('click', function () { submitLlmJob('summary'); });
-  $('si-draft-cancel').addEventListener('click', function () {
-    var jobId = state.draftJobId;
-    if (!jobId) return;
-    window.maibot.query('draft_status', { job_id: jobId, cancel: true }).catch(function () {});
-    stopDraftPolling();
-    text($('si-draft-usage'), '已取消');
+  $('si-import-run').addEventListener('click', runImport);
+  $('si-import-clear').addEventListener('click', function () {
+    state.drafts = []; state.draftSeq = 0; renderDrafts(); text($('si-import-stat'), '—');
   });
-  $('si-draft-clear').addEventListener('click', function () {
-    state.drafts = []; state.draftSeq = 0; renderDrafts(); text($('si-draft-usage'), '—');
-  });
-  $('si-draft-input').addEventListener('input', updateDraftCount);
+  $('si-import-input').addEventListener('input', updateImportCount);
 
   $('si-new').addEventListener('click', function () { state.draftSeq = 0; openEditor(null); });
   $('si-cancel').addEventListener('click', closeEditor);

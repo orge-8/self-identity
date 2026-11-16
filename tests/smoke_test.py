@@ -81,13 +81,16 @@ class FakePaths:
 class FakeHost:
     """模拟 Host：send.* 捕获、config.get 返回 bot.qq_account。
 
-    v1.4.0：插件零 LLM 依赖，FakeHost 不再提供 llm/message 桩——
+    v1.4.0：插件零 LLM 依赖，FakeHost 不提供 llm/message 桩——
     若插件误调这两类能力会落到兜底分支并被「零 LLM 调用」断言抓住。
 
-    v1.6.0：**回复链路仍然零 LLM**，但管理 API `lorebook_draft` 允许调一次。
-    因此这里补 `llm.generate` 桩（默认返回一段合法 JSON），并把断言拆成两段：
-    工具/命令跑完时 `llm.generate` 必须为 0；只有显式调拆解 API 后才允许非 0。
-    `message.*` 依旧无桩 —— 误调会落兜底并被断言抓住。
+    v1.6.0~v1.8.3：曾为管理 API `lorebook_draft` 补过 `llm.generate` 桩
+    （含 reasoning / completion_tokens / retry 双段桩）。
+
+    ★ v1.9.0：LLM 辅助整条链路删除 ⇒ **桩也一并撤掉**。这是刻意的：
+    留着一个能成功返回的 llm 桩，等于给「偷偷把模型调回来」留活口；
+    撤桩后任何 `ctx.llm` 调用都会落兜底并被「全程零 llm.generate」抓住。
+    `message.*` 同样无桩。
 
     v1.5.0：新增两个**只读/领取**桩，返回体键名严格按 SDK
     ``_CAPABILITY_RESULT_KEYS``：``webui.claim_upload → "upload"``、
@@ -107,27 +110,6 @@ class FakeHost:
             "name": "小镜", "personality": "活泼温柔又敬业",
             "reply_style": "口语短句", "behavior_style": "",
         }
-        #: llm.generate 桩的回复文本（用例可改写成坏 JSON 试补跑）
-        self.llm_reply: str = "[]"
-        #: v1.8.1：推理模型的思考内容（宿主 payload 的 reasoning 字段）。
-        #: 默认空；用例置非空 + llm_reply="" 复现「response 空、reasoning 非空」。
-        self.llm_reasoning: str = ""
-        #: v1.8.2：llm.generate 桩的 completion_tokens（默认 80；
-        #: 置成首跑预算值可复现「思考烧满预算」的耗尽型场景）。
-        self.llm_completion_tokens: int = 80
-        #: v1.8.2：第 2 次及以后调用的回复覆盖（None=沿用 llm_reply）。
-        #: 耗尽型场景：首跑烧满预算、补跑拿到正文——单回复桩做不到。
-        #: ⚠ 序号用独立计数器 llm_call_seq（场景开始前归零），不能用
-        #: 全会话累计 calls_of 计数——前面场景已调过多次，首跑会被误判成补跑。
-        self.llm_reply_retry: Optional[str] = None
-        #: 第 2 次及以后调用的 reasoning / completion_tokens 覆盖
-        self.llm_reasoning_retry: Optional[str] = None
-        self.llm_completion_tokens_retry: Optional[int] = None
-        #: llm.generate 场景内调用序号（用例在场景开始前归零）
-        self.llm_call_seq: int = 0
-        #: 每次 llm.generate 的延迟秒数（试超时分支）
-        self.llm_delay: float = 0.0
-
     async def rpc_call(self, method: str, plugin_id: str = "", payload: Optional[dict] = None, **kw: Any) -> Any:
         kw2 = dict(payload or {})
         capability = kw2.get("capability") or method
@@ -152,27 +134,9 @@ class FakeHost:
         if capability == "personality.switch":
             # 只读边界：插件不该调它；调了就明确失败，让用例抓住
             return {"success": False, "error": "personality.switch is not allowed in smoke"}
-        if capability == "llm.generate":
-            # 键名按宿主 LLMCompletionResult.to_capability_payload()：
-            # response + 三个 token 字段。llm.generate 不在 _CAPABILITY_RESULT_KEYS 里，
-            # SDK 会把整个 dict 原样交给插件 —— 所以这里不能包一层 "result"。
-            if self.llm_delay:
-                await asyncio.sleep(self.llm_delay)
-            # v1.8.2：第 2 次及以后调用可用 *_retry 覆盖（耗尽→补跑场景）
-            self.llm_call_seq += 1
-            nth = self.llm_call_seq
-            reply = self.llm_reply_retry if (nth >= 2 and self.llm_reply_retry is not None) else self.llm_reply
-            reasoning = (self.llm_reasoning_retry
-                         if (nth >= 2 and self.llm_reasoning_retry is not None) else self.llm_reasoning)
-            completion = (self.llm_completion_tokens_retry
-                          if (nth >= 2 and self.llm_completion_tokens_retry is not None)
-                          else self.llm_completion_tokens)
-            return {
-                "success": True, "response": reply, "reasoning": reasoning,
-                "model": "fake-model",
-                "prompt_tokens": 120, "completion_tokens": completion,
-                "total_tokens": 120 + completion,
-            }
+        # v1.9.0：**刻意不提供 llm.* 桩**。插件若偷偷调模型会落到这里的
+        # 兜底返回（result=None），既拿不到回复、又会被 calls_of 记下来，
+        # 由「全程零 llm.generate」断言抓住。
         return {"success": True, "result": None}
 
     def calls_of(self, capability: str) -> List[dict]:
@@ -205,29 +169,6 @@ def default_config(module: types.ModuleType, tmp_root: Path) -> Dict[str, Any]:
             {"title": "外貌", "keywords": ["外貌", "发型", "发色"], "full_information": "浅蓝长发"},
         ]},
     }
-
-
-async def poll_draft(plugin: Any, job_id: str, *, poll_limit: int = 600) -> Dict[str, Any]:
-    """轮询取件直到 job 结束（v1.7.0 异步语义）。
-
-    ⚠ 必须在**调用方所在的同一个事件循环**里跑完（本函数是 async，
-    由 run_smoke 直接 await）。后台任务由 asyncio.create_task 创建，
-    分多次 asyncio.run 会让它挂在已关闭的循环上。
-    """
-    for _ in range(poll_limit):
-        status = await plugin.api_lorebook_draft_status(job_id=job_id)
-        if status.get("state") != "running":
-            return status
-        await asyncio.sleep(0.01)
-    raise AssertionError("后台拆解任务在轮询上限内没结束")
-
-
-async def run_draft(plugin: Any, document: str, *, poll_limit: int = 600) -> Dict[str, Any]:
-    """提交 job + 轮询取件（一步到位；需要在中间插断言时改用 poll_draft）。"""
-    submitted = await plugin.api_lorebook_draft(document=document)
-    if not submitted.get("ok"):
-        return submitted
-    return await poll_draft(plugin, submitted["job_id"], poll_limit=poll_limit)
 
 
 def admin_payload(**over: Any) -> Dict[str, Any]:
@@ -350,10 +291,10 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.verify_self_claim(claim="我叫雪见")
     check("verify_self_claim 名字冲突", result.get("state") == "冲突", str(result)[:160])
 
-    # ---- 回复链路零 LLM / 全程零消息能力（v1.6.0：管理链路才允许调模型）
+    # ---- 全链路零 LLM / 零消息能力（v1.9.0：管理链路也不许调模型）
     check("迁移壳已移除", not hasattr(plugin, "compare_with_self_image"))
     check("卡片命令已移除", not hasattr(plugin, "cmd_persona_card"))
-    check("回复链路零 llm.generate 调用（工具跑完）", host.calls_of("llm.generate") == [],
+    check("工具跑完零 llm.generate 调用", host.calls_of("llm.generate") == [],
           str(host.calls_of("llm.generate"))[:160])
     check("全程零 message.get_recent 调用", host.calls_of("message.get_recent") == [], str(host.calls_of("message.get_recent"))[:160])
 
@@ -385,9 +326,11 @@ async def run_smoke(module: types.ModuleType) -> None:
 
     # ---- WebUI API：条目 CRUD + 试跑 + 诊断（v1.5.0）
     created = await plugin.api_lorebook_save(entry={
+        # group 是旧字段：v1.9.0 应被忽略而非报错（过渡期兼容）
         "title": "口癖", "content": "句尾爱加「嘛」", "keys": ["口癖", "说话习惯"], "group": "语言",
     })
     check("api 新建条目", created.get("ok") and created["entry"]["id"], str(created)[:160])
+    check("旧 group 字段被忽略", "group" not in created["entry"], str(created["entry"])[:200])
     entry_id = created["entry"]["id"]
     listed = await plugin.api_lorebook_list()
     check("api 条目列表含新条目", listed.get("ok") and any(e["id"] == entry_id for e in listed["entries"]),
@@ -403,8 +346,12 @@ async def run_smoke(module: types.ModuleType) -> None:
     await plugin.api_lorebook_toggle(entry_id=entry_id, enabled=True)
     removed = await plugin.api_lorebook_delete(entry_id=entry_id)
     check("api 删除条目", removed.get("ok"), str(removed)[:160])
-    bad = await plugin.api_lorebook_save(entry={"title": "无关键词", "content": "x"})
-    check("api 拒绝无关键词条目", bad.get("ok") is False and "主关键词" in bad.get("error", ""), str(bad)[:160])
+    # v1.9.0：无关键词条目合法（检索靠同义词 + 标题/正文加权，不再只认关键词）
+    keyless = await plugin.api_lorebook_save(entry={"title": "无关键词也能查", "content": "x"})
+    check("api 接受无关键词条目", keyless.get("ok"), str(keyless)[:160])
+    await plugin.api_lorebook_delete(entry_id=keyless["entry"]["id"])
+    empty_entry = await plugin.api_lorebook_save(entry={})
+    check("api 拒绝全空条目", empty_entry.get("ok") is False, str(empty_entry)[:160])
 
     report = await plugin.api_diagnostics()
     check("api 诊断可用", report.get("ok") and report["mode"] == "tool_lookup", str(report)[:160])
@@ -416,154 +363,108 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("诊断报出人设漂移", len(drift["personality"]["differences"]) >= 2,
           str(drift["personality"])[:200])
 
-    # ---- LLM 辅助拆解（v1.7.0：后台 job + 轮询取件，仅管理链路，默认关）
-    doc = "小镜在便利店上夜班。她喜欢草莓蛋糕。她的口头禅是「要袋子吗」。"
-    off = await plugin.api_lorebook_draft(document=doc)
-    check("拆解默认关闭时拒绝", off.get("ok") is False and "未开启" in off.get("error", ""), str(off)[:160])
-    check("默认关闭时不烧 token", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
-    listed_off = await plugin.api_lorebook_list()
-    check("list 下发 llm_assist 开关（关）", listed_off["llm_assist"]["enabled"] is False,
-          str(listed_off.get("llm_assist"))[:160])
-
-    llm_config = default_config(module, tmp_root)
-    llm_config["llm"] = {"enabled": True}
-    plugin.set_plugin_config(llm_config)
-    await plugin.on_config_update("test", {}, "")
-    listed_on = await plugin.api_lorebook_list()
-    check("list 下发 llm_assist 开关（开）", listed_on["llm_assist"]["enabled"] is True,
-          str(listed_on.get("llm_assist"))[:160])
-    check("开关上限=4000/12", listed_on["llm_assist"]["max_input_chars"] == 4000
-          and listed_on["llm_assist"]["max_entries"] == 12, str(listed_on["llm_assist"])[:160])
-    check("list 下发后台模式与超时预算",
-          listed_on["llm_assist"]["async_mode"] is True
-          and listed_on["llm_assist"]["timeout_seconds"] == module.LLM_DRAFT_TIMEOUT_SECONDS
-          and listed_on["llm_assist"]["poll_interval_ms"] == 2000,
-          str(listed_on["llm_assist"])[:200])
-
-    too_long = await plugin.api_lorebook_draft(document="夜" * 4001)
-    check("超长文档在调模型前被拒", too_long.get("ok") is False and host.calls_of("llm.generate") == [],
-          str(too_long)[:160])
-    empty_doc = await plugin.api_lorebook_draft(document="   ")
-    check("空文档被拒", empty_doc.get("ok") is False, str(empty_doc)[:160])
-
-    host.llm_reply = json.dumps([
-        {"title": "夜班", "content": "小镜在便利店上夜班。", "keys": ["夜班", "工作"],
-         "source_excerpt": "小镜在便利店上夜班。"},
-        {"title": "编造的爱好", "content": "小镜会开飞机。", "keys": ["飞机"],
-         "source_excerpt": "小镜持有商用飞行执照。"},
-    ], ensure_ascii=False)
-    # v1.7.0：提交必须**立即**返回 job_id，此时还没调模型
-    submitted = await plugin.api_lorebook_draft(document=doc)
-    check("提交立即返回 job_id", submitted.get("ok") and submitted.get("job_id")
-          and submitted.get("state") == "running", str(submitted)[:200])
-    check("提交时还没烧 token（后台才调模型）", host.calls_of("llm.generate") == [],
-          str(host.calls_of("llm.generate"))[:160])
-    check("短文档条数自适应（31 字 → 1 条）", submitted.get("max_entries") == 1,
-          str(submitted.get("max_entries")))
-    # 并发护栏：在**确实 running 时**再提交必须被拒（job 已结束后再提交是合法的，
-    # 所以这条断言必须夹在轮询之前，不能事后补测）
-    concurrent = await plugin.api_lorebook_draft(document=doc)
-    check("同时只允许 1 个 job", concurrent.get("ok") is False and concurrent.get("reason") == "busy",
-          str(concurrent)[:180])
-    # 接着轮询**同一个** job
-    drafted = await poll_draft(plugin, submitted["job_id"])
-    check("取件拿到草稿", drafted.get("ok") and drafted.get("state") == "done"
-          and len(drafted["drafts"]) == 1, str(drafted)[:220])
-    check("编造摘录被丢弃", drafted.get("rejected") == 1, str(drafted.get("rejected")))
-    check("草稿带原文摘录", drafted["drafts"][0]["source_excerpt"] == "小镜在便利店上夜班。",
-          str(drafted["drafts"][0])[:200])
-    check("用量取宿主实测 token", drafted["usage"]["total_tokens"] == 200, str(drafted.get("usage")))
-    check("管理链路才调 llm.generate（1 次）", len(host.calls_of("llm.generate")) == 1,
-          f"实际 {len(host.calls_of('llm.generate'))}")
-    call_args = host.calls_of("llm.generate")[0]
-    # v1.7.0：max_tokens 按条数自适应（1 条 → 120 + 110 = 230），不再是固定 2000
-    expected_tokens = module.draft_si.suggest_max_tokens(submitted["max_entries"])
-    check("拆解传 temperature + 自适应 max_tokens",
-          call_args.get("temperature") == 0.2 and call_args.get("max_tokens") == expected_tokens,
-          f"{call_args.get('max_tokens')} 期望 {expected_tokens}")
-    check("自适应预算远小于旧固定 2000", expected_tokens < 2000, str(expected_tokens))
-    check("prompt 用 document 围栏", "<document>" in str(call_args.get("prompt", "")), str(call_args)[:160])
-    # 取件 API 必须零 LLM（否则会重新撞上宿主 10s 硬墙）
-    calls_before_status = len(host.calls_of("llm.generate"))
-    again = await plugin.api_lorebook_draft_status(job_id=submitted["job_id"])
-    check("结果可重复取件", again.get("ok") and again.get("state") == "done", str(again)[:160])
-    check("取件 API 零 llm 调用", len(host.calls_of("llm.generate")) == calls_before_status,
-          f"{calls_before_status} → {len(host.calls_of('llm.generate'))}")
-    unknown = await plugin.api_lorebook_draft_status(job_id="draft-99999")
-    check("未知 job_id 可读报错", unknown.get("ok") is False, str(unknown)[:160])
-    check("拆解零新增写盘", not (host.paths.data_dir / "drafts.json").exists()
-          and not list(host.paths.data_dir.glob("*draft*")), str(list(host.paths.data_dir.iterdir()))[:200])
-    check("草稿未落进世界书", not any(e["title"] == "夜班" for e in (await plugin.api_lorebook_list())["entries"]),
-          "拆解 API 不应写 lorebook.json")
-
-    host.llm_reply = "这不是 JSON"
-    twice_bad = await run_draft(plugin, doc)
-    check("坏 JSON 报错带 reason", twice_bad.get("ok") is False and twice_bad.get("reason") == "parse_failed",
-          str(twice_bad)[:200])
-    check("坏 JSON 只补跑 1 次（共 2 次）", len(host.calls_of("llm.generate")) == 3,
-          f"实际 {len(host.calls_of('llm.generate'))}")
-
-    # v1.7.0：超时预算由 worker 参数决定（配置层收敛 10~300）。
-    # 这里直接驱动 worker 传 1 秒预算，避开配置层把短预算抬回 10 秒。
-    host.llm_reply = "[]"
-    host.llm_delay = 3.0
-    job_id = "draft-smoke-timeout"
-    plugin._draft_jobs[job_id] = {
-        "state": "running", "created": module.time.monotonic(), "finished": None,
-        "payload": {}, "task": None, "chars": len(doc),
-    }
-    await plugin._draft_worker(job_id, doc, 1, 1)
-    slow = await plugin.api_lorebook_draft_status(job_id=job_id)
-    check("超时返回结构化失败", slow.get("ok") is False and slow.get("reason") == "timeout", str(slow)[:200])
-    check("超时文案可操作", "timeout_seconds" in slow.get("error", "") or "删减" in slow.get("error", "")
-          or "时限" in slow.get("error", ""), str(slow)[:220])
-    host.llm_delay = 0.0
-
-    diag_llm = (await plugin.api_diagnostics())["llm_assist"]
-    check("诊断暴露 llm 作用域", diag_llm["scope"] == "management_only", str(diag_llm)[:200])
-    # calls 只统计**成功拿到回复**的调用：超时与解析失败分别记 timeouts / parse_failures，
-    # 不重复计入 calls（否则成本统计会把失败调用也算成有效用量）。
-    check("诊断累计 calls/失败分项", diag_llm["stats"]["calls"] == 1
-          and diag_llm["stats"]["timeouts"] >= 1 and diag_llm["stats"]["parse_failures"] == 1,
-          str(diag_llm["stats"])[:200])
-    check("诊断累计 token 取实测值", diag_llm["stats"]["total_tokens"] == 200, str(diag_llm["stats"])[:200])
-
-    # ---- v1.8.0：摘要独立链路（允许改写 + 段号溯源 + 2-gram 事实锚点）
-    summary_doc = "鸣澜是共鸣电台的无线电技术员。\n她身高一米六八，喜欢草莓蛋糕。\n她的口头禅是「频率对上了吗」。"
-    host.llm_reply = json.dumps([
-        {"title": "身高", "content": "鸣澜身高一米六八。", "keys": ["身高", "多高"], "source_paragraphs": [2]},
-        {"title": "编造", "content": "鸣澜会驾驶商用飞机。", "keys": ["飞机"], "source_paragraphs": [1]},
-        {"title": "缺段号", "content": "鸣澜喜欢草莓蛋糕。", "keys": ["蛋糕"]},
-    ], ensure_ascii=False)
-    sum_submitted = await plugin.api_lorebook_summarize(document=summary_doc)
-    check("摘要提交立即返回 job_id", sum_submitted.get("ok") and sum_submitted.get("job_id")
-          and sum_submitted.get("mode") == "summary", str(sum_submitted)[:200])
-    check("摘要 job_id 带 mode 前缀", str(sum_submitted.get("job_id", "")).startswith("summary-"),
-          str(sum_submitted.get("job_id")))
-    # 拆解/摘要共享槽位：摘要在跑时提交拆解必须 busy
-    busy_cross = await plugin.api_lorebook_draft(document=doc)
-    check("摘要在跑时拆解被拒（共享槽位）", busy_cross.get("ok") is False
-          and busy_cross.get("reason") == "busy", str(busy_cross)[:180])
-    summarized = await poll_draft(plugin, sum_submitted["job_id"])
-    check("摘要取件 mode=summary", summarized.get("mode") == "summary", str(summarized)[:200])
-    check("摘要合法条目通过、编造与缺段号被丢", summarized.get("ok")
-          and len(summarized.get("drafts", [])) == 1 and summarized.get("rejected") == 2,
-          str(summarized)[:260])
-    check("摘要条目带段号溯源标记", "依据段" in summarized["drafts"][0].get("source_excerpt", ""),
-          str(summarized["drafts"][0])[:200])
-    sum_call = host.calls_of("llm.generate")[-1]
-    check("摘要 prompt 带段号围栏", "[段1]" in str(sum_call.get("prompt", ""))
-          and "<document>" in str(sum_call.get("prompt", "")), str(sum_call)[:160])
-    check("摘要 max_tokens 走独立预算",
-          sum_call.get("max_tokens") == module.draft_si.suggest_summary_max_tokens(sum_submitted["max_entries"]),
-          f"{sum_call.get('max_tokens')}")
-    check("摘要零新增写盘", not list(host.paths.data_dir.glob("*summar*")),
+    # ---- v1.9.0：规则切分批量导入（纯本地，替代 LLM 拆解/摘要）
+    # 素材结构刻意混合：前 3 行「字段：值」+ 一段长叙事 + 一行对话体，
+    # 用来同时验证「字段识别」「叙事不误判成字段」「长文自动备查」。
+    # ⚠ 叙事段必须 > REFERENCE_MIN_CHARS(200) 才会被标备查。
+    # 单句 38 字 × 6 = 228 字（×4 只有 152 字，够不到阈值——首版素材写错过）。
+    narrative = "她在便利店上夜班，凌晨的关东煮锅咕嘟咕嘟响着，玻璃门外的路灯把影子拉得很长。" * 6
+    doc = (
+        "姓名：小镜\n"
+        "身高：168cm\n"
+        "体重：52kg\n"
+        + narrative
+        + "\n她说：「要袋子吗」\n"
+    )
+    check("冒烟素材叙事段确实超过备查阈值", len(narrative) > module.import_si.REFERENCE_MIN_CHARS,
+          f"{len(narrative)} 字")
+    imported = await plugin.api_lorebook_import(document=doc, mode="field")
+    check("字段模式切出条目", imported.get("ok") and imported.get("count", 0) >= 4, str(imported)[:220])
+    titles = [d["title"] for d in imported["drafts"]]
+    check("字段行标题=字段名", {"姓名", "身高", "体重"} <= set(titles), str(titles)[:200])
+    check("对话体「她说：」未被误判成字段", "她说" not in titles, str(titles)[:200])
+    check("长叙事自动标备查", imported.get("reference_count", 0) >= 1, str(imported.get("reference_count")))
+    check("导入零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
+    check("导入零新增写盘（草稿只在前端内存）",
+          not list(host.paths.data_dir.glob("*draft*")) and not list(host.paths.data_dir.glob("*import*")),
           str(list(host.paths.data_dir.iterdir()))[:200])
+    check("草稿未落进世界书", not any(e["title"] == "身高" for e in (await plugin.api_lorebook_list())["entries"]),
+          "导入 API 不应写 lorebook.json")
+    # 确定性：同输入同输出（LLM 拆解做不到这一点，这是换方案的核心收益）
+    again_import = await plugin.api_lorebook_import(document=doc, mode="field")
+    check("同输入同输出（确定性切分）", again_import["drafts"] == imported["drafts"], "两次切分结果不一致")
+    para = await plugin.api_lorebook_import(document=doc, mode="paragraph")
+    check("段落模式可用", para.get("ok") and para.get("mode") == "paragraph" and para.get("count", 0) >= 1,
+          str(para)[:200])
+    whole = await plugin.api_lorebook_import(document=doc, mode="whole", title="小镜设定全文")
+    check("整篇模式恒 1 条且用给定标题", whole.get("ok") and whole.get("count") == 1
+          and whole["drafts"][0]["title"] == "小镜设定全文", str(whole)[:220])
+    check("整篇长文默认备查", whole["drafts"][0]["searchable"] is False, str(whole["drafts"][0])[:200])
+    bad_mode = await plugin.api_lorebook_import(document=doc, mode="不存在的切法")
+    check("非法 mode 回落字段模式", bad_mode.get("ok") and bad_mode.get("mode") == "field", str(bad_mode)[:160])
+    empty_import = await plugin.api_lorebook_import(document="   ")
+    check("空文档被拒", empty_import.get("ok") is False, str(empty_import)[:160])
+    long_import = await plugin.api_lorebook_import(document="夜" * (module.MAX_IMPORT_CHARS + 1))
+    check("超长文档被拒且给出上限", long_import.get("ok") is False and long_import.get("limit"),
+          str(long_import)[:180])
+    listed_import = await plugin.api_lorebook_list()
+    check("list 下发 import_assist（不再有 llm_assist）",
+          "llm_assist" not in listed_import and listed_import["import_assist"]["modes"] == ["field", "paragraph", "whole"],
+          str(listed_import.get("import_assist"))[:200])
+
+    # ---- v1.9.0：本地语义检索（同义词搭桥，真机问法「你多高」）
+    # 先把字段草稿真正存进去（走既有 save 路径），再用**口语问法**检索。
+    for draft in imported["drafts"]:
+        saved = await plugin.api_lorebook_save(entry=draft)
+        check(f"草稿「{draft['title']}」可保存", saved.get("ok"), str(saved)[:160])
+    spoken = await plugin.search_self_information(query="小镜，你多高？")
+    check("口语问法「你多高」命中身高条目",
+          spoken.get("success") and any("168cm" in m.get("content", "") for m in spoken["matches"]),
+          str(spoken)[:260])
+    spoken_weight = await plugin.search_self_information(query="你多重啊")
+    check("口语问法「你多重」命中体重条目",
+          spoken_weight.get("success") and any("52kg" in m.get("content", "") for m in spoken_weight["matches"]),
+          str(spoken_weight)[:260])
+    preview_syn = await plugin.api_lorebook_preview(query="你多高")
+    check("试跑展示同义词扩展", "身高" in preview_syn.get("expanded", "") and preview_syn.get("synonym_notes"),
+          str(preview_syn)[:220])
+    # 备查条目：不参与打分，但按标题点名能取到全文
+    ref_saved = await plugin.api_lorebook_save(entry=whole["drafts"][0])
+    check("整篇备查条目可保存", ref_saved.get("ok") and ref_saved["entry"]["searchable"] is False,
+          str(ref_saved)[:180])
+    ref_search = await plugin.search_self_information(query="小镜设定全文里的琐事")
+    check("备查长文不污染检索结果",
+          not any(m["id"] == ref_saved["entry"]["id"] for m in ref_search.get("matches", [])),
+          str(ref_search)[:260])
+    ref_by_title = await plugin.search_self_information(title="小镜设定全文")
+    check("按标题能取到备查全文",
+          ref_by_title.get("success") and any(m["id"] == ref_saved["entry"]["id"] for m in ref_by_title["matches"]),
+          str(ref_by_title)[:260])
+    # 用户追加同义词（配置页 [search] synonyms）：专属称呼也能搭桥
+    syn_config = default_config(module, tmp_root)
+    syn_config["search"] = {"synonyms": ["镜酱=姓名"]}
+    plugin.set_plugin_config(syn_config)
+    await plugin.on_config_update("test", {}, "")
+    syn_hit = await plugin.search_self_information(query="镜酱是谁")
+    check("用户同义词生效（镜酱→姓名）",
+          syn_hit.get("success") and any("小镜" in m.get("content", "") for m in syn_hit["matches"]),
+          str(syn_hit)[:260])
+    diag_search = (await plugin.api_diagnostics())
+    check("诊断声明全链路零 LLM", diag_search.get("llm_free") is True and "零 LLM" in diag_search.get("llm_note", ""),
+          str(diag_search.get("llm_note"))[:200])
+    check("诊断暴露检索旋钮与同义词计数",
+          diag_search["search"]["user_synonyms"] == 1 and diag_search["search"]["builtin_synonyms"] > 0,
+          str(diag_search.get("search"))[:200])
+    check("诊断不再有 llm_assist / groups",
+          "llm_assist" not in diag_search and "groups" not in diag_search, str(list(diag_search))[:260])
+    # 恢复默认配置，后续段落沿用同一基线
+    plugin.set_plugin_config(default_config(module, tmp_root))
+    await plugin.on_config_update("test", {}, "")
 
     # ---- v1.8.0：批量启停（单锁 + 一次原子写盘 + missing 不静默）
-    # 基线计数：前面超时用例的延迟调用可能在 worker 超时后才完成并记录，
-    # 绝对值不稳定 ⇒ 用「批量前后计数不变」断言零 LLM，不依赖绝对值。
-    llm_calls_before_batch = len(host.calls_of("llm.generate"))
+    # v1.9.0：全链路零 LLM ⇒ 这里可以直接断言绝对值 0，
+    # 不再需要「前后计数不变」那套绕开延迟调用的写法。
+    check("批量操作前零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
     save_a = await plugin.api_lorebook_save(entry={"title": "批量甲", "content": "鸣澜喜欢草莓蛋糕。",
                                                  "keys": ["蛋糕"]})
     save_b = await plugin.api_lorebook_save(entry={"title": "批量乙", "content": "鸣澜是无线电技术员。",
@@ -584,151 +485,19 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("批量超 100 条被拒", batch_over.get("ok") is False, str(batch_over)[:160])
     batch_ghost = await plugin.api_lorebook_batch_toggle(entry_ids=["ghost-1", "ghost-2"], enabled=True)
     check("批量全非法 id 报错", batch_ghost.get("ok") is False, str(batch_ghost)[:160])
-    check("批量操作零 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_batch,
-          f"{llm_calls_before_batch} → {len(host.calls_of('llm.generate'))}")
+    check("批量操作零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
 
-    # ---- v1.8.1：推理模型兼容（真机报错「模型返回空内容」复现）
-    # 宿主对「content 空 + reasoning 非空」返回 success=True（openai_client
-    # 只在三者全空时才抛异常）。旧版只读 response ⇒ 误判空内容并白烧补跑。
-    reasoning_final = json.dumps([
-        {"title": "夜班", "content": "小镜在便利店上夜班。", "keys": ["夜班", "工作"],
-         "source_excerpt": "小镜在便利店上夜班。"},
-    ], ensure_ascii=False)
-    host.llm_reply = ""
-    host.llm_reasoning = "让我想想怎么拆……最终答案：\n" + reasoning_final
-    calls_before_reasoning = len(host.calls_of("llm.generate"))
-    reasoning_sub = await plugin.api_lorebook_draft(document=doc)
-    reasoning_done = await poll_draft(plugin, reasoning_sub["job_id"])
-    check("推理模型 response 空时从 reasoning 兜底成功",
-          reasoning_done.get("ok") and len(reasoning_done.get("drafts", [])) == 1,
-          str(reasoning_done)[:220])
-    check("reasoning 兜底只调 1 次（不白烧补跑）",
-          len(host.calls_of("llm.generate")) == calls_before_reasoning + 1,
-          f"{calls_before_reasoning} → {len(host.calls_of('llm.generate'))}")
-    # 真双空（v1.8.2 语义）：没烧满预算也没正文 → 快速失败 + 可操作文案。
-    # completion=80 < 首跑预算 230 ⇒ 真双空（烧满型见下方耗尽用例）。
-    host.llm_reasoning = "我需要分析文档……（没写正文）"
-    calls_before_empty = len(host.calls_of("llm.generate"))
-    empty_sub = await plugin.api_lorebook_draft(document=doc)
-    empty_done = await poll_draft(plugin, empty_sub["job_id"])
-    check("真双空快速失败（只调 1 次）",
-          empty_done.get("ok") is False and empty_done.get("reason") == "parse_failed"
-          and len(host.calls_of("llm.generate")) == calls_before_empty + 1,
-          str(empty_done)[:220])
-    check("空回复文案可操作（换非推理模型 + token 诊断）",
-          "非推理模型" in empty_done.get("error", "") and "80" in empty_done.get("error", ""),
-          str(empty_done.get("error"))[:220])
-    # ---- v1.8.2：思考耗尽预算（真机 680=680）→ 加思考预算补跑，不再误杀
-    # 摘要 3 段 → 首跑预算 120+3*70=330；completion 置 330 构造烧满。
-    # ⚠ 双段桩必须在**提交前**配好：worker 提交后立即发首跑，事后改桩会竞态。
-    host.llm_reply = ""
-    host.llm_reasoning = "（长思考，烧满预算没写正文）"
-    host.llm_completion_tokens = 330
-    host.llm_reply_retry = json.dumps([
-        {"title": "身高", "content": "鸣澜身高一米六八。", "keys": ["身高", "多高"], "source_paragraphs": [2]},
-    ], ensure_ascii=False)
-    host.llm_reasoning_retry = ""
-    host.llm_completion_tokens_retry = 80
-    host.llm_call_seq = 0  # 场景内序号归零：首跑=1 用基础桩，补跑=2 用 retry 桩
-    calls_before_exhausted = len(host.calls_of("llm.generate"))
-    exh_sub = await plugin.api_lorebook_summarize(document=summary_doc)
-    exh_done = await poll_draft(plugin, exh_sub["job_id"])
-    exh_calls = host.calls_of("llm.generate")[calls_before_exhausted:]
-    check("思考耗尽预算时加量补跑成功（不再误杀）",
-          exh_done.get("ok") and len(exh_done.get("drafts", [])) == 1
-          and exh_done.get("attempts") == 2, str(exh_done)[:220])
-    check("耗尽型补跑预算 = 首跑 + max(4096, 首跑)",
-          len(exh_calls) == 2 and exh_calls[0].get("max_tokens") == 330
-          and exh_calls[1].get("max_tokens") == 330 + 4096,
-          str([c.get("max_tokens") for c in exh_calls])[:160])
-    host.llm_reply = "[]"
-    host.llm_reasoning = ""
-    host.llm_completion_tokens = 80
-    host.llm_reply_retry = None
-    host.llm_reasoning_retry = None
-    host.llm_completion_tokens_retry = None
-    # 反向：response 有正文时绝不用 reasoning（哪怕思考里也有数组）
-    host.llm_reply = reasoning_final
-    host.llm_reasoning = '[{"title": "思考里的假条目", "content": "x", "keys": ["x"], "source_excerpt": "小镜在便利店上夜班。"}]'
-    priority_sub = await plugin.api_lorebook_draft(document=doc)
-    priority_done = await poll_draft(plugin, priority_sub["job_id"])
-    check("response 优先于 reasoning",
-          priority_done.get("ok") and priority_done["drafts"][0]["title"] == "夜班",
-          str(priority_done)[:220])
-    host.llm_reply = "[]"
-    host.llm_reasoning = ""
-
-    # ---- v1.8.3：形态判定（真机报错「已丢弃部分产出：不是对象 4 条」复现）
-    # ① reasoning 外层数组截断 → 不得退取内层 keys 4 词当答案。
-    #    修复前：兜底交出关键词列表 ⇒ 0 草稿 + 「不是对象 4 条」。
-    host.llm_reply = ""
-    host.llm_reasoning = (
-        "第一条应该是身高，关键词我选这几个。\n"
-        '[{"title":"夜班","content":"小镜在便利店上夜班。","keys":["夜班","工作","便利店","小镜"],'
-        '"source_excerpt":"小镜在便利店上夜班。"},{"title":"身份","content":"她是店员'
-    )
-    host.llm_completion_tokens = 80  # 未烧满 ⇒ 真双空快速失败（不白烧补跑）
-    host.llm_call_seq = 0
-    calls_before_trunc = len(host.calls_of("llm.generate"))
-    trunc_sub = await plugin.api_lorebook_draft(document=doc)
-    trunc_done = await poll_draft(plugin, trunc_sub["job_id"])
-    check("思考碎片（截断外层的内层 keys）不被当成答案",
-          trunc_done.get("ok") is False and trunc_done.get("reason") == "parse_failed"
-          and not trunc_done.get("drafts"),
-          str(trunc_done)[:220])
-    check("碎片场景不再产出「不是对象」notice",
-          "不是对象" not in str(trunc_done.get("notice", ""))
-          and "不是条目对象" not in str(trunc_done.get("notice", "")),
-          str(trunc_done.get("notice"))[:160])
-    check("碎片场景走双空快速失败（只调 1 次）",
-          len(host.calls_of("llm.generate")) == calls_before_trunc + 1,
-          f"{calls_before_trunc} → {len(host.calls_of('llm.generate'))}")
-
-    # ② response 直接给字符串数组（模型把 keys 当答案）→ 补跑一次拿到对象
-    host.llm_reply = '["夜班","工作","便利店","小镜"]'
-    host.llm_reasoning = ""
-    host.llm_reply_retry = reasoning_final
-    host.llm_call_seq = 0
-    calls_before_shape = len(host.calls_of("llm.generate"))
-    shape_sub = await plugin.api_lorebook_draft(document=doc)
-    shape_done = await poll_draft(plugin, shape_sub["job_id"])
-    shape_calls = host.calls_of("llm.generate")[calls_before_shape:]
-    check("字符串数组不再静默零产出：补跑后拿到条目",
-          shape_done.get("ok") and len(shape_done.get("drafts", [])) == 1
-          and shape_done.get("attempts") == 2, str(shape_done)[:220])
-    check("形态错补跑带对象约束 + 叠加思考预算",
-          len(shape_calls) == 2
-          and "每个元素必须是一个对象" in str(shape_calls[1].get("prompt", ""))
-          and shape_calls[1].get("max_tokens", 0) > shape_calls[0].get("max_tokens", 0),
-          str([c.get("max_tokens") for c in shape_calls])[:160])
-    # ③ 反向：两次都是字符串数组 → 明确失败，不是 0 草稿 + 术语 notice
-    host.llm_reply_retry = '["夜班","工作","便利店","小镜"]'
-    host.llm_call_seq = 0
-    twice_sub = await plugin.api_lorebook_draft(document=doc)
-    twice_done = await poll_draft(plugin, twice_sub["job_id"])
-    check("两次形态错报可操作错误（含非对象元素个数）",
-          twice_done.get("ok") is False and twice_done.get("reason") == "parse_failed"
-          and "没有条目对象" in twice_done.get("error", "")
-          and "4 个非对象元素" in twice_done.get("error", ""),
-          str(twice_done)[:240])
-    host.llm_reply_retry = None
-    # ④ 反向：空数组仍是合法的「没什么可拆」，不补跑（语义不得改）
-    host.llm_reply = "[]"
-    host.llm_call_seq = 0
-    calls_before_empty_arr = len(host.calls_of("llm.generate"))
-    empty_arr_sub = await plugin.api_lorebook_draft(document=doc)
-    empty_arr_done = await poll_draft(plugin, empty_arr_sub["job_id"])
-    check("空数组不判形态错（只调 1 次，沿用零草稿提示）",
-          empty_arr_done.get("ok") and empty_arr_done.get("drafts") == []
-          and len(host.calls_of("llm.generate")) == calls_before_empty_arr + 1,
-          str(empty_arr_done)[:220])
-    host.llm_reasoning = ""
-
-    # 拆完关掉开关，后续段落回到「零 LLM」基线
-    back_off = default_config(module, tmp_root)
-    plugin.set_plugin_config(back_off)
-    await plugin.on_config_update("test", {}, "")
-    llm_calls_before_rest = len(host.calls_of("llm.generate"))
+    # ---- v1.9.0：LLM 残件清零（反向验证）
+    # 历史：v1.8.1~v1.8.3 这里有 141 行「推理模型兼容 / 思考耗尽补跑 /
+    # 思考碎片形态判定」用例，全部是在给「让模型输出结构化 JSON」打补丁。
+    # v1.9.0 换成本地检索 + 规则切分后，这些失败模式**在原理上不存在**，
+    # 用例随之删除；改为断言「残件不许复活」。
+    for dead in ("api_lorebook_draft", "api_lorebook_draft_status", "api_lorebook_summarize",
+                 "_draft_worker", "_draft_generate", "_submit_llm_job", "_draft_jobs"):
+        check(f"LLM 残件已清除：{dead}", not hasattr(plugin, dead), "仍存在该属性")
+    check("draft_si 模块已删除", not (PLUGIN_DIR / "draft_si.py").exists(), "draft_si.py 仍在")
+    check("draft_si 未挂在包命名空间", not hasattr(module, "draft_si"), "包内仍能访问 draft_si")
+    check("FakeHost 不再提供 llm 桩属性", not hasattr(host, "llm_reply"), "llm 桩应已撤掉")
 
     # ---- WebUI API：图库列表 / 改标签 / 上传 / 删除
     gallery = await plugin.api_gallery_list(page=1)
@@ -854,19 +623,23 @@ async def run_smoke(module: types.ModuleType) -> None:
     result = await plugin.search_self_information(keyword="食物")
     check("配置热重载后世界书仍可用", result.get("success"), str(result)[:120])
 
-    check("图库/配置段落零新增 llm 调用", len(host.calls_of("llm.generate")) == llm_calls_before_rest,
-          f"{llm_calls_before_rest} → {len(host.calls_of('llm.generate'))}")
+    check("图库/配置段落零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
+    check("★ 全程零 llm.generate（含管理链路）", host.calls_of("llm.generate") == [],
+          f"共 {len(host.calls_of('llm.generate'))} 次")
 
-    # ---- 组件注册（v1.8.0：5 Tool + 4 Command + 14 API = 23）
+    # ---- 组件注册（v1.9.0：5 Tool + 4 Command + 12 API = 21）
+    # ⚠ 组件数从 23 变 21 ⇒ 真机必须**完整重启**，热重载不会重注册。
     components = plugin.get_components()
     names = {c.get("name") for c in components}
     expected_tools = {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                       "verify_self_claim"}
     expected_commands = {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
-    expected_apis = {"lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "lorebook_draft", "lorebook_draft_status", "lorebook_summarize", "lorebook_batch_toggle",
+    expected_apis = {"lorebook_list", "lorebook_import", "lorebook_save", "lorebook_delete", "lorebook_toggle",
+                     "lorebook_preview", "lorebook_batch_toggle",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    check("组件数=23", len(components) == 23, f"实际 {len(components)}：{sorted(names)}")
+    check("组件数=21", len(components) == 21, f"实际 {len(components)}：{sorted(names)}")
+    check("LLM 三件套不在组件表里",
+          not (names & {"lorebook_draft", "lorebook_draft_status", "lorebook_summarize"}), str(sorted(names)))
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
     # 同名会互相覆盖 ⇒ 组件名必须跨类型全局唯一。
     check("组件名全局唯一（宿主 handler 映射不覆盖）", len(names) == len(components),

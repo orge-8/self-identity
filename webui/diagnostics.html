@@ -121,6 +121,13 @@
   </section>
 
   <section class="si-card">
+    <div class="si-card-header"><h2 class="si-card-title">检索与批量导入（本地，零 LLM）</h2>
+      <span class="si-badge" id="si-llm-state">—</span></div>
+    <table class="si-table"><tbody id="si-search-rows"></tbody></table>
+    <div class="si-note" id="si-llm-note">—</div>
+  </section>
+
+  <section class="si-card">
     <div class="si-card-header"><h2 class="si-card-title">宿主人设漂移比对</h2>
       <span class="si-badge" id="si-drift-state">—</span></div>
     <div id="si-drift"><div class="si-empty">加载中…</div></div>
@@ -228,11 +235,30 @@
       ['条目文件', data.lorebook_path, true],
       ['最近写入', data.updated_at],
       ['迁移来源', data.migrated_from ? ('旧版 v' + data.migrated_from + '（旧 config 未删除，可回滚）') : '无（新建）'],
-      ['分组', (data.groups || []).join('、') || '无'],
+      ['备查条目', (data.reference_total || 0) + ' 条（长故事：不参与检索打分，按标题点名才给全文）'],
       ['身份档案', data.profile_summary],
       ['异常', data.lorebook_error || '无']
     ]);
     text($('si-mode-note'), data.mode_note || '');
+
+    var search = data.search || {};
+    var assist = data.import_assist || {};
+    var llmFree = !!data.llm_free;
+    var llmState = $('si-llm-state');
+    llmState.className = 'si-badge ' + (llmFree ? 'si-good' : 'si-warn');
+    text(llmState, llmFree ? '零 LLM' : '仍在用 LLM');
+    rows('si-search-rows', [
+      ['命中阈值', (search.match_threshold != null ? search.match_threshold : '—')
+        + '（低于该分的条目不返回；调低更宽松）'],
+      ['单字兜底', search.fuzzy_fallback ? '开启（词组零命中时按单字捞）' : '关闭（只认词组级命中）'],
+      ['内置同义词', (search.builtin_synonyms || 0) + ' 组'],
+      ['自定义同义词', (search.user_synonyms || 0) + ' 组（配置页「检索」节 synonyms，一行一组）'],
+      ['导入单次字数上限', assist.max_input_chars || '—'],
+      ['导入单次条目上限', assist.max_entries || '—'],
+      ['长文转备查阈值', (assist.reference_chars || '—') + ' 字以上自动标为备查'],
+      ['可选切法', (assist.modes || []).join(' / ') || '—']
+    ]);
+    text($('si-llm-note'), data.llm_note || '');
 
     renderDrift(data.personality);
 

@@ -7,7 +7,7 @@
       "id": "lorebook",
       "mode": "custom",
       "title": "世界书",
-      "description": "管理 Bot 的自我设定条目：主/次关键词、常驻、分组、优先级与 token 预算试跑。条目落 data/plugins 目录，整目录替换不丢。",
+      "description": "管理 Bot 的自我设定条目：关键词、常驻、备查与 token 预算试跑；粘贴整篇设定文档按规则批量导入（零 LLM）。条目落 data/plugins 目录，整目录替换不丢。",
       "icon": "list",
       "entry": "webui/lorebook.html",
       "layout": "document",
@@ -17,7 +17,6 @@
           "version": "1",
           "parameters": {
             "page": { "type": "integer", "minimum": 1, "maximum": 999 },
-            "group": { "type": "string", "max_length": 40 },
             "search": { "type": "string", "max_length": 120 }
           }
         },
@@ -29,26 +28,13 @@
             "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
           }
         },
-        "draft": {
-          "api": "lorebook_draft",
+        "import": {
+          "api": "lorebook_import",
           "version": "1",
           "parameters": {
-            "document": { "type": "string", "required": true, "max_length": 4000 }
-          }
-        },
-        "summarize": {
-          "api": "lorebook_summarize",
-          "version": "1",
-          "parameters": {
-            "document": { "type": "string", "required": true, "max_length": 4000 }
-          }
-        },
-        "draft_status": {
-          "api": "lorebook_draft_status",
-          "version": "1",
-          "parameters": {
-            "job_id": { "type": "string", "required": true, "max_length": 32 },
-            "cancel": { "type": "boolean" }
+            "document": { "type": "string", "required": true, "max_length": 20000 },
+            "mode": { "type": "string", "choices": ["field", "paragraph", "whole"] },
+            "title": { "type": "string", "max_length": 60 }
           }
         }
       },
@@ -69,17 +55,8 @@
                   "max_items": 40,
                   "items": { "type": "string", "max_length": 60 }
                 },
-                "secondary_keys": {
-                  "type": "array",
-                  "max_items": 40,
-                  "items": { "type": "string", "max_length": 60 }
-                },
-                "secondary_logic": { "type": "string", "choices": ["and", "or", "not"] },
                 "constant": { "type": "boolean" },
-                "priority": { "type": "integer", "minimum": 0, "maximum": 10000 },
-                "order": { "type": "integer", "minimum": 0, "maximum": 10000 },
-                "group": { "type": "string", "max_length": 40 },
-                "scan_depth": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "searchable": { "type": "boolean" },
                 "enabled": { "type": "boolean" }
               }
             }

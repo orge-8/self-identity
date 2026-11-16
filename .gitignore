@@ -5,6 +5,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.pytest_tmp/
 
 # 运行时目录与缓存（可重建）
 /data/

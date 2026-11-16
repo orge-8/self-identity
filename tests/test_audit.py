@@ -443,19 +443,57 @@ def test_changelog_matches_manifest_version():
     assert "CHANGELOG.md" in readme, "README 未链接 CHANGELOG.md"
 
 
+RETIRED_MARKER = "〔用例已随该功能删除〕"
+
+
 def test_changelog_referenced_test_names_exist():
-    """CHANGELOG 里点名的复现用例必须真实存在（与 README 同口径）。
+    """CHANGELOG 里点名的复现用例必须真实存在，**或显式标注已退役**。
 
     缺陷记录的价值全在「这条结论有哪个用例钉着」，指向空气比没有记录更糟。
+
+    ★ v1.9.0 修订口径（不是放宽，是承认历史事实）：
+    整体移除一个功能时（本版删掉整条 LLM 链路），历史版本小节里记录的用例
+    **确实随功能一起删掉了**。要求历史小节永远指向现存用例，只有两种出路：
+    删掉历史记录（篡改历史），或把用例留着当僵尸（假绿）。两者都更糟。
+    所以改为：**历史用例可以不存在，但必须在那一行显式标注退役**。
+    读者一眼能分清「这条结论现在还有用例钉着」与「这是历史，证据已随功能移除」。
+
+    判别力保证：
+    - **最新版本小节**（当前交付物）不享受豁免，必须全部存在；
+    - 未标注的失效引用一律 FAILED（下面有反向探针钉住这一点）。
     """
     changelog = (PLUGIN_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
     known = set()
     for path in sorted((PLUGIN_DIR / "tests").glob("test_*.py")):
         known.update(re.findall(r"^(?:async\s+)?def\s+(test_\w+)", path.read_text(encoding="utf-8"), re.M))
-    referenced = set(re.findall(r"`(test_\w+)`", changelog))
-    assert referenced, "CHANGELOG 未点名任何复现用例"
-    missing = sorted(referenced - known)
-    assert not missing, f"CHANGELOG 引用了不存在的用例：{missing}"
+    assert known, "没扫到任何用例名，用例本身失效"
+
+    # 最新版本小节严格校验：当前交付物的证据链不许有缺口
+    sections = re.split(r"^## v\d+\.\d+\.\d+", changelog, flags=re.M)
+    assert len(sections) >= 2, "CHANGELOG 里找不到版本小节"
+    latest = sections[1]
+    latest_missing = sorted(set(re.findall(r"`(test_\w+)`", latest)) - known)
+    assert not latest_missing, f"CHANGELOG 最新小节引用了不存在的用例：{latest_missing}"
+
+    # 历史小节：失效引用必须逐行标注退役
+    unmarked: List[str] = []
+    for line in changelog.splitlines():
+        for name in re.findall(r"`(test_\w+)`", line):
+            if name not in known and RETIRED_MARKER not in line:
+                unmarked.append(name)
+    assert not unmarked, (
+        f"CHANGELOG 引用了不存在的用例且未标注退役（行内加 {RETIRED_MARKER}）：{sorted(set(unmarked))}"
+    )
+
+    # 反向探针：确认「未标注就报错」这条判据真的有牙
+    probe_line = "| `test_this_case_does_not_exist_anywhere` | 探针 |"
+    probe_names = [
+        name
+        for name in re.findall(r"`(test_\w+)`", probe_line)
+        if name not in known and RETIRED_MARKER not in probe_line
+    ]
+    assert probe_names, "退役标注判据失效，本用例是假绿"
+    assert RETIRED_MARKER in (probe_line + RETIRED_MARKER)
 
 
 def test_no_hardcoded_credentials_or_absolute_paths():
@@ -518,9 +556,10 @@ def test_manifest_capabilities_match_literal_ctx_calls():
 
     v1.5.0：新增 ``webui.claim_upload``（图库上传）与 ``personality.get_current``
     （**只读**漂移检测）。
-    v1.6.0：新增 ``llm.generate``——**仅**管理 WebUI 的拆解 API 使用。
-    ``message.*`` 仍必须为零。LLM 的链路边界由
-    ``test_llm_capability_is_management_only`` 用 AST 强制。
+    v1.6.0：曾新增 ``llm.generate``（仅管理 WebUI 的拆解 API 使用）。
+    ★ v1.9.0：LLM 辅助删除 ⇒ ``llm.generate`` **撤声明**，能力面回到 4 项。
+    ``message.*`` 始终为零。零 LLM 的源码边界由
+    ``test_no_ctx_llm_anywhere`` 用 AST 强制（不再豁免管理 API）。
     """
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
@@ -531,36 +570,32 @@ def test_manifest_capabilities_match_literal_ctx_calls():
     assert used <= declared, f"用到但未声明：{sorted(used - declared)}"
     assert declared <= used, f"声明但未用到：{sorted(declared - used)}"
     assert declared == {
-        "config.get", "send.text", "webui.claim_upload", "personality.get_current", "llm.generate",
-    }, f"能力面与 v1.6.0 设计不符：{sorted(declared)}"
+        "config.get", "send.text", "webui.claim_upload", "personality.get_current",
+    }, f"能力面与 v1.9.0 设计不符（应为 4 项、零 llm.*）：{sorted(declared)}"
     assert not [cap for cap in declared if cap.startswith("message.")], "消息能力不该回来"
     # 只读边界：绝不能出现 personality.switch（Q2 决策：零写盘）
     assert "personality.switch" not in source, "漂移检测必须只读，不得切换宿主人设"
 
 
-def test_llm_calls_confined_to_draft_api():
-    """★ v1.6.0 核心边界：``ctx.llm`` 只允许出现在拆解 API 及其私有辅助里。
+def test_no_ctx_llm_anywhere():
+    """★ v1.9.0 边界收紧：``ctx.llm`` 在**任何文件任何函数**里都不许出现。
+
+    取代 v1.6.0 的 ``test_llm_calls_confined_to_draft_api``（白名单豁免
+    拆解 API + worker + generate 辅助）。那条用例的前提是「管理页可以用模型」，
+    v1.9.0 已不成立：检索是本地同义词打分，导入是确定性规则切分。
 
     为什么用 AST 而不是文本匹配：文档字符串与本用例自身都会提到 ``ctx.llm``，
     文本匹配会把注释当成调用（假阳性），也抓不到「换个方法名偷偷调」（假阴性）。
 
-    允许的落点（v1.7.0 后台化后）：
-    - ``api_lorebook_draft``（@API 提交组件，本身不调模型，只建 job）
-    - ``_draft_worker``（后台任务，**不注册为组件**）
-    - ``_draft_generate``（worker 的私有辅助，唯一 ``ctx.llm`` 调用点）
-    5 个 Tool 与 4 个 Command 必须零 LLM —— 这是 Q9「回复链路零 LLM」的强制。
-    ⚠ 取件 API ``api_lorebook_draft_status`` **不在**白名单：它只查内存，
-    一旦有人往里加模型调用，就会重新撞上宿主 10s 硬墙，必须被本用例抓住。
+    ⚠ 白名单为空是刻意的：留任何一个豁免函数，就等于给模型调用留后门。
     """
     import ast
 
-    source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    allowed = {"api_lorebook_draft", "_draft_worker", "_draft_generate"}
     offenders: List[str] = []
 
     class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
+        def __init__(self, filename: str) -> None:
+            self.filename = filename
             self.stack: List[str] = []
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -581,15 +616,26 @@ def test_llm_calls_confined_to_draft_api():
                     and inner.value.id == "self"
                 ):
                     owner = self.stack[-1] if self.stack else "<module>"
-                    if owner not in allowed:
-                        offenders.append(f"{owner} 第 {node.lineno} 行调用 ctx.llm.{node.attr}")
+                    offenders.append(f"{self.filename}:{owner} 第 {node.lineno} 行调用 ctx.llm.{node.attr}")
             self.generic_visit(node)
 
-    _Visitor().visit(tree)
-    assert not offenders, "LLM 调用越出管理链路：\n" + "\n".join(offenders)
+    for path in sorted(PLUGIN_DIR.glob("*.py")):
+        _Visitor(path.name).visit(ast.parse(path.read_text(encoding="utf-8")))
+    assert not offenders, "源码仍在调用模型：\n" + "\n".join(offenders)
 
-    # 反向确认：拆解 API 里确实有调用（否则本用例是空转的假绿）
-    assert "self.ctx.llm.generate(" in source, "拆解 API 应当调用 llm.generate，用例失去意义"
+    # 反向确认判别力：本用例的匹配器必须真能抓到违规写法，
+    # 否则「零命中」可能只是匹配器写错了（假绿）。
+    probe = ast.parse("class P:\n    async def f(self):\n        return await self.ctx.llm.generate(prompt='x')\n")
+    probe_offenders: List[str] = []
+
+    class _Probe(_Visitor):
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if node.attr and isinstance(node.value, ast.Attribute) and node.value.attr == "llm":
+                probe_offenders.append(node.attr)
+            self.generic_visit(node)
+
+    _Probe("probe.py").visit(probe)
+    assert probe_offenders == ["generate"], "匹配器失效，本用例是假绿"
 
 
 def test_no_request_rewriting_code_path():

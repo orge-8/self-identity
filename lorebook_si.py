@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""世界书纯模块：条目模型、JSON 原子读写、关键词匹配引擎、token 预算裁剪、一次性迁移。
+"""世界书纯模块：条目模型、JSON 原子读写、token 预算裁剪、一次性迁移。
 
 纯模块纪律：不 import maibot_sdk、不出现 ctx——可脱机单测。
 落盘目录由调用方注入（plugin.py 传 ``ctx.paths.data_dir``，在插件目录之外，
@@ -20,19 +20,29 @@
    模型不调工具时，条目等于不存在。对冲手段：工具描述里写强引导句 +
    ``/世界书状态`` 显式标注「工具检索（不自动注入）」+ README 写清边界。
 
-3. **与 SillyTavern World Info 的对应关系**（保留语义、去掉注入相关的字段）：
-   - 主关键词 keys → OR 命中；
-   - 次要关键词 secondary_keys + secondary_logic(and/or/not) → 二次过滤；
-   - constant → 常驻条目（不依赖关键词，总是参与）；
-   - order → 插入顺序（小的在前）；
-   - priority → 预算裁剪时的保留优先级（**大的先保留**，与 order 相互独立）；
-   - group → 分组（WebUI 归类展示，不参与匹配）；
-   - scan_depth → 扫描深度：本插件没有「最近 N 条消息」的注入时机，
-     语义落为**该条目允许被多大的检索窗口命中**，工具侧由 limit 控制，
-     条目侧 scan_depth 用于「窗口外的条目不参与」（0 = 不限）；
-   - token_estimate → 自动估算，供预算裁剪。
-   刻意**不实现**：sticky / cooldown / delay / 递归扫描——它们全部依赖
-   「每轮自动注入」这个本插件不具备的时机，实现了也无法生效（假功能）。
+3. **字段集（v1.9.0 精简后）**——编辑界面只剩 6 个用户可见字段：
+   - title / content / keys → 标题、正文、关键词（检索的三层信号）；
+   - enabled → 启用开关（停用条目不参与检索与声明校验）；
+   - constant → 常驻条目（不依赖关键词，每次检索都参与）；
+   - searchable → 是否参与打分检索（False = 备查层：长故事不制造
+     召回噪声，但按标题精确查找时仍可取到全文）。
+   内部保留 ``priority``（**自动化、不再暴露给用户**）：常驻自动最高，
+   预算裁剪时大的先保留。``source`` 记录条目来源（profile/webui/迁移）。
+
+   ★ v1.9.0 删掉的字段及原因（用户拍板「连同没用的字段一起精简」）：
+   - group（分组）：只是展示标签，不参与匹配，删；
+   - order（插入顺序）：输出顺序改为「分数高的在前」，人工排序无意义，删；
+   - scan_depth（扫描深度）：零 hook 没有「最近 N 条消息」的注入时机，
+     该字段从未真正生效过，删；
+   - secondary_keys / secondary_logic（次要关键词及逻辑）：同义词检索
+     （search_si）已覆盖其用途，双层过滤反而把真机问法挡在门外，删。
+   旧 lorebook.json 里的这些字段**读盘时静默忽略**（parse_entry 宽松），
+   下次保存自然消失——不迁移、不报错、不丢正文。
+
+   检索打分本身在 ``search_si``（同义词搭桥 + 三层加权 + 单字兜底），
+   本模块只负责存储、预算裁剪与渲染。刻意**不实现**：sticky / cooldown /
+   delay / 递归扫描——它们全部依赖「每轮自动注入」这个本插件不具备的
+   时机，实现了也无法生效（假功能）。
 """
 
 from __future__ import annotations
@@ -46,8 +56,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 if __package__:  # 包式加载（Runner 真机）
+    from . import search_si
     from .identity_si import PROFILE_FIELDS, neutralize, split_keywords
 else:  # 平铺兜底（脚本直跑/本地测试）
+    import search_si
     from identity_si import PROFILE_FIELDS, neutralize, split_keywords
 
 #: 世界书文件名（落 data_dir，与 config.toml 解耦）
@@ -65,18 +77,20 @@ MAX_ENTRY_CONTENT_CHARS = 20000
 #: 条目数量上限
 MAX_ENTRIES = 500
 
-#: 标题 / 关键词 / 分组长度上限
+#: 标题 / 关键词长度上限
 MAX_TITLE_CHARS = 120
 MAX_KEY_CHARS = 60
 MAX_KEYS = 40
-MAX_GROUP_CHARS = 40
 
-#: 次要关键词逻辑
-SECONDARY_LOGICS = ("and", "or", "not")
-
-#: 常驻身份条目的固定 id / 分组（迁移时生成，WebUI 可编辑但 id 不变）
+#: 常驻身份条目的固定 id（迁移时生成，WebUI 可编辑但 id 不变；
+#: 身份条目靠这个 id 认身份，不靠任何展示标签）
 PROFILE_ENTRY_ID = "profile-identity"
-PROFILE_GROUP = "身份"
+
+#: priority 自动化（v1.9.0：不再暴露给用户编辑）：
+#: 常驻条目自动最高——预算紧张时「我是谁」底座必须最后被牺牲；
+#: 普通条目一律同权，保留顺序完全由检索分数决定。
+PRIORITY_CONSTANT = 1000
+PRIORITY_NORMAL = 100
 
 #: 迁移标记：写在 lorebook.json 里，值是被迁移的插件版本
 MIGRATED_FROM_VERSION = "1.4.0"
@@ -134,14 +148,12 @@ class LoreEntry:
     title: str = ""
     content: str = ""
     keys: Tuple[str, ...] = ()
-    secondary_keys: Tuple[str, ...] = ()
-    secondary_logic: str = "and"
     constant: bool = False
-    priority: int = 100
-    order: int = 100
-    group: str = ""
-    scan_depth: int = 0
+    #: 是否参与打分检索（False = 备查层，只按标题取；旧数据缺省 True）
+    searchable: bool = True
     enabled: bool = True
+    #: 内部字段：自动化，不接受用户输入（常驻 1000 / 普通 100）
+    priority: int = PRIORITY_NORMAL
     source: str = "webui"
 
     @property
@@ -167,14 +179,10 @@ class LoreEntry:
             "title": self.title,
             "content": self.content,
             "keys": list(self.keys),
-            "secondary_keys": list(self.secondary_keys),
-            "secondary_logic": self.secondary_logic,
             "constant": self.constant,
-            "priority": self.priority,
-            "order": self.order,
-            "group": self.group,
-            "scan_depth": self.scan_depth,
+            "searchable": self.searchable,
             "enabled": self.enabled,
+            "priority": self.priority,
             "source": self.source,
             "token_estimate": self.token_estimate,
         }
@@ -196,6 +204,12 @@ def make_entry(raw: Mapping[str, Any], *, entry_id: str = "", source: str = "web
     """把外部字典（WebUI 提交 / 迁移素材）构造成合法条目；不合法即抛错。
 
     读盘用 ``parse_entry``（宽松、坏字段降级），写盘用本函数（严格、拒绝脏数据）。
+
+    v1.9.0 字段精简：
+    - ``priority`` **不再接受用户输入**，按 constant 自动取值（常驻最高）；
+    - 旧字段（group/order/scan_depth/secondary_*）传进来一律忽略，不报错——
+      旧版前端/旧数据过渡期不能因为多传了字段就保存失败；
+    - ``searchable`` 缺省 True（旧数据没有该字段 = 参与检索，行为不变）。
     """
     if not isinstance(raw, Mapping):
         raise EntryValidationError("条目必须是对象")
@@ -204,15 +218,11 @@ def make_entry(raw: Mapping[str, Any], *, entry_id: str = "", source: str = "web
     if len(content) > MAX_ENTRY_CONTENT_CHARS:
         raise EntryValidationError(f"正文超过 {MAX_ENTRY_CONTENT_CHARS} 字符上限，请拆成多条")
     keys = normalize_keys(raw.get("keys"))
-    secondary = normalize_keys(raw.get("secondary_keys"))
-    logic = str(raw.get("secondary_logic") or "and").strip().lower()
-    if logic not in SECONDARY_LOGICS:
-        raise EntryValidationError(f"次要关键词逻辑只能是 {'/'.join(SECONDARY_LOGICS)}")
     constant = bool(raw.get("constant", False))
     if not title and not content and not keys:
-        raise EntryValidationError("标题、正文、主关键词不能全空")
-    if not constant and not keys:
-        raise EntryValidationError("非常驻条目必须至少有一个主关键词，否则永远不会被命中")
+        raise EntryValidationError("标题、正文、关键词不能全空")
+    # v1.9.0：检索不再只靠关键词子串（同义词 + 标题/正文加权都能命中），
+    # 因此不再强制「非常驻必须有关键词」——只填标题/正文的条目也能被查到。
     resolved_id = str(entry_id or raw.get("id") or "").strip()
     if resolved_id and not _ID_RE.match(resolved_id):
         raise EntryValidationError("条目 id 只能包含字母、数字、下划线和连字符（≤64 字符）")
@@ -221,14 +231,10 @@ def make_entry(raw: Mapping[str, Any], *, entry_id: str = "", source: str = "web
         title=title,
         content=content,
         keys=keys,
-        secondary_keys=secondary,
-        secondary_logic=logic,
         constant=constant,
-        priority=_as_int(raw.get("priority"), 100, 0, 10000),
-        order=_as_int(raw.get("order"), 100, 0, 10000),
-        group=str(raw.get("group") or "").strip()[:MAX_GROUP_CHARS],
-        scan_depth=_as_int(raw.get("scan_depth"), 0, 0, 1000),
+        searchable=bool(raw.get("searchable", True)),
         enabled=bool(raw.get("enabled", True)),
+        priority=PRIORITY_CONSTANT if constant else PRIORITY_NORMAL,
         source=str(raw.get("source") or source).strip()[:40] or source,
     )
 
@@ -247,22 +253,19 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
     try:
         entry = make_entry(raw, source=str(raw.get("source") or "webui"))
     except EntryValidationError:
-        # 读盘容错：脏字段不该让整本世界书失效，退到最小可用形态
+        # 读盘容错：脏字段不该让整本世界书失效，退到最小可用形态。
+        # v1.9.0：旧字段（group/order/scan_depth/secondary_*）在此静默忽略，
+        # 旧文件照常加载，下次保存时自然消失。
+        constant = bool(raw.get("constant", False))
         entry = LoreEntry(
             id=str(raw.get("id") or "").strip()[:64] or new_entry_id(),
             title=str(raw.get("title") or "").strip()[:MAX_TITLE_CHARS],
             content=str(raw.get("content") or "").strip()[:MAX_ENTRY_CONTENT_CHARS],
             keys=normalize_keys(raw.get("keys")),
-            secondary_keys=normalize_keys(raw.get("secondary_keys")),
-            secondary_logic=str(raw.get("secondary_logic") or "and").lower()
-            if str(raw.get("secondary_logic") or "and").lower() in SECONDARY_LOGICS
-            else "and",
-            constant=bool(raw.get("constant", False)),
-            priority=_as_int(raw.get("priority"), 100, 0, 10000),
-            order=_as_int(raw.get("order"), 100, 0, 10000),
-            group=str(raw.get("group") or "").strip()[:MAX_GROUP_CHARS],
-            scan_depth=_as_int(raw.get("scan_depth"), 0, 0, 1000),
+            constant=constant,
+            searchable=bool(raw.get("searchable", True)),
             enabled=bool(raw.get("enabled", True)),
+            priority=PRIORITY_CONSTANT if constant else PRIORITY_NORMAL,
             source=str(raw.get("source") or "webui").strip()[:40] or "webui",
         )
         if not _ID_RE.match(entry.id):
@@ -301,15 +304,6 @@ class LoreBook:
             if entry.id == entry_id:
                 return entry
         return None
-
-    def groups(self) -> List[str]:
-        """分组清单（去重保序，空分组归到「未分组」）。"""
-        names: List[str] = []
-        for entry in self.entries:
-            label = entry.group or "未分组"
-            if label not in names:
-                names.append(label)
-        return names
 
 
 def load_lorebook(path: Path, log: Optional[LogFn] = None) -> Optional[LoreBook]:
@@ -389,80 +383,63 @@ class MatchHit:
     reason: str = ""
 
 
-def _haystack(entry: LoreEntry) -> str:
-    return " ".join((entry.title, entry.content, " ".join(entry.keys))).lower()
-
-
-def _secondary_ok(entry: LoreEntry, text: str) -> Tuple[bool, str]:
-    """次要关键词过滤：and 全含 / or 任一含 / not 全不含。
-
-    没有次要关键词时恒通过（与 SillyTavern 一致）。
-    """
-    if not entry.secondary_keys:
-        return True, ""
-    present = [key for key in entry.secondary_keys if key in text]
-    logic = entry.secondary_logic
-    if logic == "and":
-        missing = [key for key in entry.secondary_keys if key not in text]
-        if missing:
-            return False, "次要关键词未全部出现：" + "、".join(missing)
-        return True, "次要关键词 AND 全命中"
-    if logic == "or":
-        if not present:
-            return False, "次要关键词一个也没出现"
-        return True, "次要关键词 OR 命中：" + "、".join(present)
-    # not：出现任何一个即排除
-    if present:
-        return False, "命中排除词：" + "、".join(present)
-    return True, "未命中排除词"
-
-
 def match_entries(
     entries: Sequence[LoreEntry],
     query: str = "",
     *,
     window: int = 0,
     include_constant: bool = True,
+    threshold: float = 0.0,
+    table: Optional[Mapping[str, Tuple[str, ...]]] = None,
+    fuzzy_fallback: bool = True,
 ) -> List[MatchHit]:
-    """关键词匹配：主关键词 OR → 次要逻辑过滤 → 打分排序。
+    """本地语义检索（v1.9.0）：同义词搭桥 + 三层加权 + 单字兜底。
+
+    打分逻辑全部在 ``search_si``（纯模块、零依赖、可脱机单测），
+    本函数只负责：过滤停用/空条目 → 并入常驻 → 阈值过滤 → 稳定排序。
 
     Args:
         entries: 全部条目（含 disabled，内部会过滤）。
         query: 检索文本（工具侧把 query/title/keyword 拼成一段）。
-        window: 检索窗口大小；条目 ``scan_depth > 0`` 且 ``window > scan_depth``
-            时不参与（0 = 不限）。``window=0`` 表示调用方不限窗口。
+        window: 最多返回几条命中（0 = 不限）。**v1.9.0 语义变更**：
+            旧版是 scan_depth 扫描窗口，该字段已删；现在就是结果条数上限。
         include_constant: 是否把常驻条目一并纳入（检索场景 True）。
+        threshold: 命中阈值（``[search] match_threshold``）；低于它的
+            弱相关不返回。0 = 不过滤。常驻条目不受阈值约束。
+        table: 同义词表；None 用内置表。
+        fuzzy_fallback: 词组级零命中时是否降级单字兜底。
 
-    排序：常驻优先 → score 降序 → order 升序 → id（稳定，便于测试）。
+    排序：常驻优先 → score 降序 → 正文短的优先 → id（稳定，便于测试）。
+    备查条目（searchable=False）不参与打分，只由调用方按标题另取。
     """
-    text = str(query or "").strip().lower()
+    text = str(query or "").strip()
     hits: List[MatchHit] = []
-    for entry in entries:
-        if not entry.enabled or entry.is_blank:
-            continue
-        if window > 0 and entry.scan_depth > 0 and window > entry.scan_depth:
-            continue
-        if entry.constant:
-            if include_constant:
+    if include_constant:
+        for entry in entries:
+            if entry.enabled and not entry.is_blank and entry.constant:
                 hits.append(MatchHit(entry=entry, score=1000.0, reason="常驻条目"))
-            continue
-        if not text:
-            continue
-        matched = [key for key in entry.keys if key in text]
-        if not matched:
-            continue
-        ok, note = _secondary_ok(entry, text)
-        if not ok:
-            continue
-        # 命中越长越具体：长关键词权重更高；标题命中额外加分
-        score = sum(20.0 + 4.0 * len(key) for key in matched)
-        if entry.title and entry.title.lower() in text:
-            score += 30.0
-        reason = "主关键词命中：" + "、".join(matched)
-        if note:
-            reason += f"（{note}）"
-        hits.append(MatchHit(entry=entry, score=score, reason=reason))
-    hits.sort(key=lambda hit: (0 if hit.entry.constant else 1, -hit.score, hit.entry.order, hit.entry.id))
+    if text:
+        for score, reason, entry in search_si.rank_entries(
+            entries, text, table=table, fuzzy_fallback=fuzzy_fallback
+        ):
+            if entry.constant:
+                continue  # 常驻已按固定高分纳入，不重复打分
+            if threshold > 0.0 and score < threshold:
+                continue
+            hits.append(MatchHit(entry=entry, score=score, reason=reason))
+    hits.sort(
+        key=lambda hit: (
+            0 if hit.entry.constant else 1,
+            -hit.score,
+            len(hit.entry.content),
+            hit.entry.id,
+        )
+    )
+    if window > 0:
+        # 常驻不占窗口名额：窗口约束的是「检索命中」，身份底座另算
+        constants = [hit for hit in hits if hit.entry.constant]
+        normals = [hit for hit in hits if not hit.entry.constant][:window]
+        hits = constants + normals
     return hits
 
 
@@ -473,13 +450,14 @@ def apply_budget(
     """按 token 预算裁剪。
 
     规则（确定性，可单测）：
-    1. **常驻条目先占位**，按 order 升序；常驻超预算时按 priority 降序保留能装下的；
-    2. 剩余预算给命中条目，按 **priority 降序**（大的先保留）→ score 降序 → order 升序；
+    1. **常驻条目先占位**（priority 自动化后常驻恒最高）；
+    2. 剩余预算给命中条目，按 **priority 降序 → score 降序**（大的先保留）；
     3. 单条超剩余预算就跳过（不截断正文——半截人设比没有更危险）；
     4. ``token_budget <= 0`` 表示不限预算。
 
     Returns:
-        (保留的命中, 被预算挤掉的命中)；保留列表最终按 order 升序输出（插入顺序）。
+        (保留的命中, 被预算挤掉的命中)；保留列表最终按「常驻在前、
+        分数高的在前」输出（v1.9.0：order 字段已删，不再按插入顺序）。
     """
     ordered = list(hits)
     if token_budget <= 0:
@@ -487,8 +465,8 @@ def apply_budget(
 
     constants = [hit for hit in ordered if hit.entry.constant]
     normals = [hit for hit in ordered if not hit.entry.constant]
-    constants.sort(key=lambda hit: (-hit.entry.priority, hit.entry.order, hit.entry.id))
-    normals.sort(key=lambda hit: (-hit.entry.priority, -hit.score, hit.entry.order, hit.entry.id))
+    constants.sort(key=lambda hit: (-hit.entry.priority, -hit.score, hit.entry.id))
+    normals.sort(key=lambda hit: (-hit.entry.priority, -hit.score, hit.entry.id))
 
     kept: List[MatchHit] = []
     dropped: List[MatchHit] = []
@@ -504,10 +482,10 @@ def apply_budget(
 
 
 def _sort_for_output(hits: Sequence[MatchHit]) -> List[MatchHit]:
-    """输出顺序：常驻在前，其余按 order 升序（同 order 按 priority 降序）。"""
+    """输出顺序：常驻在前，其余按 priority 降序 → score 降序（最相关的在前）。"""
     return sorted(
         hits,
-        key=lambda hit: (0 if hit.entry.constant else 1, hit.entry.order, -hit.entry.priority, hit.entry.id),
+        key=lambda hit: (0 if hit.entry.constant else 1, -hit.entry.priority, -hit.score, hit.entry.id),
     )
 
 
@@ -530,8 +508,8 @@ def render_hits(hits: Sequence[MatchHit], *, dropped: Sequence[MatchHit] = (), m
         marks: List[str] = []
         if hit.entry.constant:
             marks.append("常驻")
-        if hit.entry.group:
-            marks.append(hit.entry.group)
+        if not hit.entry.searchable:
+            marks.append("备查")
         suffix = f"（{'｜'.join(marks)}）" if marks else ""
         lines.append("")
         lines.append(f"{index}. {hit.entry.render()}{suffix}")
@@ -577,9 +555,8 @@ def build_profile_entry(profile: Any) -> Optional[LoreEntry]:
         content="\n".join(lines),
         keys=keys or ("我是谁",),
         constant=True,
-        priority=1000,
-        order=0,
-        group=PROFILE_GROUP,
+        searchable=True,
+        priority=PRIORITY_CONSTANT,
         enabled=True,
         source="profile",
     )
@@ -600,8 +577,9 @@ def migrate_from_config(
     """从 ``config.general.infos`` + ``[profile]`` 生成初始世界书。
 
     - infos 的 title/keywords/full_information 一一映射为 title/keys/content；
-    - 没有关键词的 infos 条目转成**常驻条目**（否则永远命不中，等于静默丢数据）；
-    - profile 生成固定 id 的常驻身份条目，排在最前（order=0）；
+    - 没有关键词的 infos 条目转成**常驻条目**（保守策略：旧数据宁可多带，
+      不可静默丢——v1.9.0 检索虽不再依赖关键词，迁移口径仍保持不变）；
+    - profile 生成固定 id 的常驻身份条目（priority 自动最高，输出恒在最前）；
     - 写 ``migrated_from`` 标记；**不动 config.toml**，可随时回滚到旧版本。
     """
     entries: List[LoreEntry] = []
@@ -622,9 +600,8 @@ def migrate_from_config(
             content=content[:MAX_ENTRY_CONTENT_CHARS],
             keys=keys,
             constant=not keys,
-            priority=100,
-            order=100 + index,
-            group="档案",
+            searchable=True,
+            priority=PRIORITY_CONSTANT if not keys else PRIORITY_NORMAL,
             enabled=True,
             source="config.infos",
         )

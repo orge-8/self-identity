@@ -6,6 +6,185 @@
 版本号与 `_manifest.json` 的 `version`、`plugin.py` 的 `SUPPORTED_CONFIG_VERSION` 三处保持一致
 （由 `test_changelog_matches_manifest_version` 门禁强制）。
 
+> **关于〔用例已随该功能删除〕标注**：v1.9.0 整体移除了 LLM 辅助链路，
+> v1.6.0~v1.8.3 各版本记录的复现用例**确实随功能一起删掉了**。
+> 历史记录保留原样（不篡改），只在对应行标注退役，方便区分
+> 「这条结论现在还有用例钉着」与「这是历史，证据已随功能移除」。
+> 守卫用例 `test_changelog_referenced_test_names_exist` 强制：**最新小节不享受豁免**，
+> 历史小节的失效引用必须逐行标注，否则门禁 FAILED。
+
+---
+
+## v1.9.0（2026-11-16）
+
+**一句话**：定位调整——从「注入式世界书」改成**按需检索的自我设定库**（像记忆库一样，Bot 想查哪条查哪条），
+并**整体移除 LLM 辅助**。检索改为本地同义词 + 三层加权打分，批量导入改为纯规则切分。
+**全链路零 LLM**（不只回复链路，管理界面也不调模型）。
+
+### 需求澄清（本轮逐项确认，不留决策记录文件）
+
+| 议题 | 定论 |
+| --- | --- |
+| 检索方案 | 本地零依赖语义检索，**不用 embedding API、不用向量库** |
+| 打分口径 | 关键词 + 标题 + 正文**三层加权** |
+| 批量导入 | **纯规则切分**，逐条过审（不用模型） |
+| 同义异形 | 同义词表优先 + 单字兜底 + 短条目加权（实测唯一有效路径） |
+| 长叙事 | 分层：档案字段＝命中层，长故事＝**备查层** |
+| 切法选择 | 导入界面让用户选（字段 / 段落 / 整篇） |
+| 声明自检 | `verify_self_claim` **连长故事一起翻**（全部启用条目进素材池） |
+| 备查控制 | 独立 `searchable` 勾选（默认 true），**删除分组** |
+| 同义词来源 | 内置默认表 + 配置页 `[search] synonyms` 可追加/覆盖 |
+| 字段精简 | 编辑框 **11 → 6** 字段 |
+
+### ★ 我的技术建议被实测推翻（如实记录）
+
+开发初期我判断「2-gram + BM25 能解决大半同义问法」。**实测打脸**：6 种真实口语问法查同一份档案，
+纯 2-gram **4 个是 0 命中**。根因很直白：
+
+```
+问「你多高」 → 2-gram {你多, 多高}
+条目「身高」 → 2-gram {身高}
+交集 = 空集 ⇒ 无论怎么调 BM25 权重都救不回来
+```
+
+两个 venv 都没有 jieba，且本插件坚持零额外依赖 ⇒ **唯一有效路径是同义词表搭桥**。
+四套口径 × 6 问法的完整对比表写在 `tests/test_search.py` 文件说明里，
+并用 `test_pure_bigram_cannot_bridge_synonyms` 做**反向验证**（清空同义词 + 关兜底必然查不到），
+防止后人误以为「兜底逻辑能替代同义词」。
+
+最终配方实测 **6/6**，正确条目得分 45.0~54.0、次席仅 6.0~12.0，`match_threshold=15.0` 无需改动。
+
+### 变更
+
+| 变更 | 说明 |
+| --- | --- |
+| **新增 `search_si.py`** | 纯模块（只 import `re`/`typing`）：内置 **56 组**同义词、归一化、2-gram、问句扩展、三层加权打分（关键词 **20** / 标题 **10** / 正文 **6**）、短条目（≤120 字）**×1.5**、单字兜底（权重 **3**，仅词组级零命中时启用）、排序与按标题取用 |
+| **新增 `import_si.py`** | 纯模块：三种切法（`field` / `paragraph` / `whole`）、字段行识别、长文自动转备查（>200 字）、字数与条数护栏、确定性输出 |
+| **删除 `draft_si.py`（837 行）** | 拆解/摘要/防扩写校验/段号溯源/JSON 宽松抽取/推理模型兜底/思考预算补跑/形态判定，全部移除 |
+| **删除整条 LLM 运行时链路** | `plugin.py` 精确切除 417 行：后台 job 表、worker、取件 API、取消、TTL、用量统计；3 个 LLM API 删除，新增 `lorebook_import` |
+| **capabilities 5 → 4** | 去掉 `llm.generate`；组件数 **23 → 21**（5 Tool + 4 Command + **12** API） |
+| **`LoreEntry` 字段精简** | 9 字段：id/title/content/keys/constant/**searchable**/enabled/priority/source。删 `group`/`order`/`scan_depth`/`secondary_keys`/`secondary_logic`；`priority` 改为**自动推导**（常驻 1000 / 普通 100），不再手填 |
+| **关键词不再强制** | 旧版「非常驻必须有关键词」的保存拒绝**取消**：标题与正文本身参与打分，无关键词条目照样能被同义词召回。只有**三者全空**才拒绝 |
+| **`match_entries` 语义变更** | 委托 `search_si.rank_entries`；`window` 从「扫描深度基准」改为「结果条数上限」，**常驻不占名额** |
+| **配置节变更** | 删 `[llm]`；新增 **`[import_]`**（`max_input_chars` 20000 / `max_entries` 60 / `reference_chars` 200）；`[search]` 新增 `synonyms`、`fuzzy_fallback` |
+| **WebUI 三页改写** | 世界书页：批量导入区 + 6 字段编辑框 + 备查徽章 + 试跑显示同义词扩展与每条得分；诊断页：分组行 → 备查行，新增「检索与批量导入（本地，零 LLM）」整节 + 零 LLM 徽章 |
+| **`webui.json`** | 删 draft/summarize/draft_status 三个绑定，加 `import`；save 的 entry properties 精简为 7 项 |
+
+**刻意保留不动**：批量启停（单锁 + 一次原子写盘 + `missing` 不静默吞）、
+零 hook 边界、token 预算「整条省略不截断」、坏文件不覆盖、图库与头像全链路、命令 fail-closed 鉴权。
+
+### 为什么删 LLM（不是嫌麻烦）
+
+v1.6.0 → v1.7.0 → v1.8.0 → v1.8.1 → v1.8.2 → v1.8.3 **连续六个版本**都在修同一类问题：
+模型不按格式输出、10 秒硬墙超时、烧空思考预算、把思考碎片当最终答案。
+而导入这件事的本质是**把用户写的字搬进条目**，不需要模型改写。规则切分把这一整类故障从根上消掉：
+
+| 维度 | 旧（LLM 拆解/摘要） | 新（规则切分） |
+| --- | --- | --- |
+| 编造风险 | prompt + 子串/段号校验，仍是概率问题 | **结构上不可能**（正文恒为原文子串） |
+| 确定性 | 同文档两次结果不同 | **逐字节相同**（跑 10 次验证） |
+| 耗时 | 秒~分钟，需后台 job + 轮询绕硬墙 | **毫秒级**，天然在硬墙内 |
+| 成本 | 每次烧 token，取消也可能计费 | **零 token** |
+| 离线 | 不可用 | 可用 |
+
+### 交付实测（2026-11-16）
+
+官方渠道**当轮重新核实**：`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**
+（published 2026-11-14T15:27:40Z）；`pypi.org/pypi/maibot-plugin-sdk/json` → **2.23.0**。
+
+| 项目 | 环境 | 结果 |
+| --- | --- | --- |
+| devkit 门禁 `gate.sh`（唯一入口） | devkit venv | `check_plugin` **PASS 57 / WARN 0 / FAIL 0**；`smoke_test` **PASS** |
+| 全量 pytest | SDK **2.23.0** 隔离环境 | **200 passed / 0 failed**（新增 `test_search.py` 18 + `test_import.py` 22） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 161 / FAIL 0** |
+| 官方宿主 `PluginLoader` 探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.0` |
+
+`host_application` = **1.3.19 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（均按实测收敛，无占位大数）。
+
+### 本版开发期抓出的问题（均已修，都有用例钉着）
+
+| 问题 | 后果 | 修法 |
+| --- | --- | --- |
+| **`SynonymTable` 查表大小写敏感** | 「FM娘」查表返回 `None`，同义词静默失效 | `get` 与 `__contains__` 都走 `normalize` |
+| **配置节名三方不一致** | 给 `import_` 加 `alias="import"` 后，SDK schema 用**字段名**作节名、`model_dump(mode="python")` **不带 alias**、宿主按 `config[section][field]` 读写 ⇒ 配置页保存被吞 | **去掉 alias**，统一 `import_`；用例走「模型 → schema → dump → 再 validate」完整往返 |
+| **切除 LLM 后残留引用** | `LLM_DRAFT_TIMEOUT_SECONDS` NameError | 精确切除 417 行并全量 grep 清零 |
+| **纯模块检查用文本匹配假红** | 模块 docstring 里写着「不 import maibot_sdk」，文本包含判定把**自己的纪律声明**当违规 | 改 **AST** 判定（import 集合 + Name/Attribute 集合） |
+| **备查阈值用例素材太短假红** | `NARRATIVE*3` = 183 字 < 200 阈值，没触发备查；冒烟 `*4` = 152 字同理 | 素材改 `*5`（305 字）/ `*6`（228 字），并**加素材长度自检断言** |
+| **段落模式用例假红** | 档案体叙事是**一整行**，段落模式按行聚合不拆行内 ⇒ 断言「切成多段」必然失败 | 改用多行素材，并**新增用例把「不拆行内句子」这个已知边界显式钉住** |
+| **单字兜底用例假红** | 素材「买了什么东西」与「今天出门买了菜」共享 2-gram「买了」⇒ 走词组级不是兜底 | 改用「买的啥」vs「今天出门买菜」，**先断言 2-gram 交集为空、单字交集非空**再验兜底 |
+| **落盘路径用例假红** | `basetemp` 落在插件目录下，`str(PLUGIN_DIR) not in text` 必然失败 | 改 `Path.is_relative_to(data_dir)` + 反向判别力断言 |
+| **CHANGELOG 守卫与历史事实冲突** | 整体删功能后，历史小节引用的用例确实不存在了；旧守卫要求「全部存在」，只能靠篡改历史或留僵尸用例变绿 | 守卫改口径：**历史用例可退役但必须逐行标注**，**最新小节仍严格校验**，并加反向探针防假绿 |
+
+### 反向验证（确认新守卫真能抓住问题，不是假绿）
+
+CHANGELOG 守卫改口径后，临时制造两种违规，**两次都立刻变红**：
+
+| 探针 | 期望 | 实测 |
+| --- | --- | --- |
+| 去掉历史行的一处退役标注 | FAILED（未标注的失效引用） | `assert not ['test_not_object_notice_is_readable']` ✅ |
+| 在**最新小节**塞一个不存在的用例（即便标了退役） | FAILED（最新小节不豁免） | 在 `latest_missing` 断言处失败 ✅ |
+
+还原后全量 **200 passed**，探针痕迹已 grep 确认清零。
+另外 `test_no_ctx_llm_anywhere` **内置**判别力探针：先喂一段真含 `ctx.llm.generate` 的代码给匹配器，
+抓不到就自判假绿——避免「白名单为空 + 匹配器失效」组合出的永久绿。
+
+### 复现与反向验证用例（新增 40 条）
+
+**`tests/test_search.py`（18 条）**
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_pure_bigram_cannot_bridge_synonyms` | ★ 反向验证：空同义词表 + 关兜底 ⇒ 必然查不到（证明同义词不可替代） |
+| `test_builtin_synonyms_cover_all_spoken_cases` | ★ 6 种口语问法 6/6 命中，且正确条目分数 > 次席 ×2 |
+| `test_synonym_table_lookup_is_case_insensitive` | 「FM娘」查表回归 |
+| `test_parse_synonym_lines_tolerates_bad_lines` | 坏行跳过、`#` 注释、`=`/`：`/`:` 都认 |
+| `test_user_synonyms_override_builtin` | 用户表覆盖内置 |
+| `test_expand_query_never_rewrites_entries` | 只扩展问句，**绝不改条目内容** |
+| `test_weight_order_key_gt_title_gt_body` | 20 > 10 > 6 |
+| `test_short_entry_boost_applies_only_to_short` | ≤120 字才 ×1.5 |
+| `test_char_fallback_only_when_phrase_score_is_zero` | 兜底仅在词组级零命中时启用（含交集为空的前置断言） |
+| `test_rank_entries_skips_disabled_blank_and_reference` | 停用/空/备查一律不参与打分 |
+| `test_reference_story_does_not_outrank_short_fact` | 长故事不得压过短事实 |
+| `test_find_by_title_includes_reference_but_not_disabled` | 按标题取：备查给全文、停用不给 |
+| `test_rank_entries_is_deterministic` | 同输入同输出 |
+| `test_module_is_pure_no_sdk_no_io` | AST：不 import SDK、无 `ctx`、无 IO |
+
+**`tests/test_import.py`（22 条）**
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_field_mode_titles_are_field_names` | 字段模式标题＝字段名 |
+| `test_field_mode_narrative_becomes_reference` | 305 字叙事自动转备查 |
+| `test_field_mode_does_not_mistake_dialogue_for_field` | ★「小镜说：…」不得被当字段 |
+| `test_field_mode_accepts_both_colon_widths` | 中英文冒号都认 |
+| `test_field_mode_respects_max_entries_and_reports_truncation` | 截断必须回报 `truncated` |
+| `test_paragraph_mode_does_not_split_within_a_line` | ★ 把「不拆行内句子」这个**已知边界**显式钉住 |
+| `test_reference_threshold_is_configurable` | 阈值可配 |
+| `test_import_document_dispatches_and_falls_back` | 非法 mode 回落 field |
+| `test_every_draft_can_be_saved_as_entry` | 每条草稿都能过既有保存路径 |
+| `test_field_mode_output_actually_improves_recall` | ★ 端到端：导入产物真能被 6 种问法查到 |
+| `test_split_is_deterministic` | ★ 跑 10 次逐字节相同 |
+| `test_no_fabrication_possible` | ★ 逐条验证正文是原文子串 |
+| `test_llm_draft_module_is_gone` | `draft_si.py` 必须不存在 |
+| `test_module_is_pure_no_sdk_no_io` | AST 纯模块判定 |
+
+**改写既有守卫**：`test_plugin_is_llm_free_everywhere`（caps 恰 4 项 + AST 扫全部函数零 `ctx.llm`）、
+`test_no_ctx_llm_anywhere`（白名单为空，**自带判别力探针**：喂一段真含 `ctx.llm.generate` 的代码，
+匹配器抓不到就判本用例假绿）、`test_no_llm_config_section_and_import_section_replaces_it`、
+`test_make_entry_accepts_keyless_and_ignores_legacy_fields`（无关键词条目能存**且真能被召回**）、
+`test_parse_entry_degrades_dirty_fields_and_drops_legacy`（真实 v1.8.3 旧文件读→存→旧字段消失）。
+
+### 升级注意
+
+- `config_version` → `1.9.0`；**组件数 23 → 21、capabilities 5 → 4 ⇒ 必须完整重启 MaiBot**（能力面只在启动时注册，热重载不生效）。
+- 旧 `[llm]` 节**整节被忽略且不删除**（`extra="ignore"`），退回旧版本仍可用。
+- 旧条目的 `group` / `order` / `scan_depth` / `secondary_keys` / `secondary_logic`：**读入忽略、下次保存丢弃**。
+  标题/正文/关键词/启用/常驻**一行不动**；缺 `searchable` 的旧条目按 `true` 读入。
+- **行为变化**：以前靠 `secondary_logic=not` 排除、靠 `scan_depth` 门控的条目，现在统一走打分 + 阈值。
+  某条长文以前能命中、现在查不到，多半是被判成**备查**（>200 字）——编辑框勾上「参与检索」即可恢复。
+- 配置里写 `[import]` **不生效**，必须写 **`[import_]`**（`import` 是 Python 关键字，宿主按模型字段名读写）。
+- 世界书数据不丢，`data_dir` 在插件目录之外，整目录替换安全。
+
 ---
 
 ## v1.8.3（2026-11-15）
@@ -80,19 +259,19 @@ FAILED test_api_truncated_reasoning_falls_back_to_exhausted_retry
 
 | 用例 | 验证点 |
 | --- | --- |
-| `test_reasoning_fallback_rejects_truncated_outer_keys_array` | ★ 真机复现：外层截断时不得退取内层 keys 4 词 |
-| `test_reasoning_fallback_rejects_truncated_outer_paragraphs_array` | ★ 同源变体：内层 `[2]` 段号数组同样不得取用 |
-| `test_reasoning_fallback_rejects_example_keys_array` | ★ 思考里只有举例关键词数组 → 不得当答案 |
-| `test_reasoning_fallback_still_takes_object_array_after_fragments` | 反向：碎片在前、真答案在后 → 仍取到对象数组 |
-| `test_has_entry_object_judgement` | 判据边界：含对象为真、纯标量/空/非数组为假、混排为真 |
-| `test_retry_prompts_demand_object_elements` | 两条链路补跑提示词都写死「元素必须是对象」 |
-| `test_api_string_array_response_retries_then_recovers` | ★ 字符串数组 → 补跑拿到对象数组（attempts=2、预算叠加、提示词带约束） |
-| `test_api_string_array_twice_fails_with_actionable_error` | ★ 两次形态错 → 明确失败含「4 个非对象元素」，只调 2 次 |
-| `test_summary_api_string_array_response_retries` | 摘要链路同样修复（共享 `_draft_generate`） |
-| `test_api_empty_array_still_means_nothing_to_split` | 反向：`[]` 不补跑、沿用既有零草稿提示（语义不得改） |
-| `test_api_mixed_array_keeps_valid_objects` | 反向：对象 + 脏字符串混排 → 保留合法条目、只丢脏的、不补跑 |
-| `test_api_truncated_reasoning_falls_back_to_exhausted_retry` | ★ 端到端：外层截断 + 烧满预算 → 不取碎片，改走加量补跑并成功 |
-| `test_not_object_notice_is_readable` | notice 不再是内部术语「不是对象」 |
+| `test_reasoning_fallback_rejects_truncated_outer_keys_array` | ★ 真机复现：外层截断时不得退取内层 keys 4 词 〔用例已随该功能删除〕 |
+| `test_reasoning_fallback_rejects_truncated_outer_paragraphs_array` | ★ 同源变体：内层 `[2]` 段号数组同样不得取用 〔用例已随该功能删除〕 |
+| `test_reasoning_fallback_rejects_example_keys_array` | ★ 思考里只有举例关键词数组 → 不得当答案 〔用例已随该功能删除〕 |
+| `test_reasoning_fallback_still_takes_object_array_after_fragments` | 反向：碎片在前、真答案在后 → 仍取到对象数组 〔用例已随该功能删除〕 |
+| `test_has_entry_object_judgement` | 判据边界：含对象为真、纯标量/空/非数组为假、混排为真 〔用例已随该功能删除〕 |
+| `test_retry_prompts_demand_object_elements` | 两条链路补跑提示词都写死「元素必须是对象」 〔用例已随该功能删除〕 |
+| `test_api_string_array_response_retries_then_recovers` | ★ 字符串数组 → 补跑拿到对象数组（attempts=2、预算叠加、提示词带约束） 〔用例已随该功能删除〕 |
+| `test_api_string_array_twice_fails_with_actionable_error` | ★ 两次形态错 → 明确失败含「4 个非对象元素」，只调 2 次 〔用例已随该功能删除〕 |
+| `test_summary_api_string_array_response_retries` | 摘要链路同样修复（共享 `_draft_generate`） 〔用例已随该功能删除〕 |
+| `test_api_empty_array_still_means_nothing_to_split` | 反向：`[]` 不补跑、沿用既有零草稿提示（语义不得改） 〔用例已随该功能删除〕 |
+| `test_api_mixed_array_keeps_valid_objects` | 反向：对象 + 脏字符串混排 → 保留合法条目、只丢脏的、不补跑 〔用例已随该功能删除〕 |
+| `test_api_truncated_reasoning_falls_back_to_exhausted_retry` | ★ 端到端：外层截断 + 烧满预算 → 不取碎片，改走加量补跑并成功 〔用例已随该功能删除〕 |
+| `test_not_object_notice_is_readable` | notice 不再是内部术语「不是对象」 〔用例已随该功能删除〕 |
 
 ### 升级注意
 
@@ -145,11 +324,11 @@ v1.8.1 部署后真机仍报：「模型没有输出正文……（本次输出 
 
 | 用例 | 验证点 |
 | --- | --- |
-| `test_api_budget_exhausted_retries_with_thinking_budget` | ★ 真机场景复现：摘要首跑 680 烧满 → 补跑 680+4096=4776 成功 |
-| `test_api_exhausted_twice_fails_with_retry_note` | 两次都烧满 → 失败且文案含「已追加预算重试仍耗尽」；最多补跑 1 次纪律不变 |
-| `test_api_exhausted_draft_mode_also_retries` | 拆解链路同样生效（共享 `_draft_generate`） |
-| `test_api_exhausted_retry_reasoning_fallback_still_works` | 补跑后答案写进思考末尾 → reasoning 兜底接力 |
-| 既有用例语义更新 | `test_api_both_empty_fails_fast_without_retry` / `test_summary_api_both_empty_fails_fast` 改用 completion=50（真双空）；`test_thinking_budget_adapts_to_current_budget` 覆盖自适应加量 |
+| `test_api_budget_exhausted_retries_with_thinking_budget` | ★ 真机场景复现：摘要首跑 680 烧满 → 补跑 680+4096=4776 成功 〔用例已随该功能删除〕 |
+| `test_api_exhausted_twice_fails_with_retry_note` | 两次都烧满 → 失败且文案含「已追加预算重试仍耗尽」；最多补跑 1 次纪律不变 〔用例已随该功能删除〕 |
+| `test_api_exhausted_draft_mode_also_retries` | 拆解链路同样生效（共享 `_draft_generate`） 〔用例已随该功能删除〕 |
+| `test_api_exhausted_retry_reasoning_fallback_still_works` | 补跑后答案写进思考末尾 → reasoning 兜底接力 〔用例已随该功能删除〕 |
+| 既有用例语义更新 | `test_api_both_empty_fails_fast_without_retry` / `test_summary_api_both_empty_fails_fast` 改用 completion=50（真双空）；`test_thinking_budget_adapts_to_current_budget` 覆盖自适应加量 〔用例已随该功能删除〕 |
 
 ### 升级注意
 
@@ -197,20 +376,20 @@ v1.8.1 部署后真机仍报：「模型没有输出正文……（本次输出 
 
 | 问题 | 后果 | 修法与证据 |
 | --- | --- | --- |
-| **reasoning 兜底被嵌套数组截胡** | 逐字符扫描 `[` 时，条目内部 `"keys": ["夜班", "工作"]` 的起始位置比外层数组更靠后，被误当成「最后一个数组」⇒ 兜底抽出 keys 数组、草稿全丢 | `raw_decode` 解析成功后**跳过整个数组跨度**再找下一个 `[`，嵌套数组永远不是候选。`test_reasoning_fallback_extracts_trailing_array` 等 3 条纯模块用例在修复前失败、修复后通过 |
+| **reasoning 兜底被嵌套数组截胡** | 逐字符扫描 `[` 时，条目内部 `"keys": ["夜班", "工作"]` 的起始位置比外层数组更靠后，被误当成「最后一个数组」⇒ 兜底抽出 keys 数组、草稿全丢 | `raw_decode` 解析成功后**跳过整个数组跨度**再找下一个 `[`，嵌套数组永远不是候选。`test_reasoning_fallback_extracts_trailing_array` 等 3 条纯模块用例在修复前失败、修复后通过 〔用例已随该功能删除〕 |
 
 ### 复现与反向验证（新增 14 条用例）
 
 | 用例 | 验证点 |
 | --- | --- |
-| `test_api_reasoning_only_payload_recovers_drafts` | ★ 真机场景复现：response 空 + reasoning 含最终数组 → 修复后成功、只调 1 次 |
-| `test_reasoning_fallback_takes_last_array_not_example` | 思考举例数组不混入（取最后一个） |
-| `test_reasoning_fallback_handles_multiple_arrays_with_prose` | 多数组夹散文：raw_decode 逐个试解析，首末截取必坏的场景 |
-| `test_api_response_takes_priority_over_reasoning` | response 有正文时绝不用 reasoning |
-| `test_api_reasoning_fabrication_still_rejected` | reasoning 里编造的内容同样被防扩写校验丢弃 |
-| `test_api_both_empty_fails_fast_without_retry` | 双空只调 1 次，文案含换模型建议 + token 诊断 |
-| `test_api_retry_adds_thinking_budget` | 首跑预算不变、补跑 +4096 |
-| `test_summary_api_reasoning_only_recovers` / `..._both_empty_fails_fast` | 摘要链路同样生效（共享 `_draft_generate`） |
+| `test_api_reasoning_only_payload_recovers_drafts` | ★ 真机场景复现：response 空 + reasoning 含最终数组 → 修复后成功、只调 1 次 〔用例已随该功能删除〕 |
+| `test_reasoning_fallback_takes_last_array_not_example` | 思考举例数组不混入（取最后一个） 〔用例已随该功能删除〕 |
+| `test_reasoning_fallback_handles_multiple_arrays_with_prose` | 多数组夹散文：raw_decode 逐个试解析，首末截取必坏的场景 〔用例已随该功能删除〕 |
+| `test_api_response_takes_priority_over_reasoning` | response 有正文时绝不用 reasoning 〔用例已随该功能删除〕 |
+| `test_api_reasoning_fabrication_still_rejected` | reasoning 里编造的内容同样被防扩写校验丢弃 〔用例已随该功能删除〕 |
+| `test_api_both_empty_fails_fast_without_retry` | 双空只调 1 次，文案含换模型建议 + token 诊断 〔用例已随该功能删除〕 |
+| `test_api_retry_adds_thinking_budget` | 首跑预算不变、补跑 +4096 〔用例已随该功能删除〕 |
+| `test_summary_api_reasoning_only_recovers` / `..._both_empty_fails_fast` | 摘要链路同样生效（共享 `_draft_generate`） 〔用例已随该功能删除〕 |
 
 ### 升级注意
 
@@ -250,8 +429,8 @@ v1.8.1 部署后真机仍报：「模型没有输出正文……（本次输出 
 
 | 问题 | 后果 | 修法与证据 |
 | --- | --- | --- |
-| **按空行切段对真实文档失效** | 鸣澜.txt 35 行无空行 ⇒ 整篇被当 1 段，摘要上限退化为 1、溯源失去粒度 | `split_paragraphs` 改按**非空行**切段（空行只作分隔丢弃）。`test_split_paragraphs_uses_nonempty_lines` 钉死 |
-| **最长公共子串 DP 误杀合法摘要** | 「要迟到了」→「迟到了」LCS=3 被丢；事实词被改写拆散时 LCS 天然偏低 | 弃用 LCS，改**共享 2-gram 计数 ≥3**（O(n) 且对拆散鲁棒）。`test_validate_summaries_accepts_rewritten_fact` 内含反向对照（同一条走拆解校验必被丢） |
+| **按空行切段对真实文档失效** | 鸣澜.txt 35 行无空行 ⇒ 整篇被当 1 段，摘要上限退化为 1、溯源失去粒度 | `split_paragraphs` 改按**非空行**切段（空行只作分隔丢弃）。`test_split_paragraphs_uses_nonempty_lines` 钉死 〔用例已随该功能删除〕 |
+| **最长公共子串 DP 误杀合法摘要** | 「要迟到了」→「迟到了」LCS=3 被丢；事实词被改写拆散时 LCS 天然偏低 | 弃用 LCS，改**共享 2-gram 计数 ≥3**（O(n) 且对拆散鲁棒）。`test_validate_summaries_accepts_rewritten_fact` 内含反向对照（同一条走拆解校验必被丢） 〔用例已随该功能删除〕 |
 | **2-gram 锚点的边界**（用例设计教训） | 「一米六八」→「168 厘米」数字形态全换后共享 2-gram 只剩 2，被**正确**拦截 | 这不是缺陷而是防线生效：完全换数字形态的改写属「锚点不足」，由人工过审兜底。用例改用保留事实词的合法改写，并把教训写进用例注释 |
 
 ### 升级注意
@@ -346,7 +525,7 @@ capabilities 多一项 `llm.generate` ⇒ **必须完整重启**，热重载不�
 
 | 缺陷 | 后果 | 修法 |
 | --- | --- | --- |
-| 用 `identity_si.neutralize` 做围栏防护 | 它只打散连续 2+ 尖括号，`</document>` **原样放行** ⇒ 粘的文档可伪造闭合标签跳出数据区 | 新建 `neutralize_document` 替换**所有**尖括号；**反向验证**过：改回旧语义 `test_prompt_neutralizes_forged_closing_tag` 确实失败（`</document>` 出现 2 次） |
+| 用 `identity_si.neutralize` 做围栏防护 | 它只打散连续 2+ 尖括号，`</document>` **原样放行** ⇒ 粘的文档可伪造闭合标签跳出数据区 | 新建 `neutralize_document` 替换**所有**尖括号；**反向验证**过：改回旧语义 `test_prompt_neutralizes_forged_closing_tag` 确实失败（`</document>` 出现 2 次） 〔用例已随该功能删除〕 |
 | 先截断摘录再做子串比对 | 模型给长摘录会被**误判成扩写**整条丢弃 | 用未截断 `raw_excerpt` 校验，通过后才截断展示 |
 | `DraftParseError` 被通用 `except Exception` 吞掉 | 它是 `ValueError` 子类 ⇒ 丢 `reason`，前端无法区分「格式坏」与「模型挂」 | 专用 except **排到通用分支之前** |
 | 8.5s 预算耗尽后 `break` | 误报「模型没有返回可用内容」，用户去查模型配置而不是删减文档 | 改抛 `asyncio.TimeoutError`，走超时文案 |

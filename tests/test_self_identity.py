@@ -49,6 +49,8 @@ gallery_si = MODULE.gallery_si
 identity_si = MODULE.identity_si
 imageio_si = MODULE.imageio_si
 lorebook_si = MODULE.lorebook_si
+search_si = MODULE.search_si
+import_si = MODULE.import_si
 
 #: 标准 1×1 PNG
 PNG_BYTES = base64.b64decode(
@@ -653,21 +655,24 @@ def test_decorator_pairing_static():
     tools = [p for p in pairs if p[0] == "Tool"]
     commands = [p for p in pairs if p[0] == "Command"]
     apis = [p for p in pairs if p[0] == "API"]
-    # v1.5.0：删 compare_with_self_image 迁移壳（v1.4.0 计划移除）+ 删 persona_card；
-    # 新增 lorebook_entries 命令与 10 个 WebUI API。
+    # v1.9.0：删 3 个 LLM API（lorebook_draft / lorebook_summarize / lorebook_draft_status），
+    # 加 1 个纯规则导入 API（lorebook_import）⇒ API 14 → 12，组件总数 23 → 21。
+    # ⚠ 组件数变更必须完整重启 MaiBot（热重载不会重注册）。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 14
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 12
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
     }
     assert {p[1] for p in commands} == {"persona_status", "persona_refresh", "persona_gallery", "lorebook_entries"}
     assert {p[1] for p in apis} == {
-        "lorebook_list", "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-        "lorebook_draft", "lorebook_draft_status", "lorebook_summarize", "lorebook_batch_toggle",
+        "lorebook_list", "lorebook_import", "lorebook_save", "lorebook_delete", "lorebook_toggle",
+        "lorebook_preview", "lorebook_batch_toggle",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
+    # 反向验证：LLM 三件套不得复活（删了就得删干净，不能留半截）
+    assert not {p[1] for p in apis} & {"lorebook_draft", "lorebook_draft_status", "lorebook_summarize"}
     for _deco, comp_name, fn_name in pairs:
         # API 的函数名约定是 api_<name>，Tool/Command 是 <name> / cmd_<name>
         assert (
@@ -699,12 +704,11 @@ def test_component_registry_counts():
     assert names == {"search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
                      "verify_self_claim",
                      "persona_status", "persona_refresh", "persona_gallery", "lorebook_entries",
-                     "lorebook_list",
+                     "lorebook_list", "lorebook_import",
                      "lorebook_save", "lorebook_delete", "lorebook_toggle", "lorebook_preview",
-                     "lorebook_draft", "lorebook_draft_status",
-                     "lorebook_summarize", "lorebook_batch_toggle",
+                     "lorebook_batch_toggle",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 23  # 5 Tool + 4 Command + 14 API（v1.8.0 增 lorebook_summarize / lorebook_batch_toggle）
+    assert len(components) == 21  # 5 Tool + 4 Command + 12 API（v1.9.0：-3 LLM API，+1 规则导入 API）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 世界书页因此被路由到命令函数。唯一性另见
@@ -720,6 +724,13 @@ def test_component_registry_counts():
     assert not hasattr(MODULE.SelfIdentityPlugin, "cmd_persona_card")
     assert not hasattr(MODULE.SelfIdentityPlugin, "compare_with_self_image")
     assert not hasattr(MODULE.identity_si, "build_identity_card")
+    # v1.9.0：LLM 辅助整条链路（模块 + API + 后台任务簿）都不该留残件
+    for dead in ("api_lorebook_draft", "api_lorebook_draft_status", "api_lorebook_summarize",
+                 "_draft_worker", "_draft_generate", "_submit_llm_job", "_cancel_draft_jobs"):
+        assert not hasattr(MODULE.SelfIdentityPlugin, dead), f"LLM 残件未删：{dead}"
+    assert not hasattr(MODULE, "draft_si"), "draft_si 模块应已删除"
+    assert not (PLUGIN_DIR / "draft_si.py").exists(), "draft_si.py 文件应已删除"
+    assert (PLUGIN_DIR / "search_si.py").exists() and (PLUGIN_DIR / "import_si.py").exists()
 
 
 # ══════════════════════════════════════════════════════════════ v1.5.0：profile 常驻条目
@@ -739,7 +750,10 @@ def test_profile_entry_is_constant_and_complete():
     entry = lorebook_si.build_profile_entry(profile)
     assert entry is not None
     assert entry.constant is True and entry.id == lorebook_si.PROFILE_ENTRY_ID
-    assert entry.order == 0 and entry.group == lorebook_si.PROFILE_GROUP
+    # v1.9.0：order/group 已删；priority 由 constant 自动推导（常驻自动最高）
+    assert entry.priority == lorebook_si.PRIORITY_CONSTANT
+    assert entry.searchable is True, "身份档案是命中层，必须可检索"
+    assert not hasattr(entry, "order") and not hasattr(entry, "group")
     assert "我是小镜" in entry.content
     assert "外貌：浅蓝长发" in entry.content
     assert "背景：在海边长大" in entry.content
@@ -987,12 +1001,22 @@ def test_status_command_reports_unlinked(tmp_path: Path):
 
 
 def test_status_reports_lorebook_path_outside_plugin_dir(tmp_path: Path):
-    """条目文件必须落 data_dir（插件目录之外）——整目录替换真机时不丢数据。"""
+    """条目文件必须落 data_dir（插件目录之外）——整目录替换真机时不丢数据。
+
+    ⚠ 断言口径：用 ``Path.is_relative_to`` 判**路径从属关系**，不要用
+    「字符串里不含插件目录」——pytest 的 tmp_path 本身就在插件目录下
+    （``<插件目录>/.pytest_tmp/...``），字符串包含判定会假红。
+    真正要钉的是「路径落在 ctx.paths.data_dir 里」，那才是宿主给的数据目录。
+    """
     plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
     text = asyncio.run(_status_text(plugin))
     assert "条目文件：" in text
-    assert str(tmp_path / "data") in text, f"条目文件没落在 data_dir：{text}"
-    assert str(PLUGIN_DIR) not in text.split("条目文件：")[-1]
+    reported = text.split("条目文件：")[-1].splitlines()[0].strip()
+    data_dir = Path(plugin._ctx.paths.data_dir)
+    assert Path(reported).is_relative_to(data_dir), f"条目文件没落在 data_dir：{reported}"
+    assert Path(reported).name == lorebook_si.LOREBOOK_FILENAME, reported
+    # 反向验证：判别力检查——插件目录下的路径必须被判为不合规
+    assert not (PLUGIN_DIR / lorebook_si.LOREBOOK_FILENAME).is_relative_to(data_dir)
 
 
 async def _status_text(plugin: Any) -> str:
@@ -1108,16 +1132,18 @@ def test_plugin_gallery_tag_flow(tmp_path: Path):
         asyncio.run(plugin.on_unload())
 
 
-def test_llm_capability_is_management_only():
-    """v1.6.0：LLM 只服务管理 WebUI，回复链路（Tool/Command）零 LLM。
+def test_plugin_is_llm_free_everywhere():
+    """★ v1.9.0 纪律收紧：从「LLM 只服务管理页」升级为**全链路零 LLM**。
 
-    取代 v1.4.0 的 ``test_plugin_has_no_llm_or_message_capability``——
-    那条断言禁止一切 llm.*，与「WebUI 新建条目用 LLM 辅助」直接冲突。
-    这里**显式改写纪律**而不是偷偷加能力：
-    - manifest 允许且只允许 ``llm.generate`` 这一项 LLM 能力；
-    - ``message.*`` 仍然全面禁止；
-    - Tool / Command 函数体内不得出现 ``ctx.llm``（AST 判定，非文本匹配）；
-    - VLM 模块 compare_si.py 不得复活。
+    版本演进史（写在这里，免得后人以为是回退）：
+    - v1.4.0：禁一切 llm.*（那时插件确实不用模型）；
+    - v1.6.0~v1.8.3：放宽为「只允许 llm.generate，且只能出现在管理 API」，
+      服务 WebUI 的 LLM 拆解 / 摘要；
+    - v1.9.0：用户要求「像记忆库一样按需检索自己的设定」⇒ 删掉 LLM 辅助，
+      检索改本地同义词 + 分层加权（search_si），导入改纯规则切分（import_si）。
+
+    因此本条断言比 v1.4.0 更严：不只查 manifest，还 AST 扫**全部函数**
+    （不再豁免管理 API），任何 ``ctx.llm`` / ``self.ctx.llm`` 都算违规。
     """
     import ast
     import json
@@ -1125,69 +1151,64 @@ def test_llm_capability_is_management_only():
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest["capabilities"])
     assert not [c for c in caps if c.startswith("message.")], f"仍声明消息能力：{caps}"
-    llm_caps = {c for c in caps if c.startswith("llm.")}
-    assert llm_caps == {"llm.generate"}, f"LLM 能力面只应有 generate：{llm_caps}"
+    assert not [c for c in caps if c.startswith("llm.")], f"仍声明 LLM 能力：{caps}"
+    assert caps == {"config.get", "send.text", "webui.claim_upload", "personality.get_current"}, caps
 
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
     assert "self.ctx.message." not in source, "源码仍在调用 message 能力"
     assert not (PLUGIN_DIR / "compare_si.py").exists(), "VLM 模块应已删除"
+    assert not (PLUGIN_DIR / "draft_si.py").exists(), "LLM 拆解模块应已删除"
 
-    tree = ast.parse(source)
-    reply_components: List[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        kinds = {
-            deco.func.id
-            for deco in node.decorator_list
-            if isinstance(deco, ast.Call) and isinstance(deco.func, ast.Name)
-        }
-        if not (kinds & {"Tool", "Command"}):
-            continue
-        for inner in ast.walk(node):
+    # AST 判定（不能文本匹配：本文件与 docstring 都会提到 ctx.llm 这个词）
+    offenders: List[str] = []
+    for path in sorted(PLUGIN_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
             if (
-                isinstance(inner, ast.Attribute)
-                and isinstance(inner.value, ast.Attribute)
-                and inner.value.attr == "llm"
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "llm"
             ):
-                reply_components.append(f"{node.name}:{inner.lineno}")
-    assert not reply_components, f"回复链路组件调用了 LLM：{reply_components}"
+                offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, f"源码仍在调用 ctx.llm：{offenders}"
 
 
-def test_llm_assist_defaults_off():
-    """v1.6.0：默认关闭——老用户升级后行为与 v1.5.0 完全一致。"""
-    plugin = MODULE.create_plugin()
-    assert plugin.config.llm.enabled is False, "LLM 辅助必须默认关闭"
-    assert plugin.config.llm.max_input_chars == MODULE.draft_si.MAX_DOCUMENT_CHARS == 4000
-    assert plugin.config.llm.max_entries == MODULE.draft_si.MAX_DRAFT_ENTRIES == 12
-    assert plugin.config.llm.task_name == "utils"
-    assert plugin.config.llm.model_name == ""
-    # v1.7.0：改为后台任务 + 轮询取件，预算**远大于**宿主 10s 硬墙才有意义
-    # （提交与取件都是毫秒级请求，模型在后台慢慢跑）
-    assert plugin.config.llm.timeout_seconds == MODULE.LLM_DRAFT_TIMEOUT_SECONDS == 90
-    assert MODULE.LLM_DRAFT_TIMEOUT_SECONDS > 10, "后台预算必须大于宿主单次请求硬超时"
-    assert MODULE.LLM_DRAFT_JOB_SLOTS >= 1 and MODULE.LLM_DRAFT_JOB_TTL_SECONDS > 0
+def test_no_llm_config_section_and_import_section_replaces_it():
+    """配置面：[llm] 节整节删除，[import_] 节顶上（纯规则切分的上限）。
 
-
-def test_short_document_output_budget_is_small():
-    """★ v1.7.0 根因：用户「161 字都超时」——瓶颈在输出端，不在输入端。
-
-    旧实现固定「最多 12 条 + max_tokens=2000 + 每条 400 字摘录」，
-    161 字文档也要求模型铺满输出 ⇒ 慢模型必超时。
+    ★ 节名坑（本轮实测）：SDK ``generate_plugin_config_schema`` 用**模型字段名**
+    作 schema 节名，而 ``model_dump(mode="python")`` **不带 alias**；宿主
+    ``webui/routers/plugin/config_routes.py`` 按 ``config[section][field]`` 读写。
+    所以给 ``import_`` 加 ``alias="import"`` 会让 schema / TOML / 模型三方错位
+    ⇒ 统一用 ``import_``（``import`` 是 Python 关键字，不能直接做字段名）。
     """
-    draft_si = MODULE.draft_si
-    doc161 = "设" * 161
-    limit = draft_si.suggest_entry_limit(doc161)
-    assert limit <= 3, f"161 字文档建议 {limit} 条，应 ≤3"
-    assert draft_si.suggest_max_tokens(limit) <= 500
-    # 长文档仍能拿到完整额度，但不再超过 1200
-    assert draft_si.suggest_entry_limit("设" * 1500) == 12
-    assert draft_si.suggest_max_tokens(12) == draft_si.DEFAULT_MAX_TOKENS == 1200
-    # 摘录上限下调（防扩写用未截断摘录校验，强度不受影响）
-    assert draft_si.MAX_EXCERPT_CHARS == 160
-    # 配置上限仍然是硬约束
-    assert draft_si.suggest_entry_limit(doc161, 2) <= 2
-    assert draft_si.suggest_entry_limit("", 12) == 1
+    plugin = MODULE.create_plugin()
+    assert not hasattr(plugin.config, "llm"), "[llm] 配置节应已删除"
+    section = plugin.config.import_
+    assert section.max_input_chars == MODULE.MAX_IMPORT_CHARS
+    assert section.max_entries == MODULE.MAX_IMPORT_ENTRIES
+    assert section.reference_chars == MODULE.import_si.REFERENCE_MIN_CHARS
+
+    # 三方一致性往返：模型 → schema 节名 → dump → 再 validate
+    schema = plugin.get_webui_config_schema(plugin_id=MODULE.PLUGIN_ID)
+    assert "import_" in schema["sections"], sorted(schema["sections"])
+    assert "llm" not in schema["sections"]
+    dumped = plugin.config.model_dump(mode="python")
+    assert "import_" in dumped and "llm" not in dumped
+    assert set(dumped["import_"]) == set(schema["sections"]["import_"]["fields"])
+    rebuilt = MODULE.SelfIdentityConfig.model_validate(dumped)
+    assert rebuilt.import_.max_input_chars == section.max_input_chars
+
+
+def test_search_section_defaults_match_measured_recipe():
+    """检索配置默认值＝实测有效配方的那几个旋钮（6/6 命中靠它们）。"""
+    plugin = MODULE.create_plugin()
+    search = plugin.config.search
+    assert search.match_threshold == 15.0, "实测正确条目 45~54、次席 6~12，15 是安全分界"
+    assert search.fuzzy_fallback is True, "单字兜底默认开（「多高」的「高」要靠它）"
+    assert tuple(search.synonyms or ()) == (), "用户同义词默认空，内置表已够覆盖常见问法"
+    # 内置表必须真的能覆盖「多高 → 身高」这类同义异形
+    assert MODULE.search_si.BUILTIN_SYNONYMS.get("多高"), "内置表缺「多高」桥接"
 
 
 # ══════════════════════════════════════════════════════════════ v1.5.0：世界书纯模块
@@ -1215,14 +1236,40 @@ def test_estimate_tokens_cjk_vs_ascii():
     assert lorebook_si.estimate_tokens("浅蓝abcd") == 3
 
 
-def test_make_entry_requires_keys_unless_constant():
-    """严格写入：无主关键词的非常驻条目永远命不中，必须拒绝而不是静默收下。"""
-    with pytest.raises(lorebook_si.EntryValidationError) as exc:
-        lorebook_si.make_entry({"title": "无关键词", "content": "正文"})
-    assert "主关键词" in str(exc.value)
-    # 常驻条目可以没有关键词
-    ok = lorebook_si.make_entry({"title": "常驻", "content": "正文", "constant": True})
-    assert ok.constant is True
+def test_make_entry_accepts_keyless_and_ignores_legacy_fields():
+    """★ v1.9.0 语义变更：**不再强制「非常驻必须有主关键词」**。
+
+    旧纪律（v1.5.0~v1.8.3）：无关键词的非常驻条目「永远命不中」⇒ 拒绝写入。
+    该前提在 v1.9.0 已不成立——检索改成同义词 + 标题/正文三层加权，
+    只填标题「身高」+ 正文「168cm」的条目照样能被「你多高」召回。
+    继续拒绝反而会让「粘贴一段设定就存」这个核心用法失败。
+
+    这里同时做反向验证：旧字段传进来必须被**忽略而不是报错**
+    （旧前端 / 旧数据过渡期不能因为多传字段就保存失败）。
+    """
+    # 无关键词也能存，且真能被召回（不是「存下来但查不到」的假通过）
+    keyless = lorebook_si.make_entry({"title": "身高", "content": "168cm"})
+    assert keyless.keys == ()
+    hits = lorebook_si.match_entries([keyless], "澜姐，你多高？", threshold=15.0)
+    assert [h.entry.id for h in hits] == [keyless.id], "无关键词条目应能被同义词召回"
+
+    # 旧字段一律忽略，不抛错
+    legacy = lorebook_si.make_entry({
+        "title": "演出经历", "content": "在港镇祭典唱过歌", "keys": ["演出"],
+        "group": "档案", "order": 7, "scan_depth": 3,
+        "secondary_keys": ["港镇"], "secondary_logic": "xor", "priority": 999,
+    })
+    for dead in ("group", "order", "scan_depth", "secondary_keys", "secondary_logic"):
+        assert not hasattr(legacy, dead), f"已删字段仍在条目上：{dead}"
+    # priority 不再听用户输入：非常驻恒 100，常驻恒 1000
+    assert legacy.priority == lorebook_si.PRIORITY_NORMAL
+    assert lorebook_si.make_entry({"title": "常驻", "content": "正文", "constant": True,
+                                   "priority": 1}).priority == lorebook_si.PRIORITY_CONSTANT
+    # searchable 缺省 True（旧数据没这字段 = 参与检索，行为不变）
+    assert legacy.searchable is True
+    assert lorebook_si.make_entry({"title": "长故事", "content": "很久以前…",
+                                   "searchable": False}).searchable is False
+
     # 全空拒绝
     with pytest.raises(lorebook_si.EntryValidationError):
         lorebook_si.make_entry({})
@@ -1230,95 +1277,126 @@ def test_make_entry_requires_keys_unless_constant():
     with pytest.raises(lorebook_si.EntryValidationError):
         lorebook_si.make_entry({"title": "超长", "keys": ["k"],
                                 "content": "x" * (lorebook_si.MAX_ENTRY_CONTENT_CHARS + 1)})
-    # 非法逻辑拒绝
-    with pytest.raises(lorebook_si.EntryValidationError):
-        lorebook_si.make_entry({"title": "t", "keys": ["k"], "secondary_logic": "xor"})
     # id 非法拒绝（杜绝路径拼接）
     for bad_id in ("../../etc/passwd", "a/b", "..", "a" * 65, "a b"):
         with pytest.raises(lorebook_si.EntryValidationError):
             lorebook_si.make_entry({"title": "t", "keys": ["k"], "id": bad_id})
 
 
-def test_parse_entry_degrades_dirty_fields():
-    """宽松读盘：脏字段降级 + WARNING，不让整本世界书失效。"""
+def test_parse_entry_degrades_dirty_fields_and_drops_legacy(tmp_path: Path):
+    """宽松读盘：脏 id 降级 + WARNING；旧字段静默丢弃，旧世界书照常加载。"""
     logs: List[str] = []
     entry = lorebook_si.parse_entry(
         {"id": "bad/../id", "title": "脏条目", "keys": ["k"], "content": "正文",
-         "priority": "not-int", "order": None, "secondary_logic": "xor", "scan_depth": -5},
+         "priority": "not-int", "order": None, "secondary_logic": "xor", "scan_depth": -5,
+         "group": "旧分组"},
         log=_log_collector(logs),
     )
     assert entry is not None
-    assert entry.priority == 100 and entry.order == 100  # 脏 int → 默认
-    assert entry.secondary_logic == "and"  # 非法逻辑 → and
-    assert entry.scan_depth == 0  # 负数夹到 0
+    assert entry.priority == lorebook_si.PRIORITY_NORMAL  # 用户给的脏 priority 被忽略
     assert lorebook_si._ID_RE.match(entry.id), f"脏 id 未被重新分配：{entry.id}"
     assert any("降级" in line for line in logs), logs
+    assert not hasattr(entry, "group") and not hasattr(entry, "scan_depth")
     # 非对象 / 全空 → 跳过
     assert lorebook_si.parse_entry("not-a-dict") is None
     assert lorebook_si.parse_entry({"title": "", "content": "", "keys": []}) is None
 
+    # ★ 真实旧文件回归：v1.8.3 写盘的条目（带 group/order/secondary_*）
+    #   必须能读、能存、且存回去之后旧字段自然消失（不留半截 schema）
+    path = tmp_path / lorebook_si.LOREBOOK_FILENAME
+    path.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "id": "old1", "title": "生日", "content": "8 月 13 日", "keys": ["生日"],
+            "group": "档案", "order": 3, "scan_depth": 2,
+            "secondary_keys": ["星座"], "secondary_logic": "and",
+            "priority": 500, "constant": False, "enabled": True,
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    book = lorebook_si.load_lorebook(path)
+    assert book is not None and len(book.entries) == 1
+    assert book.entries[0].title == "生日" and book.entries[0].searchable is True
+    lorebook_si.save_lorebook(path, book)
+    saved = json.loads(path.read_text(encoding="utf-8"))["entries"][0]
+    assert not ({"group", "order", "scan_depth", "secondary_keys", "secondary_logic"} & set(saved))
+    assert saved["searchable"] is True and saved["priority"] == lorebook_si.PRIORITY_NORMAL
 
-def test_secondary_logic_and_or_not():
-    """三种次要关键词逻辑（SillyTavern 语义），逐个正反例。"""
-    base = {"title": "演出经历", "keys": ["演出"], "content": "在港镇祭典唱过歌"}
-    and_entry = lorebook_si.make_entry({**base, "secondary_keys": ["港镇", "祭典"], "secondary_logic": "and"})
-    assert [h.entry.id for h in lorebook_si.match_entries([and_entry], "演出 港镇 祭典")]
-    assert lorebook_si.match_entries([and_entry], "演出 港镇") == []  # 缺一个即不命中
 
-    or_entry = lorebook_si.make_entry({**base, "secondary_keys": ["港镇", "祭典"], "secondary_logic": "or"})
-    assert lorebook_si.match_entries([or_entry], "演出 祭典")
-    assert lorebook_si.match_entries([or_entry], "演出 别的地方") == []
+def test_match_entries_constant_first_and_window_limits_hits():
+    """★ window 语义变更：旧版是 scan_depth 扫描深度，现在是「结果条数上限」。
 
-    not_entry = lorebook_si.make_entry({**base, "secondary_keys": ["剧透"], "secondary_logic": "not"})
-    assert lorebook_si.match_entries([not_entry], "演出 感想")
-    assert lorebook_si.match_entries([not_entry], "演出 剧透") == []  # 命中排除词即排除
-
-    # 没有次要关键词 → 恒通过
-    plain = lorebook_si.make_entry(base)
-    assert lorebook_si.match_entries([plain], "演出")
-
-
-def test_match_entries_constant_first_and_scan_depth():
-    constant = _entry(id="c1", title="我是谁", constant=True, keys=[], order=0)
-    near = _entry(id="n1", title="近处", keys=["话题"], order=10, scan_depth=2)
-    far = _entry(id="f1", title="远处", keys=["话题"], order=20, scan_depth=0)
+    旧语义（窗口 > scan_depth 就排除该条目）在按需检索里没有意义：
+    bot 一次只问一件事，不存在「扫描最近 N 条消息」这回事。
+    """
+    constant = _entry(id="c1", title="我是谁", constant=True, keys=[])
+    a = _entry(id="a1", title="话题甲", keys=["话题"], content="甲")
+    b = _entry(id="b1", title="话题乙", keys=["话题"], content="乙乙")
     disabled = _entry(id="d1", title="停用", keys=["话题"], enabled=False)
 
     # 常驻总在最前，即使 query 完全无关；停用条目永不参与
-    hits = lorebook_si.match_entries([far, near, constant, disabled], "完全无关")
+    hits = lorebook_si.match_entries([a, b, constant, disabled], "完全无关")
     assert [h.entry.id for h in hits] == ["c1"]
 
-    # 窗口 1 ≤ near.scan_depth 2 → 三条都在，常驻排最前
-    hits = lorebook_si.match_entries([far, near, constant], "话题", window=1)
-    assert [h.entry.id for h in hits] == ["c1", "n1", "f1"]
-    # 窗口 5 > near.scan_depth 2 → near 被排除（深度语义）
-    hits = lorebook_si.match_entries([far, near, constant], "话题", window=5)
-    assert [h.entry.id for h in hits] == ["c1", "f1"]
+    # window=1：常驻不占名额，检索命中只留 1 条（正文短的优先）
+    hits = lorebook_si.match_entries([a, b, constant], "话题", window=1)
+    assert [h.entry.id for h in hits] == ["c1", "a1"]
+    # window=5 / 0：全留，且不再因为「窗口大于某字段」把条目排除
+    for window in (5, 0):
+        assert [h.entry.id for h in lorebook_si.match_entries([a, b, constant], "话题", window=window)] == ["c1", "a1", "b1"]
     # include_constant=False → 常驻不参与
     assert lorebook_si.match_entries([constant], "话题", include_constant=False) == []
 
 
-def test_match_entries_scan_depth_excludes_out_of_window():
-    """scan_depth 语义：窗口大于该条目允许的深度时不参与（0 = 不限）。"""
-    shallow = _entry(id="s", keys=["话题"], scan_depth=2)
-    unlimited = _entry(id="u", keys=["话题"], scan_depth=0)
-    assert [h.entry.id for h in lorebook_si.match_entries([shallow, unlimited], "话题", window=2)] == ["s", "u"]
-    assert [h.entry.id for h in lorebook_si.match_entries([shallow, unlimited], "话题", window=3)] == ["u"]
-    assert [h.entry.id for h in lorebook_si.match_entries([shallow, unlimited], "话题", window=0)] == ["s", "u"]
+def test_match_entries_threshold_filters_weak_hits():
+    """阈值只过滤「检索命中」，常驻不受约束（身份底座不能被阈值掐掉）。"""
+    strong = _entry(id="s", title="身高", keys=["身高"], content="168cm")
+    weak = _entry(id="w", title="杂谈", content="今天天气不错，出门买了菜")
+    constant = _entry(id="c", title="我是谁", constant=True, keys=[], content="我是狸猫")
+    hits = lorebook_si.match_entries([strong, weak, constant], "你多高", threshold=15.0)
+    assert [h.entry.id for h in hits][:2] == ["c", "s"]
+    assert "w" not in [h.entry.id for h in hits], f"弱相关未过阈值却返回了：{[(h.entry.id, h.score) for h in hits]}"
+    # 阈值为 0 → 不过滤（弱相关也会进来，但排在后面）
+    loose = lorebook_si.match_entries([strong, weak], "你多高", threshold=0.0)
+    assert [h.entry.id for h in loose][0] == "s"
 
 
-def test_apply_budget_priority_then_no_truncation():
-    """预算裁剪：常驻先占位 → priority 大的先保留 → 单条超预算整条跳过。"""
-    constant = _entry(id="c", title="常驻", content="我" * 10, constant=True, keys=[], priority=1000, order=0)
-    high = _entry(id="h", title="高优先", content="高" * 10, keys=["话题"], priority=900, order=50)
-    low = _entry(id="l", title="低优先", content="低" * 10, keys=["话题"], priority=10, order=1)
-    huge = _entry(id="x", title="巨条", content="巨" * 500, keys=["话题"], priority=999, order=2)
-    hits = lorebook_si.match_entries([constant, high, low, huge], "话题")
+def test_reference_entries_do_not_pollute_search_but_title_fetch_works():
+    """备查层（searchable=False）：不打分、不抢名额，但按标题点名给全文。"""
+    fact = _entry(id="f", title="诞生", keys=["诞生"], content="2024 年上线")
+    story = _entry(id="r", title="诞生故事", keys=["诞生"], content="那天夜里下着雨…" * 60,
+                   searchable=False)
+    hits = lorebook_si.match_entries([fact, story], "你的来历是什么", threshold=15.0)
+    assert [h.entry.id for h in hits] == ["f"], "备查长故事不该参与打分检索"
+    # 反向验证：显式允许时它才参与（证明隔离是开关生效，不是条目本身没分）
+    ranked = MODULE.search_si.rank_entries([story], "你的来历是什么", include_unsearchable=True)
+    assert ranked and ranked[0][2].id == "r"
+    # 按标题取：备查条目能拿到，且正文完整不截断
+    found = MODULE.search_si.find_by_title([fact, story], "诞生故事")
+    assert [e.id for e in found] == ["r"]
+    assert found[0].content == story.content
+    # 停用条目连按标题也不给
+    story_off = _entry(id="r2", title="诞生故事", content="x", searchable=False, enabled=False)
+    assert MODULE.search_si.find_by_title([story_off], "诞生故事") == []
 
-    budget = constant.token_estimate + high.token_estimate + 5
+
+def test_apply_budget_constant_first_then_no_truncation():
+    """预算裁剪：常驻先占位 → 分数高的先保留 → 单条超预算整条跳过。
+
+    v1.9.0：priority 自动化后非常驻条目 priority 全相同，
+    所以真正的保留次序由 **score** 决定（不再是用户手填的 priority）。
+    """
+    constant = _entry(id="c", title="常驻", content="我" * 10, constant=True, keys=[])
+    strong = _entry(id="h", title="话题", content="高" * 10, keys=["话题"])
+    weak = _entry(id="l", title="别的", content="话题只提了一次", keys=[])
+    huge = _entry(id="x", title="话题长文", content="话题" * 250, keys=["话题"])
+    hits = lorebook_si.match_entries([constant, strong, weak, huge], "话题")
+    by_id = {h.entry.id: h.score for h in hits}
+    assert by_id["h"] > by_id["x"], f"短事实应压过长文：{by_id}"
+
+    budget = constant.token_estimate + strong.token_estimate + 5
     kept, dropped = lorebook_si.apply_budget(hits, budget)
     kept_ids = [h.entry.id for h in kept]
-    assert kept_ids == ["c", "h"], f"预算裁剪顺序错了：{kept_ids}"
+    assert kept_ids == ["c", "h"], f"预算裁剪顺序错了：{kept_ids}（分数 {by_id}）"
     assert {h.entry.id for h in dropped} == {"l", "x"}
     # 不截断正文：保留条目的正文必须完整
     assert next(h for h in kept if h.entry.id == "h").entry.content == "高" * 10
@@ -1330,12 +1408,21 @@ def test_apply_budget_priority_then_no_truncation():
     assert kept_none == [] and len(dropped_none) == 4
 
 
-def test_apply_budget_output_order_is_insertion_order():
-    """输出顺序按 order 升序（插入顺序），与保留优先级解耦。"""
-    a = _entry(id="a", keys=["话题"], priority=1, order=5)
-    b = _entry(id="b", keys=["话题"], priority=999, order=1)
-    kept, _dropped = lorebook_si.apply_budget(lorebook_si.match_entries([a, b], "话题"), 0)
-    assert [h.entry.id for h in kept] == ["b", "a"]  # order 小的在前，尽管 priority 低的是 a
+def test_apply_budget_output_order_is_constant_then_score():
+    """★ 输出顺序变更：旧版按 order 升序（插入顺序），现在按「常驻 → 分数降序」。
+
+    理由：order 是给用户排「注入位置」的，而按需检索没有固定注入位置，
+    最相关的就该排最前，让模型第一眼看到答案。
+    """
+    constant = _entry(id="z", title="我是谁", constant=True, keys=[], content="我是狸猫")
+    strong = _entry(id="a", title="话题", keys=["话题"], content="甲")
+    weak = _entry(id="b", title="话题旁支", keys=["话题"], content="乙" * 200)
+    kept, _dropped = lorebook_si.apply_budget(
+        lorebook_si.match_entries([weak, constant, strong], "话题"), 0
+    )
+    assert [h.entry.id for h in kept] == ["z", "a", "b"]
+    assert kept[0].entry.constant is True
+    assert kept[1].score >= kept[2].score
 
 
 def test_render_hits_neutralizes_and_reports_dropped():
@@ -1422,10 +1509,12 @@ def test_migrate_from_config_maps_infos_and_keeps_keyless_as_constant():
     )
     assert book.migrated_from == lorebook_si.MIGRATED_FROM_VERSION
     assert [e.id for e in book.entries] == ["profile-identity", "info-001", "info-002"]
-    assert book.entries[0].constant is True and book.entries[0].order == 0
+    assert book.entries[0].constant is True
+    assert book.entries[0].priority == lorebook_si.PRIORITY_CONSTANT  # order 已删，靠 priority 排最前
     assert book.entries[1].keys == ("生日",) and book.entries[1].constant is False
-    assert book.entries[2].constant is True, "无关键词条目必须转常驻，否则永远命不中"
-    assert book.entries[1].group == "档案" and book.entries[1].source == "config.infos"
+    assert book.entries[2].constant is True, "无关键词条目仍转常驻（迁移口径不变，宁可多带不可丢）"
+    assert book.entries[1].source == "config.infos"
+    assert all(e.searchable for e in book.entries), "迁移进来的都是命中层，不该有备查条目"
     # 空 infos + 空 profile → 空书（不是 None）
     empty = lorebook_si.migrate_from_config(infos=[], profile=None)
     assert empty.entries == []
@@ -1685,20 +1774,21 @@ def test_get_self_image_compresses_without_touching_disk(tmp_path: Path):
 def test_api_lorebook_crud_roundtrip(tmp_path: Path):
     plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
     asyncio.run(plugin.on_load())
+    # v1.9.0：旧字段 group 传进来应被忽略而不是报错（过渡期兼容）
     created = asyncio.run(plugin.api_lorebook_save(entry={
         "title": "生日", "content": "8 月 13 日", "keys": ["生日", "什么时候出生"], "group": "档案",
     }))
     assert created.get("ok"), created
     entry_id = created["entry"]["id"]
     assert created["entry"]["token_estimate"] > 0
+    assert "group" not in created["entry"], "已删字段不该再下发给前端"
 
     listed = asyncio.run(plugin.api_lorebook_list())
     assert listed["ok"] and any(e["id"] == entry_id for e in listed["entries"])
-    assert listed["groups"] == ["档案"] or "档案" in listed["groups"]
+    assert "groups" not in listed, "分组已删，list 不该再返回 groups"
+    assert "llm_assist" not in listed and listed["import_assist"]["modes"], listed.keys()
 
-    # 分组过滤 + 文本搜索
-    assert asyncio.run(plugin.api_lorebook_list(group="档案"))["total"] == 1
-    assert asyncio.run(plugin.api_lorebook_list(group="不存在"))["total"] == 0
+    # 文本搜索仍在（分组过滤已删）
     assert asyncio.run(plugin.api_lorebook_list(search="8 月"))["total"] == 1
     assert asyncio.run(plugin.api_lorebook_list(search="毫无关系"))["total"] == 0
 
@@ -1726,9 +1816,12 @@ def test_api_lorebook_crud_roundtrip(tmp_path: Path):
 def test_api_lorebook_save_rejects_bad_payload(tmp_path: Path):
     plugin = _plugin_with_config(tmp_path, _good_config(tmp_path))
     asyncio.run(plugin.on_load())
+    # v1.9.0：「无关键词」与「非法次要逻辑」不再是错误（前者已合法，后者字段已删）
+    assert asyncio.run(plugin.api_lorebook_save(entry={"title": "无关键词", "content": "x"}))["ok"]
+    assert asyncio.run(plugin.api_lorebook_save(
+        entry={"title": "旧逻辑", "keys": ["k"], "secondary_logic": "xor"}))["ok"]
     for bad, needle in (
-        ({"title": "无关键词", "content": "x"}, "主关键词"),
-        ({"title": "t", "keys": ["k"], "secondary_logic": "xor"}, "逻辑"),
+        ({}, "全空"),
         ({"id": "ghost", "title": "t", "keys": ["k"]}, "不存在"),
         ({"title": "t", "keys": ["k"], "content": "x" * 20001}, "上限"),
     ):
@@ -1750,6 +1843,13 @@ def test_api_lorebook_preview_is_read_only(tmp_path: Path):
     assert preview["ok"] and preview["hits"]
     assert preview["used_tokens"] <= preview["token_budget"] or preview["token_budget"] == 0
     assert path.read_bytes() == before, "试跑竟然写盘了"
+    # v1.9.0：试跑要能解释「为什么命中」——同义词扩展 + 分数必须下发
+    assert "expanded" in preview and "synonym_notes" in preview
+    assert all("score" in hit for hit in preview["hits"])
+    expanded_preview = asyncio.run(plugin.api_lorebook_preview(query="你多高"))
+    assert expanded_preview["ok"]
+    assert "身高" in expanded_preview["expanded"], expanded_preview
+    assert expanded_preview["synonym_notes"], "同义词扩展说明为空，前端无法解释命中原因"
 
 
 def test_api_diagnostics_readonly_drift(tmp_path: Path):
