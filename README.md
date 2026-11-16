@@ -14,19 +14,26 @@
 检索是本地确定性打分（同义词 + 三层加权），批量导入是纯规则切分。
 零 token 成本、零超时、同一输入永远同一输出，离线可用。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.9.1**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.9.2**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
-- 世界书条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
+- 条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
 ## 更新日志
 
 **完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
 
-当前版本 **v1.9.1**：显示名从「自我身份世界书」改为 **「自我设定库」**，并清理死代码与运行时残留。
-**插件 ID、仓库名、`lorebook.json` 文件名一律不动**——宿主按 `data/plugins/<plugin_id>/` 分配数据目录，
-改 ID 会让真机设定库变成空库。**旧命令全部保留**（`/世界书状态` 等继续可用），新增 `/设定库状态`、`/设定库`、`/设定库刷新` 等别名。
+当前版本 **v1.9.2**：**「世界书」这个叫法从插件里彻底删干净**——旧命令别名、界面与提示文案、
+代码注释统一改为「设定库 / 设定条目」。上一版 v1.9.1 已把显示名改成 **「自我设定库」**并清理死代码。
 
-上一版 **v1.9.0** 是定位调整：**从「注入式世界书」改成「按需检索的自我设定库」**，并**整体移除 LLM 辅助**。
+> **⚠ 破坏性变更：`/世界书`、`/世界书状态`、`/世界书刷新`、`/世界书清单` 四个旧命令已删除，不再响应。**
+> 请改用 `/设定库`、`/设定库状态`、`/设定库刷新`。若宿主 `behavior_style`、群公告或你的肌肉记忆里
+> 还写着旧名，**必须一并改掉**，否则发出去会被当普通聊天。
+
+**插件 ID、仓库名、`lorebook.json` 文件名、`lorebook_*` 组件名、`[lorebook]` 配置节一律不动**——
+宿主按 `data/plugins/<plugin_id>/` 分配数据目录，改 ID 会让真机设定库变成空库；
+改文件名等于读不到旧数据；改组件名/配置节等于换了一套组件与配置。这些是**标识符，不是展示文案**。
+
+上一版 **v1.9.0** 是定位调整：**从「每轮自动喂设定」改成「按需检索的自我设定库」**，并**整体移除 LLM 辅助**。
 
 | 改了什么 | 一句话 |
 | --- | --- |
@@ -40,12 +47,12 @@
 把思考碎片当答案。规则切分把这一整类故障从根上消掉了，而且导入是「把你写的字搬进条目」，
 本来就不需要模型改写。检索侧同理：同义词表是**可验证、可单测、离线可用**的，模型不是。
 
-> **v1.9.1 升级**：`config_version` → `1.9.1`，组件数与 capabilities **不变（21 / 4）**，数据结构零变化。
-> 只是名字与文案变了，**旧命令继续可用**，宿主 `behavior_style` 不用改。
+> **v1.9.2 升级**：`config_version` → `1.9.2`，组件数与 capabilities **不变（21 / 4）**，数据结构零变化，
+> **设定数据一条不动**。唯一要动手的地方是上面那条破坏性变更：把旧命令名换成新名。
 >
-> **⚠ 从 v1.8.x 升级**：`config_version` → `1.9.1`，**组件数 23 → 21、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
+> **⚠ 从 v1.8.x 升级**：`config_version` → `1.9.2`，**组件数 23 → 21、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
 > 旧 `[llm]` 节整节被忽略（`extra="ignore"`），旧条目里的 `group`/`order`/`scan_depth`/`secondary_*` 在下次保存时静默丢弃。
-> **世界书数据不丢**：标题/正文/关键词/启用/常驻原样保留，缺 `searchable` 的旧条目按 `true` 读入。
+> **设定库数据不丢**：标题/正文/关键词/启用/常驻原样保留，缺 `searchable` 的旧条目按 `true` 读入。
 > 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
@@ -116,7 +123,7 @@
 > **从 v1.6.0 ~ v1.8.3 升级（跨 LLM 移除）**：`config_version` 升到 `1.9.0`。
 > **组件数 23 → 21、capabilities 5 → 4 ⇒ 必须完整重启**（能力面只在启动时注册）。
 > 旧 `[llm]` 节**整节失效但不会被删**（`extra="ignore"`），退回旧版本仍可用。
-> 世界书里旧条目的 `group` / `order` / `scan_depth` / `secondary_keys` / `secondary_logic`
+> 设定库里旧条目的 `group` / `order` / `scan_depth` / `secondary_keys` / `secondary_logic`
 > **读入时忽略、下次保存时落盘丢弃**；标题/正文/关键词/启用/常驻不动，缺 `searchable` 按 `true` 读。
 > **行为变化要留意**：以前靠 `secondary_logic=not` 做排除、靠 `scan_depth` 做窗口门控的条目，
 > 现在改为统一走打分 + 阈值；如果某条长文以前能命中、现在查不到了，多半是被自动判成**备查**
@@ -131,7 +138,7 @@
 ```toml
 [plugin]
 enabled = true
-config_version = "1.9.1"
+config_version = "1.9.2"
 debug = false
 
 [identity_image]
@@ -159,7 +166,7 @@ taboos = "询问年龄"
 background = "大学在读，为了攒学费在便利店打工；自称「深夜货架的值班员」"
 self_character = ""              # char-recog 里代表 Bot 自己的角色名；留空 = 不联动
 
-[general]                        # 旧版自我信息（v1.5.0 起只读兼容，首启导入世界书后改了不生效）
+[general]                        # 旧版自我信息（v1.5.0 起只读兼容，首启导入设定库后改了不生效）
 # ⚠ 必须放在 [general] 节里，不能写回根级 [[infos]]（原因见「自我信息为什么在 [general] 节」）
 [[general.infos]]
 title = "名字"
@@ -185,7 +192,7 @@ full_information = "黑色齐肩短发、棕色瞳孔，藏青色店服围裙，
 admin_ids = []                   # 允许用命令的管理员 QQ；留空 = 只有本机操作者可用（fail-closed）
 
 [lorebook]
-auto_migrate = true              # 首启把旧 infos + profile 一次性导入世界书（幂等）
+auto_migrate = true              # 首启把旧 infos + profile 一次性导入设定库（幂等）
 warn_legacy_edits = true         # 迁移后仍改 config 里的 infos 时打一次 WARNING
 
 [import_]                        # v1.9.0：规则切分批量导入（纯本地，零 LLM、零 token）
@@ -203,7 +210,7 @@ reference_chars = 200            # 超过多少字自动标「备查」（40~200
 
 > `[profile]` 与 `[[general.infos]]` 是一整套**可直接粘贴**的通用模板示例（虚构的便利店夜班店员）。
 > 换成自己的设定时注意权威顺序：① 你写的设定文档 → ② 说话风格（`speech_style` 或宿主 `reply_style`，二选一）
-> → ③ **素材里没有的细节不要凭想象补**——写进世界书的假设定会被 `verify_self_claim` 当成事实来源。
+> → ③ **素材里没有的细节不要凭想象补**——写进设定库的假设定会被 `verify_self_claim` 当成事实来源。
 > v1.3.2 起本包**不附带任何人设图与设定页**，把自己的图放进 `self_image/` 即可。
 
 ### 设定条目字段（语义参照 SillyTavern World Info）
@@ -267,7 +274,7 @@ reference_chars = 200            # 超过多少字自动标「备查」（40~200
 | **插件自有 JSON** | ✅ 唯一可写落点：`ctx.paths.data_dir/lorebook.json` |
 
 `data_dir` = `<MaiBot根>/data/plugins/org.mai-mai.self-identity/`，**在插件目录之外**，
-所以「整目录替换 + 完整重启」的真机部署流程不会丢世界书。写盘走**临时文件 + 原子替换**，
+所以「整目录替换 + 完整重启」的真机部署流程不会丢设定库。写盘走**临时文件 + 原子替换**，
 坏文件**不覆盖**（保留原文件让你手工救回，插件降级运行并在状态/诊断里报错）。
 
 容量护栏：文件 ≤4 MB、条目 ≤500 条、正文 ≤20000 字符、id 只允许 `[A-Za-z0-9_-]`（绝不参与路径拼接）。
@@ -294,9 +301,9 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 
 | 命令 | 别名 | 说明 |
 | --- | --- | --- |
-| `/设定库状态` | `/设定状态`、`/世界书状态`、`/人设状态`、`/自我状态` | 条目/常驻/停用/**备查**数、token 预算、档案摘要、图库与标签、上下文长边、落盘路径、运行模式、识别指引 |
-| `/设定库` | `/设定清单`、`/世界书`、`/世界书清单`、`/条目清单` | 文本条目清单（标题 + 关键词 + 常驻/停用标记） |
-| `/设定库刷新` | `/设定刷新`、`/世界书刷新`、`/人设刷新`、`/刷新人设` | 重扫图库 + 重新读盘设定库 + 同步 profile 常驻条目 |
+| `/设定库状态` | `/设定状态`、`/人设状态`、`/自我状态` | 条目/常驻/停用/**备查**数、token 预算、档案摘要、图库与标签、上下文长边、落盘路径、运行模式、识别指引 |
+| `/设定库` | `/设定清单`、`/条目清单` | 文本条目清单（标题 + 关键词 + 常驻/停用标记） |
+| `/设定库刷新` | `/设定刷新`、`/人设刷新`、`/刷新人设` | 重扫图库 + 重新读盘设定库 + 同步 profile 常驻条目 |
 | `/人设图库` | `/图库清单` | 文本图库清单（带装扮标签） |
 
 > `/人设卡片`（`/身份卡片`、`/人设卡`）**已删除**。它的两个职责被拆开了：
@@ -505,7 +512,7 @@ synonyms = [
 
 ## 迁移与回滚
 
-**首启迁移（幂等）**：`lorebook.json` 不存在且 `auto_migrate = true` 时，把 `[general] infos` + `[profile]` 导入世界书：
+**首启迁移（幂等）**：`lorebook.json` 不存在且 `auto_migrate = true` 时，把 `[general] infos` + `[profile]` 导入设定库：
 
 | 旧字段 | 新条目 |
 | --- | --- |
@@ -522,7 +529,7 @@ synonyms = [
 **回滚到 v1.4.0**：整目录换回旧版本 + 完整重启即可——旧配置一行没删，旧版本继续读 `[general] infos`。
 `lorebook.json` 会留在 data 目录里不影响旧版本；再升回来时它已存在，**不会重复导入**。
 
-**不想自动迁移**：`[lorebook] auto_migrate = false`，世界书从空开始，全部条目在 WebUI 手工建。
+**不想自动迁移**：`[lorebook] auto_migrate = false`，设定库从空开始，全部条目在 WebUI 手工建。
 
 ## 故障排查
 
@@ -575,7 +582,7 @@ synonyms = [
 | SSRF（头像下载 URL） | `resolve-then-check`：先 DNS 解析再逐个校验 IP（含 IPv4-mapped IPv6、组播、link-local、回环）；**手动逐跳重定向**，每跳重新校验后才发包 | `tests/test_audit.py::test_redirect_to_internal_host_is_never_requested` |
 | 加固反成故障 | 只校验「能不能取」，不给下载路径加凭据；公网→公网重定向有正例对照 | `test_redirect_between_public_hosts_is_allowed` |
 | 日志泄露 URL 签名/凭据 | `_safe_url()` 只保留 `scheme+host+path`，query 一律丢弃 | `test_log_url_is_redacted` |
-| 同步阻塞事件循环 | 图库扫描、图片读写、编解码、世界书读写一律 `asyncio.to_thread` | `test_gallery_scan_runs_off_the_event_loop` |
+| 同步阻塞事件循环 | 图库扫描、图片读写、编解码、设定库读写一律 `asyncio.to_thread` | `test_gallery_scan_runs_off_the_event_loop` |
 | 提示注入（条目正文/配置值进文本） | `neutralize()` 硬打散连续尖括号；条目 `render()` 与识别指引同样中和 | `test_render_hits_neutralizes_and_reports_dropped`、`test_recognition_guide_neutralizes_untrusted_character` |
 | 假冲突（把描述句当自称名字） | 只用显式命名句式 + 名字形态校验 | `test_extract_claim_name_blocks_non_names`、`test_verify_claim_descriptive_sentence_is_not_conflict` |
 | **标签路径注入** | `_sanitize_tags` 在 `parse_tags` **拆分之前**整串校验（`../escape` 拆完就查不出 `/`） | `test_api_gallery_retag_rejects_illegal_tags` |
@@ -631,7 +638,7 @@ synonyms = [
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.9.1，2026-11-16）
+## 交付实测（v1.9.2，2026-11-16）
 
 官方渠道核实（**本轮重新查证**）：
 `api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）；
@@ -640,9 +647,9 @@ synonyms = [
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
 | devkit 门禁 `gate.sh`（唯一入口） | devkit venv | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 57 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停） | SDK **2.23.0** 隔离环境 | **203 passed / 0 failed**（v1.9.0 为 200，新增 3 条改名/别名/死代码守卫） |
+| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停） | SDK **2.23.0** 隔离环境 | **204 passed / 0 failed**（v1.9.1 为 203，新增 1 条术语清理守卫） |
 | 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 161 / FAIL 0** |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.1` |
+| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.2` |
 
 组件数 **21**（5 Tool + 4 Command + 12 API），capabilities **4 项**
 （`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`）。
@@ -655,9 +662,11 @@ synonyms = [
 | 把 `PLUGIN_ID` 改成别的值 | `test_display_rename_keeps_plugin_id_and_data_dir` **FAILED** ✅ |
 | 去掉清单命令正则的 `$` 锚点（让 `/设定库状态` 被清单吃掉） | `test_command_aliases_are_unambiguous_and_backward_compatible` **FAILED** ✅ |
 | 塞回一个零引用死函数 | `test_no_dead_public_helpers_left_behind` **FAILED** ✅ |
+| 把旧称写回 `lorebook_si.py` 注释 | `test_retired_lorebook_term_is_gone_from_code_and_ui` **FAILED** ✅ |
+| 把已下线的旧别名塞回清单命令正则 | `test_command_aliases_are_unambiguous_and_backward_compatible` **FAILED**（旧名必须已失效）✅ |
 | 去掉 CHANGELOG 一处历史退役标注 / 在最新小节塞假用例 | `test_changelog_referenced_test_names_exist` 两次都 **FAILED** ✅ |
 
-还原后 203 全绿，探针痕迹已 grep 清零。`test_no_ctx_llm_anywhere` 另内置判别力探针，
+还原后 204 全绿，探针痕迹已 grep 清零。`test_no_ctx_llm_anywhere` 另内置判别力探针，
 防「白名单为空 + 匹配器失效」组合出永久绿。
 
 > **各版本实测抓出的真实缺陷**（含根因、修法与反向验证记录）已迁入

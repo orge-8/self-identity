@@ -222,7 +222,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("on_load 后图库已扫描", len(plugin._gallery) == 2, f"实际 {len(plugin._gallery)}")
     check("on_load 后档案已加载", len(plugin._infos) == 3, f"实际 {len(plugin._infos)}")
 
-    # ---- 世界书：首启迁移（v1.5.0）
+    # ---- 设定库：首启迁移（v1.5.0）
     book_path = host.paths.data_dir / "lorebook.json"
     check("首启已落盘 lorebook.json", book_path.is_file(), str(book_path))
     check("迁移导入 3 条 infos + 1 条身份常驻", len(plugin._entries()) == 4,
@@ -231,7 +231,7 @@ async def run_smoke(module: types.ModuleType) -> None:
           plugin._entries()[0].id == "profile-identity" and plugin._entries()[0].constant,
           str(plugin._entries()[0]))
 
-    # ---- Tool：search_self_information（世界书语义）
+    # ---- Tool：search_self_information（设定库语义）
     result = await plugin.search_self_information(keyword="食物")
     check("search 命中食物", result.get("success") and "草莓蛋糕" in result.get("content", ""), str(result)[:120])
     check("search 标注工具检索模式", result.get("mode") == "tool_lookup", str(result.get("mode")))
@@ -388,7 +388,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("导入零新增写盘（草稿只在前端内存）",
           not list(host.paths.data_dir.glob("*draft*")) and not list(host.paths.data_dir.glob("*import*")),
           str(list(host.paths.data_dir.iterdir()))[:200])
-    check("草稿未落进世界书", not any(e["title"] == "身高" for e in (await plugin.api_lorebook_list())["entries"]),
+    check("草稿未落进设定库", not any(e["title"] == "身高" for e in (await plugin.api_lorebook_list())["entries"]),
           "导入 API 不应写 lorebook.json")
     # 确定性：同输入同输出（LLM 拆解做不到这一点，这是换方案的核心收益）
     again_import = await plugin.api_lorebook_import(document=doc, mode="field")
@@ -621,7 +621,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("配置热重载后图库换目录", len(plugin._gallery) == 1 and plugin._gallery[0].name == "persona_0.png",
           f"实际 {[r.name for r in plugin._gallery]}")
     result = await plugin.search_self_information(keyword="食物")
-    check("配置热重载后世界书仍可用", result.get("success"), str(result)[:120])
+    check("配置热重载后设定库仍可用", result.get("success"), str(result)[:120])
 
     check("图库/配置段落零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
     check("★ 全程零 llm.generate（含管理链路）", host.calls_of("llm.generate") == [],
@@ -650,7 +650,7 @@ async def run_smoke(module: types.ModuleType) -> None:
           str(sorted(c["name"] for c in components if c.get("type") == "COMMAND")))
     check("API 集合一致", {c["name"] for c in components if c.get("type") == "API"} == expected_apis,
           str(sorted(c["name"] for c in components if c.get("type") == "API")))
-    check("无 hook 组件（零 hook 世界书）",
+    check("无 hook 组件（零 hook 设定库）",
           not [c for c in components if c.get("type") == "HOOK_HANDLER"],
           str([c.get("type") for c in components]))
     handler_names = {
@@ -696,7 +696,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     await plugin.on_unload()
     check("on_unload 后内存已清",
           plugin._gallery == [] and plugin._infos == [] and plugin._book is None)
-    check("卸载不删磁盘世界书", book_path.is_file(), str(book_path))
+    check("卸载不删磁盘设定库", book_path.is_file(), str(book_path))
 
 
 def main() -> int:

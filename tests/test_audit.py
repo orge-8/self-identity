@@ -53,7 +53,7 @@ imageio_si = MODULE.imageio_si
 def _plugin(tmp_path: Path, **over: Any) -> Any:
     """构造插件实例。
 
-    v1.5.0：必须注入 ``data_dir``（世界书落盘点），否则会退回插件目录下 data/，
+    v1.5.0：必须注入 ``data_dir``（设定库落盘点），否则会退回插件目录下 data/，
     测试之间互相污染。``infos=`` 简写自动落进 ``[general]`` 节（真实配置形态）。
     """
     plugin = MODULE.create_plugin()
@@ -271,7 +271,7 @@ def test_boundary_inputs_group(tmp_path: Path):
         infos=[{"title": "外貌", "keywords": ["外貌", "发型"], "full_information": "浅蓝长发"}],
     )
 
-    # v1.5.0 语义变更：空白条件**不再报错**，返回常驻身份条目（世界书的用法）
+    # v1.5.0 语义变更：空白条件**不再报错**，返回常驻身份条目（设定库的用法）
     result = asyncio.run(plugin.search_self_information(query="   "))
     assert result.get("success"), f"空条件应返回常驻条目：{result.get('content')}"
     assert [m["id"] for m in result["matches"]] == ["profile-identity"]
@@ -526,13 +526,15 @@ def test_display_rename_keeps_plugin_id_and_data_dir():
 
 
 def test_command_aliases_are_unambiguous_and_backward_compatible():
-    """★ v1.9.1：改名加了新命令别名，必须**新旧都能用且互不抢匹配**。
+    """★ v1.9.1：改名加了新命令别名，必须**都能用且互不抢匹配**。
 
     风险很具体：`/设定库` 是清单命令的别名，而 `/设定库状态` 是状态命令。
     正则交替分支若让短名先匹配、又漏了 `$` 锚点，`/设定库状态` 就会被
     清单命令吃掉。冒烟是**直调方法**的，跑不到正则，只能靠本用例拦。
 
-    同时钉住旧命令不失效——真机用户与宿主 behavior_style 里可能还写着旧名。
+    v1.9.2：`/世界书*` 旧别名按需求**删除**（破坏性变更）。判据随之反转：
+    这些旧名必须**一个命令都匹配不上**，防止有人日后「顺手补回兼容」而
+    让已宣布下线的命令名悄悄复活。
     """
     import inspect
 
@@ -547,18 +549,14 @@ def test_command_aliases_are_unambiguous_and_backward_compatible():
     expected = {
         "/设定库状态": "cmd_persona_status",
         "/设定状态": "cmd_persona_status",
-        "/世界书状态": "cmd_persona_status",
         "/人设状态": "cmd_persona_status",
         "/自我状态": "cmd_persona_status",
         "/设定库刷新": "cmd_persona_refresh",
         "/设定刷新": "cmd_persona_refresh",
-        "/世界书刷新": "cmd_persona_refresh",
         "/人设刷新": "cmd_persona_refresh",
         "/刷新人设": "cmd_persona_refresh",
         "/设定库": "cmd_lorebook_entries",
         "/设定清单": "cmd_lorebook_entries",
-        "/世界书": "cmd_lorebook_entries",
-        "/世界书清单": "cmd_lorebook_entries",
         "/条目清单": "cmd_lorebook_entries",
         "/人设图库": "cmd_persona_gallery",
         "/图库清单": "cmd_persona_gallery",
@@ -569,9 +567,20 @@ def test_command_aliases_are_unambiguous_and_backward_compatible():
         # 全角斜杠与前导空格也要认
         assert re.match(patterns[want], "／ " + command[1:]), f"{command} 的全角/空格变体不认"
 
-    # 反向探针：确认「唯一匹配」判据有牙——去掉 $ 锚点后 /设定库状态 会被清单吃掉
+    # v1.9.2：旧命令名已下线，必须谁都不匹配（含全角/空格变体）
+    retired = ("/世界书", "/世界书状态", "/世界书刷新", "/世界书清单")
+    for command in retired:
+        for variant in (command, "／ " + command[1:]):
+            hits = [name for name, pattern in patterns.items() if re.match(pattern, variant)]
+            assert not hits, f"已下线的 {variant} 仍能匹配 {hits}"
+
+    # 反向探针 1：确认「唯一匹配」判据有牙——去掉 $ 锚点后 /设定库状态 会被清单吃掉
     loose = patterns["cmd_lorebook_entries"].replace(r"\s*$", "")
     assert re.match(loose, "/设定库状态"), "锚点探针失效，本用例是假绿"
+
+    # 反向探针 2：确认「旧名已下线」判据有牙——把旧别名塞回去就必须被抓到
+    revived = patterns["cmd_lorebook_entries"].replace("设定库|", "设定库|世界书|")
+    assert re.match(revived, "/世界书"), "下线探针失效，本用例是假绿"
 
 
 def test_no_dead_public_helpers_left_behind():
@@ -638,6 +647,44 @@ def test_no_dead_public_helpers_left_behind():
     assert probe_uses == 0, "死代码判据失效，本用例是假绿"
 
 
+def test_retired_lorebook_term_is_gone_from_code_and_ui():
+    """★ v1.9.2：「世界书」旧称必须从**代码与界面**里清干净。
+
+    v1.9.1 只改了显示名，运行时还在对 Bot 说「世界书命中 3 条」、
+    日志还在写「世界书首次初始化」——同一个东西两个叫法，读者会以为是两套数据。
+
+    判据分两类，别混：
+    - **展示层零容忍**：所有 .py 与 webui/*.html 里一个「世界书」都不许有
+      （含注释/docstring，因为它们同样是给人看的）；
+    - **标识符不动**：`lorebook.json` / `lorebook_*` / `[lorebook]` 是宿主与
+      磁盘认的键，改了等于丢数据/换组件，所以本用例**不碰英文 lorebook**。
+
+    豁免仅两处，且都是「必须提到旧名才能说清」的文档：CHANGELOG 历史小节、
+    README 里那段告诉用户旧命令已下线的破坏性变更说明。
+    """
+    offenders: List[str] = []
+    targets = sorted(PLUGIN_DIR.glob("*.py")) + sorted((PLUGIN_DIR / "webui").glob("*.html"))
+    targets += sorted((PLUGIN_DIR / "tests").glob("*.py")) + [PLUGIN_DIR / "webui.json", PLUGIN_DIR / "_manifest.json"]
+    assert targets, "没扫到文件，用例本身失效"
+    for path in targets:
+        if path.name == Path(__file__).name:
+            continue  # 本用例自身要写出旧名做判据
+        text = path.read_text(encoding="utf-8")
+        if "世界书" in text:
+            offenders.append(f"{path.name}: {text.count('世界书')} 处")
+    assert not offenders, f"旧称残留：{offenders}"
+
+    # README 只允许在「旧命令已下线」的说明里出现，其余位置一律算残留
+    readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
+    for line in readme.splitlines():
+        if "世界书" in line:
+            assert ("已删除" in line or "彻底删干净" in line), f"README 非下线说明处仍有旧称：{line!r}"
+
+    # 反向探针：判据必须能抓到写回代码的旧称
+    probe = 'return "世界书命中 3 条"'
+    assert "世界书" in probe, "术语判据失效，本用例是假绿"
+
+
 def test_no_hardcoded_credentials_or_absolute_paths():
     """发布文件里不得出现凭据、绝对路径、个人 QQ 号。"""
     secret_re = re.compile(r"(sk-[A-Za-z0-9]{16,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[\"'][^\"']{8,}[\"'])", re.I)
@@ -665,7 +712,7 @@ def test_component_names_are_globally_unique():
       **同一个** ``_handle_invoke``，都走 ``_resolve_component_handler(meta, component_name)``。
 
     ⇒ Command 与 API 同名时后注册者覆盖前者。本插件曾让 Command 和 API 都叫
-    ``lorebook_list``，实测映射被覆盖成 ``cmd_lorebook_list``：WebUI 世界书页的
+    ``lorebook_list``，实测映射被覆盖成 ``cmd_lorebook_list``：WebUI 设定库页的
     list 查询会拿到 ``Tuple[bool, str, int]`` 而不是 dict，且命令还要管理员载荷 ⇒ 真机直接崩。
     本用例复刻宿主的映射构建过程，把这类缺陷钉死在门禁里。
     """

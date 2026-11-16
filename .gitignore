@@ -8,6 +8,7 @@ __pycache__/
 .pytest_tmp/
 
 # 运行时目录与缓存（可重建）
+/logs/
 /data/
 /runtime/
 /cache/

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""self-identity：自我设定库插件入口（显示名「自我设定库」，v1.9.1 起）。
+"""self-identity：自我设定库插件入口（显示名「自我设定库」，v1.9.1 起；v1.9.2 统一术语为「设定库」）。
 
 ⚠ 插件 ID 与目录名仍是 ``org.mai-mai.self-identity`` / ``self-identity``，
 **刻意不随显示名改**：宿主 ``plugin_runtime/runner/plugin_paths.py`` 按
 ``data/plugins/<plugin_id>/`` 分配 data_dir，改 ID 会让真机 lorebook.json
-变成空库（设定全丢）。代码内部术语沿用 lorebook（世界书）同理不动。
+变成空库（设定全丢）。代码内部标识符沿用 lorebook 同理不动。
 
 本文件是唯一允许出现 ``self.ctx`` 的地方（check_plugin.py 只扫本文件推导
 能力声明）。plugin.py 只做装配：生命周期、Tool/Command 注册、依赖注入；
@@ -42,7 +42,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.9.1"
+SUPPORTED_CONFIG_VERSION = "1.9.2"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -55,7 +55,7 @@ AVATAR_CACHE_DIR_NAME = "avatar_cache"
 #: 工具返回条数上限（防 LLM 传超大 limit）
 MAX_SEARCH_LIMIT = 20
 
-#: 世界书默认 token 预算（一次检索最多带回多少 token 的条目）
+#: 设定库默认 token 预算（一次检索最多带回多少 token 的条目）
 DEFAULT_TOKEN_BUDGET = 1200
 
 #: WebUI 单页最多返回几张图（返回体总量上限 512 KiB，必须自己先收敛）
@@ -199,7 +199,7 @@ class IdentityImageConfig(PluginConfigBase):
 
 
 class SearchConfig(PluginConfigBase):
-    """检索配置（v1.5.0 起作用于世界书条目）。"""
+    """检索配置（v1.5.0 起作用于设定条目）。"""
 
     __ui_label__ = "检索"
     __ui_icon__ = "search"
@@ -268,7 +268,7 @@ class AdminSectionConfig(PluginConfigBase):
 
 
 class LorebookSectionConfig(PluginConfigBase):
-    """世界书运行参数（条目本体在 data_dir/lorebook.json，由 WebUI 编辑）。
+    """设定库运行参数（条目本体在 data_dir/lorebook.json，由 WebUI 编辑）。
 
     ⚠ 条目为什么不放 config.toml（宿主 1.4.5 源码核实的能力边界）：
     SDK 的 ConfigCapability 只有 get/get_plugin/get_all，宿主没有 config.set；
@@ -329,7 +329,7 @@ class ImportSectionConfig(PluginConfigBase):
 
 
 class ProfileSectionConfig(PluginConfigBase):
-    """身份档案（v1.5.0：作为世界书的**常驻条目**来源，不再渲染人设卡片）。
+    """身份档案（v1.5.0：作为设定库的**常驻条目**来源，不再渲染人设卡片）。
 
     填写后由 ``lorebook_si.build_profile_entry`` 生成固定 id ``profile-identity``
     的常驻条目（priority 自动最高），每次检索都参与、输出恒在最前。
@@ -433,7 +433,7 @@ class SelfIdentityConfig(PluginConfigBase):
 class SelfIdentityPlugin(MaiBotPlugin):
     """自我设定库插件：条目检索 + 人设图库 + 头像获取 + 声明自检 + 管理 WebUI。
 
-    v1.5.0 定位变更：从「人设卡片」转向**工具式世界书**——
+    v1.5.0 定位变更：从「人设卡片」转向**工具式设定库**——
     条目落 ``data_dir/lorebook.json``，由 custom WebUI 全功能管理；
     **保持零 hook**：不改写任何模型请求，条目只在 planner 调工具时进上下文。
     图像身份判定仍由角色识别插件（char-recog）承担，本插件零 LLM 依赖。
@@ -451,7 +451,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         self._last_refresh_ts: float = 0.0
         self._avatar_cache: Optional[fetch_si.DiskCache] = None
         self._fallback_config_instance: Optional[SelfIdentityConfig] = None
-        # ── 世界书状态（v1.5.0）
+        # ── 设定库状态（v1.5.0）
         self._book: Optional[lorebook_si.LoreBook] = None
         self._book_error: str = ""
         self._legacy_fingerprint: str = ""
@@ -575,7 +575,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
     # ---------------------------------------------------------- 生命周期
 
     async def on_load(self) -> None:
-        """插件加载：世界书（含首启迁移）→ 档案兼容层 → 图库。单点失败不阻断启动。"""
+        """插件加载：设定库（含首启迁移）→ 档案兼容层 → 图库。单点失败不阻断启动。"""
         try:
             await self._ensure_lorebook()
             self._reload_infos()
@@ -670,7 +670,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
         宿主 1.4.5 ``plugin_paths.build_plugin_paths``：
         ``<MaiBot根>/data/plugins/<plugin_id>/`` —— **在插件目录之外**，
-        所以「整目录替换 + 完整重启」的真机部署流程不会丢世界书。
+        所以「整目录替换 + 完整重启」的真机部署流程不会丢设定库。
         FakeHost / 旧 SDK 没有 paths 时退回插件目录下 data/（仅测试路径）。
         """
         try:
@@ -685,10 +685,10 @@ class SelfIdentityPlugin(MaiBotPlugin):
     def _lorebook_path(self) -> Path:
         return self._data_dir() / lorebook_si.LOREBOOK_FILENAME
 
-    # ---------------------------------------------------------- 世界书：加载 / 迁移 / 保存
+    # ---------------------------------------------------------- 设定库：加载 / 迁移 / 保存
 
     async def _ensure_lorebook(self) -> Optional[lorebook_si.LoreBook]:
-        """确保世界书已加载；文件不存在时执行一次性迁移（幂等）。
+        """确保设定库已加载；文件不存在时执行一次性迁移（幂等）。
 
         并发保护：WebUI 保存与 on_load / on_config_update 可能交叠，
         统一走 ``_book_lock``，避免两个协程同时判「文件不存在」而各写一份。
@@ -732,7 +732,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         return list(getattr(section, "infos", None) or ()) if section is not None else []
 
     async def _save_book(self) -> Tuple[bool, str]:
-        """把内存世界书原子落盘（调用方须持锁）。"""
+        """把内存设定库原子落盘（调用方须持锁）。"""
         if self._book is None:
             return False, "设定库尚未初始化"
         try:
@@ -786,11 +786,11 @@ class SelfIdentityPlugin(MaiBotPlugin):
             )
 
     def _entries(self) -> List[lorebook_si.LoreEntry]:
-        """当前世界书条目（未初始化时给空列表，绝不抛异常）。"""
+        """当前设定条目（未初始化时给空列表，绝不抛异常）。"""
         return list(self._book.entries) if self._book is not None else []
 
     def _entries_as_infos(self) -> List[identity_si.IdentityInfo]:
-        """把世界书条目投影成 IdentityInfo，供 verify_claim 复用（零重复实现）。"""
+        """把设定条目投影成 IdentityInfo，供 verify_claim 复用（零重复实现）。"""
         return [
             identity_si.IdentityInfo(
                 title=entry.title,
@@ -999,7 +999,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         limit: int = 0,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """世界书检索（v1.9.0 本地语义检索）：同义词搭桥 + 三层加权 + 预算裁剪。
+        """设定检索（v1.9.0 本地语义检索）：同义词搭桥 + 三层加权 + 预算裁剪。
 
         相对 v1.8.x 的关键词子串匹配：
         - 「澜姐，你多高？」这类**同义异形**问法现在能命中「身高」条目
@@ -1348,7 +1348,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
     async def verify_self_claim(self, claim: str = "", **kwargs: Any) -> Dict[str, Any]:
         """把一句声明判成 符合 / 冲突 / 档案无记录，并附依据条目。
 
-        v1.5.0：素材来源改为世界书条目（投影成 IdentityInfo 复用同一套判定规则），
+        v1.5.0：素材来源改为设定条目（投影成 IdentityInfo 复用同一套判定规则），
         判定逻辑本身零改动——忌讳词与名字冲突仍是确定性规则，不依赖模型。
         """
         del kwargs
@@ -1383,10 +1383,10 @@ class SelfIdentityPlugin(MaiBotPlugin):
     @Command(
         "persona_status",
         description="查看设定库与图库状态（仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:设定库状态|设定状态|世界书状态|人设状态|自我状态)\s*$",
+        pattern=r"^\s*[/／]\s*(?:设定库状态|设定状态|人设状态|自我状态)\s*$",
     )
     async def cmd_persona_status(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """汇报世界书条目 / 常驻数 / 预算 / 图库 / 运行模式（仅管理员）。"""
+        """汇报设定条目 / 常驻数 / 预算 / 图库 / 运行模式（仅管理员）。"""
         if not self._is_admin(kwargs):
             return await self._deny(kwargs)
         try:
@@ -1471,10 +1471,10 @@ class SelfIdentityPlugin(MaiBotPlugin):
     @Command(
         "persona_refresh",
         description="重扫图库并重载设定库（热生效，仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:设定库刷新|设定刷新|世界书刷新|人设刷新|刷新人设)\s*$",
+        pattern=r"^\s*[/／]\s*(?:设定库刷新|设定刷新|人设刷新|刷新人设)\s*$",
     )
     async def cmd_persona_refresh(self, **kwargs: Any) -> Tuple[bool, str, int]:
-        """重扫图库 + 重新读盘世界书 + 同步 profile 常驻条目（仅管理员）。"""
+        """重扫图库 + 重新读盘设定库 + 同步 profile 常驻条目（仅管理员）。"""
         if not self._is_admin(kwargs):
             return await self._deny(kwargs)
         try:
@@ -1537,18 +1537,18 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "cmd_persona_gallery 异常：%s: %s", type(exc).__name__, exc)
             return await self._reply(kwargs, f"读取图库失败：{type(exc).__name__}: {exc}")
 
-    # ---------------------------------------------------------- Command：世界书条目速览
+    # ---------------------------------------------------------- Command：设定条目速览
 
     @Command(
         # ⚠ 组件名**不能**叫 lorebook_list：宿主 runner_main 把 Command / Tool / API
         # 的 handler 映射塞进**同一张** dict（``meta.component_handlers[component_name]``），
         # 且 invoke_command / invoke_api / invoke_tool 共用 _handle_invoke。
         # 同名会让后注册者覆盖前者 —— 实测 API lorebook_list 被路由到 cmd_lorebook_entries，
-        # WebUI 世界书页拿到 Tuple 而不是 dict，直接崩。
+        # WebUI 设定库页拿到 Tuple 而不是 dict，直接崩。
         # 复现与回归见 tests/test_audit.py::test_component_names_are_globally_unique。
         "lorebook_entries",
         description="列出设定条目标题与关键词（仅管理员）",
-        pattern=r"^\s*[/／]\s*(?:设定库|设定清单|世界书|世界书清单|条目清单)\s*$",
+        pattern=r"^\s*[/／]\s*(?:设定库|设定清单|条目清单)\s*$",
     )
     async def cmd_lorebook_entries(self, **kwargs: Any) -> Tuple[bool, str, int]:
         """文本条目清单（给人看；编辑请去 WebUI）。"""
@@ -1594,7 +1594,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
     # - 结构化参数（array/object）必须在 webui.json 声明 structured_arguments。
 
     async def _api_guard(self) -> Optional[Dict[str, Any]]:
-        """API 统一前置：确保世界书已加载；返回 None 表示可继续。"""
+        """API 统一前置：确保设定库已加载；返回 None 表示可继续。"""
         if self._book is None:
             await self._ensure_lorebook()
         if self._book is None:

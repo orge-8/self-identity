@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""世界书纯模块：条目模型、JSON 原子读写、token 预算裁剪、一次性迁移。
+"""设定库纯模块：条目模型、JSON 原子读写、token 预算裁剪、一次性迁移。
 
 纯模块纪律：不 import maibot_sdk、不出现 ctx——可脱机单测。
 落盘目录由调用方注入（plugin.py 传 ``ctx.paths.data_dir``，在插件目录之外，
@@ -13,12 +13,12 @@
    ``get`` / ``get_plugin`` / ``get_all``，宿主**没有** ``config.set``；
    ``database.save`` 只认宿主自有模型（``src/common/database/database_model.py``），
    插件不能建表；``config_widgets`` 的运行时控件「不参与 TOML 配置」。
-   ⇒ 世界书条目唯一的可写落点就是插件自己的文件。
+   ⇒ 设定条目唯一的可写落点就是插件自己的文件。
 
 2. **零 hook 的代价（明确保留）**：本插件不注册任何 hook，不改写模型请求。
-   世界书条目**只在 planner 主动调用 search_self_information 时才进入上下文**。
+   设定条目**只在 planner 主动调用 search_self_information 时才进入上下文**。
    模型不调工具时，条目等于不存在。对冲手段：工具描述里写强引导句 +
-   ``/世界书状态`` 显式标注「工具检索（不自动注入）」+ README 写清边界。
+   ``/设定库状态`` 显式标注「工具检索（不自动注入）」+ README 写清边界。
 
 3. **字段集（v1.9.0 精简后）**——编辑界面只剩 6 个用户可见字段：
    - title / content / keys → 标题、正文、关键词（检索的三层信号）；
@@ -62,7 +62,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
     import search_si
     from identity_si import PROFILE_FIELDS, neutralize, split_keywords
 
-#: 世界书文件名（落 data_dir，与 config.toml 解耦）
+#: 设定库文件名（落 data_dir，与 config.toml 解耦）
 LOREBOOK_FILENAME = "lorebook.json"
 
 #: 存储 schema 版本（与插件版本无关，只在条目结构变更时递增）
@@ -142,7 +142,7 @@ def normalize_keys(raw: Any) -> Tuple[str, ...]:
 
 @dataclass
 class LoreEntry:
-    """世界书单条目。"""
+    """设定库单条目。"""
 
     id: str = ""
     title: str = ""
@@ -248,12 +248,12 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
     """宽松解析磁盘条目：坏字段降级为默认值，整条不可用时跳过并记日志。"""
     if not isinstance(raw, Mapping):
         if log is not None:
-            log("warning", "世界书条目不是对象，已跳过")
+            log("warning", "设定条目不是对象，已跳过")
         return None
     try:
         entry = make_entry(raw, source=str(raw.get("source") or "webui"))
     except EntryValidationError:
-        # 读盘容错：脏字段不该让整本世界书失效，退到最小可用形态。
+        # 读盘容错：脏字段不该让整个设定库失效，退到最小可用形态。
         # v1.9.0：旧字段（group/order/scan_depth/secondary_*）在此静默忽略，
         # 旧文件照常加载，下次保存时自然消失。
         constant = bool(raw.get("constant", False))
@@ -271,10 +271,10 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
         if not _ID_RE.match(entry.id):
             entry.id = new_entry_id()
         if log is not None:
-            log("warning", "世界书条目「%s」字段不合法，已按默认值降级加载", entry.title or entry.id)
+            log("warning", "设定条目「%s」字段不合法，已按默认值降级加载", entry.title or entry.id)
     if entry.is_blank:
         if log is not None:
-            log("info", "世界书条目「%s」为空，已跳过", entry.id)
+            log("info", "设定条目「%s」为空，已跳过", entry.id)
         return None
     return entry
 
@@ -284,7 +284,7 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
 
 @dataclass
 class LoreBook:
-    """世界书全集。"""
+    """设定库全集。"""
 
     entries: List[LoreEntry] = field(default_factory=list)
     version: int = LOREBOOK_SCHEMA_VERSION
@@ -307,7 +307,7 @@ class LoreBook:
 
 
 def load_lorebook(path: Path, log: Optional[LogFn] = None) -> Optional[LoreBook]:
-    """读世界书；文件不存在返回 None（调用方据此决定是否迁移）。
+    """读设定库；文件不存在返回 None（调用方据此决定是否迁移）。
 
     文件损坏时**不静默当成空**：抛 ValueError 让调用方保留原文件并告警，
     避免一次坏读把用户全部条目覆盖成空（不可逆数据丢失）。
@@ -317,15 +317,15 @@ def load_lorebook(path: Path, log: Optional[LogFn] = None) -> Optional[LoreBook]
             return None
         size = path.stat().st_size
     except OSError as exc:
-        raise ValueError(f"世界书文件不可读：{exc}") from exc
+        raise ValueError(f"设定库文件不可读：{exc}") from exc
     if size > MAX_LOREBOOK_BYTES:
-        raise ValueError(f"世界书文件超过 {MAX_LOREBOOK_BYTES // (1024 * 1024)} MB，拒绝加载")
+        raise ValueError(f"设定库文件超过 {MAX_LOREBOOK_BYTES // (1024 * 1024)} MB，拒绝加载")
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"世界书 JSON 解析失败：{exc}") from exc
+        raise ValueError(f"设定库 JSON 解析失败：{exc}") from exc
     if not isinstance(raw, Mapping):
-        raise ValueError("世界书根节点必须是对象")
+        raise ValueError("设定库根节点必须是对象")
     entries: List[LoreEntry] = []
     seen: set = set()
     for item in raw.get("entries") or ():
@@ -335,12 +335,12 @@ def load_lorebook(path: Path, log: Optional[LogFn] = None) -> Optional[LoreBook]
         if entry.id in seen:
             entry.id = new_entry_id()
             if log is not None:
-                log("warning", "世界书条目 id 重复，已为「%s」重新分配 id", entry.title)
+                log("warning", "设定条目 id 重复，已为「%s」重新分配 id", entry.title)
         seen.add(entry.id)
         entries.append(entry)
         if len(entries) >= MAX_ENTRIES:
             if log is not None:
-                log("warning", "世界书条目超过 %d 条上限，其余已忽略", MAX_ENTRIES)
+                log("warning", "设定条目超过 %d 条上限，其余已忽略", MAX_ENTRIES)
             break
     return LoreBook(
         entries=entries,
@@ -496,14 +496,14 @@ def render_hits(hits: Sequence[MatchHit], *, dropped: Sequence[MatchHit] = (), m
     「没有命中」，会误以为关键词写错了，而真实原因是预算太小。
     """
     if not hits and not dropped:
-        return "世界书里没有命中的条目。"
+        return "设定库里没有命中的条目。"
     if not hits:
         titles = "、".join(hit.entry.title or hit.entry.id for hit in dropped[:6])
         return (
-            f"世界书命中 {len(dropped)} 条，但全部超出 token 预算被省略（{titles}）。"
+            f"设定库命中 {len(dropped)} 条，但全部超出 token 预算被省略（{titles}）。"
             "请调大 [search] token_budget，或把长条目拆短。"
         )
-    lines: List[str] = [f"世界书命中 {len(hits)} 条（工具检索模式，不自动注入）："]
+    lines: List[str] = [f"设定库命中 {len(hits)} 条（工具检索模式，不自动注入）："]
     for index, hit in enumerate(hits, start=1):
         marks: List[str] = []
         if hit.entry.constant:
@@ -530,7 +530,7 @@ def render_hits(hits: Sequence[MatchHit], *, dropped: Sequence[MatchHit] = (), m
 
 
 def build_profile_entry(profile: Any) -> Optional[LoreEntry]:
-    """把 ``[profile]`` 渲染成**常驻条目**（世界书里的「我是谁」底座）。
+    """把 ``[profile]`` 渲染成**常驻条目**（设定库里的「我是谁」底座）。
 
     全空返回 None。名字进主关键词，其余字段进正文；``constant=True``
     保证它在任何一次检索里都参与（仍受 token 预算约束）。
@@ -574,7 +574,7 @@ def migrate_from_config(
     profile: Any = None,
     log: Optional[LogFn] = None,
 ) -> LoreBook:
-    """从 ``config.general.infos`` + ``[profile]`` 生成初始世界书。
+    """从 ``config.general.infos`` + ``[profile]`` 生成初始设定库。
 
     - infos 的 title/keywords/full_information 一一映射为 title/keys/content；
     - 没有关键词的 infos 条目转成**常驻条目**（保守策略：旧数据宁可多带，
@@ -611,7 +611,7 @@ def migrate_from_config(
     if log is not None:
         log(
             "info",
-            "世界书首次初始化：从旧版配置导入 %d 条（含身份常驻条目 %d 条），"
+            "设定库首次初始化：从旧版配置导入 %d 条（含身份常驻条目 %d 条），"
             "旧 config.toml 未改动，可随时回滚",
             len(entries),
             1 if profile_entry is not None else 0,

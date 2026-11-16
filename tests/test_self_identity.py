@@ -711,7 +711,7 @@ def test_component_registry_counts():
     assert len(components) == 21  # 5 Tool + 4 Command + 12 API（v1.9.0：-3 LLM API，+1 规则导入 API）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
-    # 真机上 WebUI 世界书页因此被路由到命令函数。唯一性另见
+    # 真机上 WebUI 设定库页因此被路由到命令函数。唯一性另见
     # tests/test_audit.py::test_component_names_are_globally_unique。
     assert len(names) == len(components), f"组件名有重复：{sorted(names)} vs {len(components)} 个组件"
     assert not [c for c in components if c.get("type") == "HOOK_HANDLER"], "不该再有 hook 组件"
@@ -860,7 +860,7 @@ def test_plugin_never_registers_request_rewriting_components():
 
 
 def test_lorebook_list_command_shows_entries(tmp_path: Path):
-    """/世界书 输出条目清单（v1.5.0 替代 /人设卡片）。"""
+    """/设定库 输出条目清单（v1.5.0 替代 /人设卡片）。"""
     plugin = _plugin_with_config(tmp_path, _good_config(
         tmp_path,
         profile={"name": "小镜", "appearance": "浅蓝长发", "personality": "活泼温柔又敬业"},
@@ -913,7 +913,7 @@ def test_migration_shell_is_gone_in_150():
 
 
 def test_status_command_appends_recognition_guide(tmp_path: Path):
-    """v1.5.0：识别指引改由 /世界书状态 输出（卡片命令已删）。"""
+    """v1.5.0：识别指引改由 /设定库状态 输出（卡片命令已删）。"""
     plugin = _plugin_with_config(tmp_path, _good_config(
         tmp_path,
         profile={"name": "鸣澜", "appearance": "银白长发", "self_character": "鸣澜"},
@@ -1211,7 +1211,7 @@ def test_search_section_defaults_match_measured_recipe():
     assert MODULE.search_si.BUILTIN_SYNONYMS.get("多高"), "内置表缺「多高」桥接"
 
 
-# ══════════════════════════════════════════════════════════════ v1.5.0：世界书纯模块
+# ══════════════════════════════════════════════════════════════ v1.5.0：设定库纯模块
 
 
 def _entry(**over: Any) -> Any:
@@ -1284,7 +1284,7 @@ def test_make_entry_accepts_keyless_and_ignores_legacy_fields():
 
 
 def test_parse_entry_degrades_dirty_fields_and_drops_legacy(tmp_path: Path):
-    """宽松读盘：脏 id 降级 + WARNING；旧字段静默丢弃，旧世界书照常加载。"""
+    """宽松读盘：脏 id 降级 + WARNING；旧字段静默丢弃，旧设定库照常加载。"""
     logs: List[str] = []
     entry = lorebook_si.parse_entry(
         {"id": "bad/../id", "title": "脏条目", "keys": ["k"], "content": "正文",
@@ -1541,7 +1541,7 @@ def test_first_load_migrates_and_is_idempotent(tmp_path: Path):
     plugin = _plugin_with_config(tmp_path, raw)
     asyncio.run(plugin.on_load())
     path = tmp_path / "data" / lorebook_si.LOREBOOK_FILENAME
-    assert path.is_file(), "首启没有落盘世界书"
+    assert path.is_file(), "首启没有落盘设定库"
     first_payload = json.loads(path.read_text(encoding="utf-8"))
     assert first_payload["migrated_from"] == lorebook_si.MIGRATED_FROM_VERSION
     assert len(first_payload["entries"]) == 2

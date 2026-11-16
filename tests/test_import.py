@@ -251,7 +251,7 @@ def test_payload_shape_matches_frontend_contract():
 
 
 def test_every_draft_can_be_saved_as_entry():
-    """★ 端到端：切出来的每条草稿都必须能直接存进世界书（含无关键词的）。"""
+    """★ 端到端：切出来的每条草稿都必须能直接存进设定库（含无关键词的）。"""
     for mode in import_si.IMPORT_MODES:
         result = import_si.import_document(FIELD_DOC, mode=mode, max_entries=60)
         for draft in result.drafts:

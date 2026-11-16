@@ -13,10 +13,10 @@ v1.1.0 追加：
 - ``verify_claim``：把一句话判成 符合 / 冲突 / 档案无记录，附依据条目（防人设漂移）；
 - ``neutralize``：把不可信文本里的分隔符硬中和，防提示注入（runtime-gotchas §27）。
 
-v1.5.0 移除 ``build_identity_card``：插件转向**世界书**（条目落 ``lorebook_si``），
+v1.5.0 移除 ``build_identity_card``：插件转向**设定库**（条目落 ``lorebook_si``），
 「我是谁」由 ``[profile]`` 生成的常驻条目承担，不再渲染可复制的人设卡片。
 本模块保留的部分是**与卡片无关的通用能力**：关键词拆分、检索打分、声明校验、
-提示注入中和——世界书的声明校验仍复用 ``verify_claim``。
+提示注入中和——设定库的声明校验仍复用 ``verify_claim``。
 """
 
 from __future__ import annotations
@@ -260,7 +260,7 @@ def build_recognition_guide(self_character: str) -> str:
     """生成「图像身份判定」指引段（v1.4.0：判定移交角色识别插件 char-recog）。
 
     两插件之间没有运行时互调通道（工具只能由宿主 planner 调用），联动只能在
-    配置 + 提示词层做：``self_character`` 非空时，``/世界书状态`` 把本段作为
+    配置 + 提示词层做：``self_character`` 非空时，``/设定库状态`` 把本段作为
     「建议粘进宿主 behavior_style」的文本给出（v1.5.0 前由 /人设卡片 输出）。
 
     角色名来自管理员配置，仍按不可信文本中和（防配置里夹带指令）。
