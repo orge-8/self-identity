@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""self-identity：自我设定库插件入口（显示名「自我设定库」，v1.9.1 起；v1.9.2 统一术语为「设定库」）。
+"""self-identity：自我设定库插件入口（显示名「自我设定库」，v1.9.1 起；v1.9.2 统一术语为「设定库」；v1.9.3 删净中间版本兼容层）。
 
 ⚠ 插件 ID 与目录名仍是 ``org.mai-mai.self-identity`` / ``self-identity``，
 **刻意不随显示名改**：宿主 ``plugin_runtime/runner/plugin_paths.py`` 按
@@ -42,7 +42,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.9.2"
+SUPPORTED_CONFIG_VERSION = "1.9.3"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -282,13 +282,9 @@ class LorebookSectionConfig(PluginConfigBase):
     auto_migrate: bool = Field(
         default=True,
         description=(
-            "首次启动时把旧版 [general] infos 与 [profile] 一次性导入设定库"
+            "首次启动时把 [general] infos 与 [profile] 一次性导入设定库"
             "（幂等：lorebook.json 已存在就不再导入；旧配置不删除，可回滚）"
         ),
-    )
-    warn_legacy_edits: bool = Field(
-        default=True,
-        description="迁移后仍检测到 config 里的 infos 被改动时打 WARNING，提示改到 WebUI 编辑",
     )
 
 
@@ -389,19 +385,19 @@ class GeneralSectionConfig(PluginConfigBase):
     把 ``infos`` 声明在名为 ``general`` 的真实节里，读写两侧就对上了。
     """
 
-    __ui_label__ = "自我信息（旧版·只读）"
+    __ui_label__ = "自我信息（建库素材·只读）"
     __ui_icon__ = "list"
     __ui_order__ = 4
 
     infos: List[IdentityInfoItem] = Field(
         default_factory=list,
-        description="【v1.5.0 起只读兼容】旧版自我信息列表；首次启动会一次性导入设定库，之后请在设定库 WebUI 编辑",
+        description="首次启动的建库素材：一次性导入设定库后本节只读，请在设定库 WebUI 编辑条目",
         json_schema_extra={
-            "label": "自我信息条目（旧版）",
+            "label": "自我信息条目（建库素材）",
             # webui 的可视化模式只渲染 label/hint/placeholder，不渲染 description（webui 契约）
             "hint": (
-                "⚠ v1.5.0 起条目已迁到设定库（侧栏「设定库」页编辑）。"
-                "本节仅作旧配置兼容与回滚保留：lorebook.json 存在时这里改了也不生效。"
+                "⚠ 条目本体在设定库（侧栏「设定库」页编辑）。"
+                "本节只在首次建库时读一次：lorebook.json 存在时这里改了也不生效。"
             ),
         },
     )
@@ -445,7 +441,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
         # 基类 __init__ 不接受参数：收下但不转发（runtime-gotchas §61.4）
         super().__init__()
         del args, kwargs
-        self._infos: List[identity_si.IdentityInfo] = []
         self._gallery: List[gallery_si.SelfImageRecord] = []
         self._gallery_stats: Dict[str, Any] = {}
         self._last_refresh_ts: float = 0.0
@@ -454,8 +449,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
         # ── 设定库状态（v1.5.0）
         self._book: Optional[lorebook_si.LoreBook] = None
         self._book_error: str = ""
-        self._legacy_fingerprint: str = ""
-        self._legacy_warned: bool = False
         self._book_lock = asyncio.Lock()
         # ── WebUI 缩略图缓存（v1.7.0，**仅内存**，重启即丢）
         #: (image_id, mtime, 字符配额) → data URL；OrderedDict 做 LRU 淘汰
@@ -477,7 +470,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         return data
 
     def normalize_plugin_config(self, config_data: Any) -> Tuple[Dict[str, Any], bool]:
-        """归一化配置：把**旧版根级** ``infos`` 迁进 ``[general]`` 节，再交给 SDK。
+        """归一化配置：把**根级** ``infos`` 归拢进 ``[general]`` 节，再交给 SDK。
 
         宿主的插件配置页把 SDK 合成出来的 ``general`` 节当普通节读写，所以
         v1.3.0 里那个根级 ``infos`` 会被配置页静默丢弃（根因见 ``GeneralSectionConfig``
@@ -505,7 +498,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 section["infos"] = legacy
                 self._log(
                     "info",
-                    "检测到旧版根级 infos（%d 条），已迁入 [general] 节（下次保存后落盘为该节）",
+                    "检测到根级 infos（%d 条），已归拢进 [general] 节（下次保存后落盘为该节）",
                     len(legacy),
                 )
         elif legacy:
@@ -575,10 +568,9 @@ class SelfIdentityPlugin(MaiBotPlugin):
     # ---------------------------------------------------------- 生命周期
 
     async def on_load(self) -> None:
-        """插件加载：设定库（含首启迁移）→ 档案兼容层 → 图库。单点失败不阻断启动。"""
+        """插件加载：设定库（含首启建库）→ 图库。单点失败不阻断启动。"""
         try:
             await self._ensure_lorebook()
-            self._reload_infos()
             count, _stats = await self._refresh_gallery()
             book = self._book
             self._log(
@@ -598,7 +590,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
 
         v1.9.0：全链路零 LLM、零后台任务——卸载不再需要取消任何任务。
         """
-        self._infos = []
         self._gallery = []
         self._avatar_cache = None
         self._book = None
@@ -613,9 +604,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
         """
         del config_data, version
         try:
-            infos = self._reload_infos()
             await self._sync_profile_entry()
-            self._check_legacy_edits()
             count, stats = await self._refresh_gallery()
             self._avatar_cache = None  # 运行时目录可能变化，下次用时惰性重建
             # 图库目录可能换了：旧目录的 image_id 不该继续占着缓存
@@ -625,7 +614,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 "info",
                 "配置已更新（scope=%s）：设定条目 %d，人设图 %d 张（缩略图生成 %d 张）",
                 scope,
-                len(book.entries) if book else len(infos),
+                len(book.entries) if book else 0,
                 count,
                 stats.get("generated", 0),
             )
@@ -723,8 +712,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
         else:
             self._book = book
             self._book_error = ""
-        self._legacy_fingerprint = lorebook_si.config_infos_fingerprint(self._raw_infos())
-        self._legacy_warned = False
         return self._book
 
     def _raw_infos(self) -> List[Any]:
@@ -768,22 +755,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
             book.entries = [entry for entry in book.entries if entry.id != lorebook_si.PROFILE_ENTRY_ID]
             book.entries.insert(0, fresh)
             await self._save_book()
-
-    def _check_legacy_edits(self) -> None:
-        """迁移后仍改 config.infos → 打一次 WARNING（不静默吞掉用户的编辑）。"""
-        if not bool(getattr(self.config.lorebook, "warn_legacy_edits", True)):
-            return
-        if self._legacy_warned or not self._legacy_fingerprint:
-            return
-        current = lorebook_si.config_infos_fingerprint(self._raw_infos())
-        if current != self._legacy_fingerprint:
-            self._legacy_warned = True
-            self._log(
-                "warning",
-                "检测到 config 里的 [general] infos 被改动，但条目已迁到设定库（%s）——"
-                "这里的修改不会生效，请在侧栏「设定库」页编辑",
-                self._lorebook_path(),
-            )
 
     def _entries(self) -> List[lorebook_si.LoreEntry]:
         """当前设定条目（未初始化时给空列表，绝不抛异常）。"""
@@ -843,13 +814,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 log=self._log,
             )
         return self._avatar_cache
-
-    def _reload_infos(self) -> List[identity_si.IdentityInfo]:
-        """从当前配置重建档案条目（``[general] infos``；空条目已过滤）。"""
-        section = getattr(self.config, "general", None)
-        raw_infos = getattr(section, "infos", None) if section is not None else None
-        self._infos = identity_si.collect_infos(raw_infos or (), log=self._log)
-        return self._infos
 
     async def _refresh_gallery(self) -> Tuple[int, Dict[str, Any]]:
         """按当前配置重扫图库并惰性生成缩略图。
@@ -1481,7 +1445,6 @@ class SelfIdentityPlugin(MaiBotPlugin):
             async with self._book_lock:
                 await asyncio.to_thread(self._reload_book_from_disk)
             await self._sync_profile_entry()
-            self._check_legacy_edits()
             count, stats = await self._refresh_gallery()
             entries = self._entries()
             lines = [
@@ -1499,7 +1462,7 @@ class SelfIdentityPlugin(MaiBotPlugin):
             return await self._reply(kwargs, f"刷新失败：{type(exc).__name__}: {exc}")
 
     def _reload_book_from_disk(self) -> None:
-        """强制重新读盘（刷新命令用；文件被删则按迁移规则重建）。"""
+        """强制重新读盘（刷新命令用；文件被删则按建库规则重建）。"""
         path = self._lorebook_path()
         try:
             book = lorebook_si.load_lorebook(path, log=self._log)

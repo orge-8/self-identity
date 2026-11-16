@@ -220,7 +220,6 @@ async def run_smoke(module: types.ModuleType) -> None:
     # ---- 生命周期：on_load
     await plugin.on_load()
     check("on_load 后图库已扫描", len(plugin._gallery) == 2, f"实际 {len(plugin._gallery)}")
-    check("on_load 后档案已加载", len(plugin._infos) == 3, f"实际 {len(plugin._infos)}")
 
     # ---- 设定库：首启迁移（v1.5.0）
     book_path = host.paths.data_dir / "lorebook.json"
@@ -695,7 +694,7 @@ async def run_smoke(module: types.ModuleType) -> None:
     # ---- on_unload
     await plugin.on_unload()
     check("on_unload 后内存已清",
-          plugin._gallery == [] and plugin._infos == [] and plugin._book is None)
+          plugin._gallery == [] and plugin._book is None)
     check("卸载不删磁盘设定库", book_path.is_file(), str(book_path))
 
 

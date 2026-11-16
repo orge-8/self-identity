@@ -1,22 +1,17 @@
 # -*- coding: utf-8 -*-
-"""身份档案纯模块：档案条目模型、profile 概览、检索打分、声明校验。
+"""身份档案纯模块：档案条目模型、profile 概览、声明校验、关键词与文本工具。
 
 纯模块纪律：不 import maibot_sdk、不出现 ctx——可脱机单测。
 
-检索规则（v1.0.0 定案）：
-- 空条目守卫：title/keywords/full_information 全空的条目直接跳过；
-- 多关键词 AND：title / keyword 参数按分隔符拆分，每个子词都必须对条目
-  产生正向命中，否则整条排除；
-- 打分阈值：总分须 ≥ match_threshold 才算命中（过滤 SequenceMatcher 噪声）。
+本模块的职责（v1.9.3 收敛后）：
+- ``IdentityInfo`` / ``collect_infos``：条目模型与宽松读入（空条目守卫）；
+- ``split_keywords`` / ``neutralize``：关键词拆分与提示注入硬中和（runtime-gotchas §27）；
+- ``profile_summary`` / ``build_recognition_guide``：profile 概览与识别指引；
+- ``verify_claim`` / ``score_claim``：把一句话判成 符合 / 冲突 / 无记录（防人设漂移）。
 
-v1.1.0 追加：
-- ``verify_claim``：把一句话判成 符合 / 冲突 / 档案无记录，附依据条目（防人设漂移）；
-- ``neutralize``：把不可信文本里的分隔符硬中和，防提示注入（runtime-gotchas §27）。
-
-v1.5.0 移除 ``build_identity_card``：插件转向**设定库**（条目落 ``lorebook_si``），
-「我是谁」由 ``[profile]`` 生成的常驻条目承担，不再渲染可复制的人设卡片。
-本模块保留的部分是**与卡片无关的通用能力**：关键词拆分、检索打分、声明校验、
-提示注入中和——设定库的声明校验仍复用 ``verify_claim``。
+**设定检索不在本模块**：v1.9.0 起由 ``search_si`` 承担（同义词 + 三层加权）。
+旧的 ``search_infos`` / ``score_info_item`` / ``format_search_results`` 已随之删除，
+只保留 ``score_claim`` 仍需的 ``_title_score`` / ``_keyword_score`` / ``_ratio``。
 """
 
 from __future__ import annotations
@@ -152,96 +147,6 @@ def _keyword_score(item_keywords: Tuple[str, ...], keyword_part: str) -> float:
             score = _ratio(keyword_part, item_keyword) * 35.0
         best = max(best, score)
     return best
-
-
-def _query_score(info: IdentityInfo, item_title: str, item_keywords: Tuple[str, ...], query: str) -> float:
-    """通用搜索词的命中分。"""
-    if not query:
-        return 0.0
-    score = 0.0
-    if query in item_title:
-        score += 65.0
-    if any(query in item_keyword for item_keyword in item_keywords):
-        score += 55.0
-    if query in info.full_information.lower():
-        score += 35.0
-    score += _ratio(query, item_title) * 25.0
-    return score
-
-
-def score_info_item(
-    info: IdentityInfo,
-    query: str = "",
-    title: str = "",
-    keyword: str = "",
-) -> float:
-    """计算单条信息与搜索条件的总分。
-
-    AND 语义：title / keyword 拆出的每个子词都必须产生正向命中；
-    任一子词 0 分即整条 0 分（排除）。query 保持单整体词模糊匹配。
-    """
-    item_title = _norm(info.title)
-    item_keywords = info.normalized_keywords()
-
-    total = 0.0
-    if query.strip():
-        total += _query_score(info, item_title, item_keywords, _norm(query))
-
-    title_parts = split_keywords(title) if title.strip() else []
-    if title_parts:
-        part_scores = [_title_score(item_title, _norm(part)) for part in title_parts]
-        if any(score <= 0.0 for score in part_scores):
-            return 0.0
-        total += sum(part_scores)
-
-    keyword_parts = split_keywords(keyword) if keyword.strip() else []
-    if keyword_parts:
-        part_scores = [_keyword_score(item_keywords, _norm(part)) for part in keyword_parts]
-        if any(score <= 0.0 for score in part_scores):
-            return 0.0
-        total += sum(part_scores)
-
-    return total
-
-
-def search_infos(
-    infos: List[IdentityInfo],
-    query: str = "",
-    title: str = "",
-    keyword: str = "",
-    limit: int = 5,
-    threshold: float = 15.0,
-) -> List[Tuple[float, IdentityInfo]]:
-    """检索档案：打分 → 阈值过滤 → 降序 → 截断。
-
-    调用方保证 query/title/keyword 至少一个非空（空条件在 plugin 层拒绝）。
-    """
-    normalized_limit = max(1, int(limit or 1))
-    scored: List[Tuple[float, IdentityInfo]] = []
-    for info in infos:
-        if info.is_blank:  # 双保险：collect_infos 已滤过一次
-            continue
-        score = score_info_item(info, query=query, title=title, keyword=keyword)
-        if score > 0.0 and score >= threshold:
-            scored.append((score, info))
-    scored.sort(key=lambda entry: entry[0], reverse=True)
-    return scored[:normalized_limit]
-
-
-def format_search_results(matches: List[Tuple[float, IdentityInfo]]) -> str:
-    """把命中结果渲染为给模型/用户看的文本。"""
-    lines: List[str] = [f"共找到 {len(matches)} 条与 Bot 自我信息相关的结果："]
-    for index, (score, info) in enumerate(matches, start=1):
-        keywords_text = "、".join(info.keywords) if info.keywords else "无"
-        lines.extend(
-            [
-                "",
-                f"{index}. 标题：{info.title or '未命名'}",
-                f"关键词：{keywords_text}",
-                f"全量信息：{info.full_information or '无'}",
-            ]
-        )
-    return "\n".join(lines)
 
 
 # ══════════════════════════════════════════════════════════════ v1.1.0

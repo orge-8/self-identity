@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "org.mai-mai.self-identity",
-  "version": "1.9.2",
+  "version": "1.9.3",
   "name": "自我设定库",
   "description": "给 Bot 一个按需检索的自我设定库（像记忆库一样，Bot 想查哪条就查哪条）：条目落 data/plugins 下的 lorebook.json，支持关键词、常驻条目、备查层与 token 预算裁剪；[profile] 自动生成常驻身份条目。v1.9.0 起全链路零 LLM：检索改为本地语义检索（内置同义词表搭桥 + 关键词/标题/正文三层加权 + 单字兜底 + 短条目加权，「澜姐你多高」这类同义异形问法也能命中「身高」条目，实测 6/6；[search] synonyms 可追加专属说法），批量导入改为纯规则切分（字段/段落/整篇三种切法由用户选，确定性、零 token、毫秒级返回，草稿逐条过审后走既有保存路径）。条目字段精简为 6 个可见字段（标题/正文/关键词/启用/常驻/参与检索）， priority 自动化不再暴露；长故事自动标「备查」：不参与打分检索避免噪声，但按标题仍能取全文。旧版 group/order/scan_depth/次要关键词字段读盘时静默忽略，旧数据无损兼容。配套多套装扮人设图库（按服饰/风格标签选图，原图进上下文前按长边压缩）与 QQ 头像，以及 verify_self_claim 声明校验（防人设漂移，全部启用条目含备查层都进素材池）。自带三页管理 WebUI（设定条目 CRUD + 批量导入 + 命中试跑 / 图库浏览上传删除改标签 / 诊断与宿主人设只读漂移比对）。保持零 hook：不改写任何模型请求，条目只在 planner 主动调用 search_self_information 时进入上下文——建议在宿主 behavior_style 里写一句「回答关于自己的问题前先查设定库」。图像身份判定由角色识别插件 char-recog 承担（配置 self_character 后给出识别指引）。全部命令需管理员鉴权（is_local_operator 或 admin_ids，fail-closed）。旧版 [general] infos 首启一次性幂等迁入设定库，旧配置不删除可回滚。v1.6.0~v1.8.3 的 LLM 辅助拆解/摘要已整体移除（真机连续三轮报错证明该路线不可靠，且未解决检索命中率这一真实痛点），完整版本历史见 CHANGELOG.md。",
   "author": {

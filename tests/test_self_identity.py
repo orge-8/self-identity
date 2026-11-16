@@ -126,48 +126,6 @@ def test_collect_infos_blank_guard():
     assert infos[2].title == "对象形态"
 
 
-def test_score_exact_and_threshold_boundary():
-    infos = [
-        _info("名字", ["名字", "称呼"], "大家叫我小镜"),
-        _info("喜欢的食物", ["食物", "喜好"], "喜欢草莓蛋糕"),
-    ]
-    matches = identity_si.search_infos(infos, title="名字", threshold=15.0)
-    assert [m[1].title for m in matches] == ["名字"]
-    matches = identity_si.search_infos(infos, query="完全不相关的内容词", threshold=999.0)
-    assert matches == []
-
-
-def test_multi_keyword_and_semantics():
-    info = _info("喜欢的食物", ["食物", "喜好", "甜食"], "喜欢草莓蛋糕")
-    assert identity_si.score_info_item(info, keyword="食物 喜好") > 0
-    assert identity_si.score_info_item(info, keyword="食物 运动") == 0.0
-    assert identity_si.score_info_item(info, keyword="食物，甜食") > 0
-
-
-def test_search_infos_order_and_limit():
-    infos = [
-        _info("名字", ["名字"], "小镜"),
-        _info("名字的故事", ["名字", "来历"], "名字来历"),
-        _info("无关条目", ["天气"], "今天天气"),
-    ]
-    matches = identity_si.search_infos(infos, keyword="名字", limit=1, threshold=1.0)
-    assert len(matches) == 1
-    assert matches[0][1].title == "名字"
-    matches = identity_si.search_infos(infos, keyword="名字", limit=5, threshold=1.0)
-    assert len(matches) == 2
-
-
-def test_search_matches_full_information_via_query():
-    info = _info("背景", ["背景"], "出生于海边的港镇")
-    assert identity_si.score_info_item(info, query="港镇") > 0
-
-
-def test_format_search_results_contains_fields():
-    matches = [(99.0, _info("名字", ["名字"], "小镜"))]
-    text = identity_si.format_search_results(matches)
-    assert "1 条" in text and "名字" in text and "小镜" in text
-
-
 def test_profile_summary_dict_and_object():
     class Obj:
         name = "小镜"
@@ -524,7 +482,7 @@ def test_keywords_config_string_form(tmp_path: Path):
         "infos": [{"title": "食物", "keywords": "食物,喜好", "full_information": "草莓蛋糕"}],
     }
     plugin = _plugin_with_config(tmp_path, raw)
-    infos = plugin._reload_infos()
+    infos = plugin._raw_infos()
     assert len(infos) == 1
     assert set(infos[0].keywords) == {"食物", "喜好"}  # 字符串形式拆成多关键词
 
@@ -562,7 +520,7 @@ def test_webui_save_keeps_infos_in_general_section(tmp_path: Path):
 
     # ④ 宿主写回 config.toml 后再注入插件 → 真的能检索到
     plugin.set_plugin_config(normalized)
-    infos = plugin._reload_infos()
+    infos = plugin._raw_infos()
     assert len(infos) == 1 and infos[0].title == "名字"
 
 
@@ -572,7 +530,7 @@ def test_legacy_root_infos_still_works(tmp_path: Path):
         tmp_path, infos=[{"title": "生日", "keywords": "生日,生日礼物", "full_information": "8 月 13 日"}],
     ))
     # 根级写法照旧可用
-    infos = plugin._reload_infos()
+    infos = plugin._raw_infos()
     assert len(infos) == 1 and infos[0].title == "生日"
     # 归一化后落到 [general]，根级键被清掉（下次保存即落盘为新结构）
     normalized, _changed = plugin.normalize_plugin_config({
@@ -1520,14 +1478,6 @@ def test_migrate_from_config_maps_infos_and_keeps_keyless_as_constant():
     assert empty.entries == []
 
 
-def test_config_infos_fingerprint_changes_on_edit():
-    infos = [{"title": "生日", "keywords": ["生日"], "full_information": "8 月 13 日"}]
-    first = lorebook_si.config_infos_fingerprint(infos)
-    assert first == lorebook_si.config_infos_fingerprint(list(infos))
-    changed = [{"title": "生日", "keywords": ["生日"], "full_information": "9 月 9 日"}]
-    assert lorebook_si.config_infos_fingerprint(changed) != first
-
-
 # ══════════════════════════════════════════════════════════════ v1.5.0：迁移 / 鉴权 / 落盘
 
 
@@ -1551,6 +1501,64 @@ def test_first_load_migrates_and_is_idempotent(tmp_path: Path):
     asyncio.run(plugin2.on_load())
     second_payload = json.loads(path.read_text(encoding="utf-8"))
     assert [e["id"] for e in second_payload["entries"]] == [e["id"] for e in first_payload["entries"]]
+
+
+def test_repo_v133_config_upgrades_to_current_end_to_end(tmp_path: Path):
+    """★ v1.9.3 终点验收：**GitHub 仓库那版（v1.3.3）直接升到当前版**可用。
+
+    只钉「仓库版 → 当前版」这一条，中间版本的过渡逻辑已全部删除，
+    所以这里也不写任何分步迁移：旧配置一次性喂进来，必须直接能用。
+
+    素材照抄远端 `origin/main` 的 `SelfIdentityConfig`（`git show
+    origin/main:plugin.py`），刻意保留三处当前已不存在/写法过时的东西：
+    - `[vision]` 整节（v1.9.0 删）；
+    - `keywords` 写成字符串（旧配置页允许）；
+    - 无关键词条目（当前不再要求关键词，但旧数据不能丢）。
+
+    判据是用户视角的三件事：**设定一条不丢、检索查得到、命令还能用**。
+    """
+    from maibot_sdk.config import rebuild_plugin_config_data
+
+    legacy = _good_config(tmp_path, **{
+        "plugin": {"enabled": True, "config_version": "1.3.0"},
+        "profile": {"name": "狸猫", "appearance": "灰发猫耳", "speech_style": "句尾带喵"},
+        "general": {"infos": [
+            {"title": "身高", "keywords": ["身高", "多高"], "full_information": "身高 168cm。"},
+            {"title": "喜欢的食物", "keywords": "食物,喜好", "full_information": "最爱小鱼干。"},
+            {"title": "无关键词条目", "keywords": [], "full_information": "怕打雷。"},
+        ]},
+        "vision": {"enabled": True, "task_name": "vlm", "max_tokens": 1600},
+    })
+
+    # 宿主升级链路：新默认骨架 + 旧值覆盖（参数顺序：默认在前）
+    rebuilt = rebuild_plugin_config_data(MODULE.SelfIdentityPlugin.build_default_config(), legacy)
+    assert rebuilt["plugin"]["config_version"] == MODULE.SUPPORTED_CONFIG_VERSION
+    assert "vision" not in rebuilt, "已删的 [vision] 节不该留在新结构里"
+
+    plugin = MODULE.create_plugin()
+    normalized, _changed = plugin.normalize_plugin_config(rebuilt)
+    plugin = _plugin_with_config(tmp_path, normalized)
+    asyncio.run(plugin.on_load())
+
+    # ① 设定一条不丢：3 条 infos + profile 常驻条目
+    entries = plugin._entries()
+    titles = [e.title for e in entries]
+    for want in ("身高", "喜欢的食物", "无关键词条目"):
+        assert want in titles, f"仓库版条目「{want}」升级后丢了：{titles}"
+    assert any(e.constant and "狸猫" in e.content for e in entries), "profile 未生成常驻身份条目"
+    nokey = next(e for e in entries if e.title == "无关键词条目")
+    assert nokey.constant is True, "无关键词旧条目应转常驻而不是被丢弃"
+    assert (tmp_path / "data" / lorebook_si.LOREBOOK_FILENAME).is_file(), "首启没落盘"
+
+    # ② 检索查得到（含同义词搭桥：问「多高」要命中「身高」）
+    hit = asyncio.run(plugin.search_self_information(query="狸猫你多高"))
+    assert "168cm" in json.dumps(hit, ensure_ascii=False), "升级后旧数据检索不到"
+    hit2 = asyncio.run(plugin.search_self_information(query="喜欢的食物"))
+    assert "小鱼干" in json.dumps(hit2, ensure_ascii=False)
+
+    # ③ 命令还能用，且文案已是当前术语（旧称清理另由审计守卫钉住）
+    text = asyncio.run(_status_text(plugin))
+    assert "设定库" in text
 
 
 def test_migration_does_not_touch_config_toml(tmp_path: Path):
@@ -1608,26 +1616,6 @@ def test_profile_sync_does_not_overwrite_webui_edits(tmp_path: Path):
     entry = plugin._book.find(lorebook_si.PROFILE_ENTRY_ID)
     assert entry is not None
     assert "手改版" in entry.title, "配置热重载把 WebUI 的编辑冲掉了"
-
-
-def test_legacy_config_edit_warns_once(tmp_path: Path):
-    """迁移后仍改 config.infos → 打一次 WARNING（不静默吞掉用户的编辑）。"""
-    infos = [{"title": "生日", "keywords": ["生日"], "full_information": "8/13"}]
-    plugin = _plugin_with_config(tmp_path, _good_config(tmp_path, general={"infos": infos}))
-    asyncio.run(plugin.on_load())
-    warnings: List[str] = []
-    plugin._ctx.logger = types.SimpleNamespace(
-        debug=lambda *a, **k: None, info=lambda *a, **k: None,
-        warning=lambda msg, *a, **k: warnings.append(str(msg)),
-        error=lambda *a, **k: None,
-    )
-    plugin.set_plugin_config(_good_config(tmp_path, general={"infos": [
-        {"title": "生日", "keywords": ["生日"], "full_information": "9/9"},
-    ]}))
-    plugin._check_legacy_edits()
-    plugin._check_legacy_edits()
-    assert len(warnings) == 1, f"WARNING 应只打一次：{warnings}"
-    assert "设定库" in warnings[0]
 
 
 @pytest.mark.parametrize("payload,expected", [

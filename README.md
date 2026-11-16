@@ -14,7 +14,7 @@
 检索是本地确定性打分（同义词 + 三层加权），批量导入是纯规则切分。
 零 token 成本、零超时、同一输入永远同一输出，离线可用。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.9.2**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.9.3**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
 - 条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
@@ -22,8 +22,12 @@
 
 **完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
 
-当前版本 **v1.9.2**：**「世界书」这个叫法从插件里彻底删干净**——旧命令别名、界面与提示文案、
-代码注释统一改为「设定库 / 设定条目」。上一版 v1.9.1 已把显示名改成 **「自我设定库」**并清理死代码。
+当前版本 **v1.9.3**：**删掉为中间版本留的兼容拐棍**（旧检索链、只写不读的档案死状态、
+迁移期指纹告警），净删 262 行。**只保证一条升级路径：GitHub 仓库版 v1.3.3 → 当前版**，
+中间那些版本各自的过渡逻辑不再维护。
+
+上一版 v1.9.2 把旧叫法从命令别名、界面文案与代码注释里删净，统一为「设定库 / 设定条目」；
+v1.9.1 把显示名改成 **「自我设定库」**。
 
 > **⚠ 破坏性变更：`/世界书`、`/世界书状态`、`/世界书刷新`、`/世界书清单` 四个旧命令已删除，不再响应。**
 > 请改用 `/设定库`、`/设定库状态`、`/设定库刷新`。若宿主 `behavior_style`、群公告或你的肌肉记忆里
@@ -47,10 +51,15 @@
 把思考碎片当答案。规则切分把这一整类故障从根上消掉了，而且导入是「把你写的字搬进条目」，
 本来就不需要模型改写。检索侧同理：同义词表是**可验证、可单测、离线可用**的，模型不是。
 
-> **v1.9.2 升级**：`config_version` → `1.9.2`，组件数与 capabilities **不变（21 / 4）**，数据结构零变化，
-> **设定数据一条不动**。唯一要动手的地方是上面那条破坏性变更：把旧命令名换成新名。
+> **v1.9.3 升级**：`config_version` → `1.9.3`，组件数与 capabilities **不变（21 / 4）**，
+> `lorebook.json` 数据结构零变化，**设定数据一条不动**。删掉的配置项 `warn_legacy_edits`
+> 会被静默忽略并在宿主重建配置时自动剔除，**不用手工改配置**。
 >
-> **⚠ 从 v1.8.x 升级**：`config_version` → `1.9.2`，**组件数 23 → 21、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
+> **从仓库版 v1.3.3 升级**：整目录替换 + 完整重启即可。首启把 `[general] infos` + `[profile]`
+> 一次性建成设定库，之后条目本体在 `lorebook.json`。这条路径有端到端用例钉着
+> （`test_repo_v133_config_upgrades_to_current_end_to_end`：设定不丢 / 检索查得到 / 命令能用）。
+>
+> **⚠ 从 v1.8.x 升级**：`config_version` → `1.9.3`，**组件数 23 → 21、capabilities 5 → 4** ⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
 > 旧 `[llm]` 节整节被忽略（`extra="ignore"`），旧条目里的 `group`/`order`/`scan_depth`/`secondary_*` 在下次保存时静默丢弃。
 > **设定库数据不丢**：标题/正文/关键词/启用/常驻原样保留，缺 `searchable` 的旧条目按 `true` 读入。
 > 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
@@ -138,7 +147,7 @@
 ```toml
 [plugin]
 enabled = true
-config_version = "1.9.2"
+config_version = "1.9.3"
 debug = false
 
 [identity_image]
@@ -166,7 +175,7 @@ taboos = "询问年龄"
 background = "大学在读，为了攒学费在便利店打工；自称「深夜货架的值班员」"
 self_character = ""              # char-recog 里代表 Bot 自己的角色名；留空 = 不联动
 
-[general]                        # 旧版自我信息（v1.5.0 起只读兼容，首启导入设定库后改了不生效）
+[general]                        # 建库素材（首启导入设定库后只读，改了不生效）
 # ⚠ 必须放在 [general] 节里，不能写回根级 [[infos]]（原因见「自我信息为什么在 [general] 节」）
 [[general.infos]]
 title = "名字"
@@ -192,8 +201,7 @@ full_information = "黑色齐肩短发、棕色瞳孔，藏青色店服围裙，
 admin_ids = []                   # 允许用命令的管理员 QQ；留空 = 只有本机操作者可用（fail-closed）
 
 [lorebook]
-auto_migrate = true              # 首启把旧 infos + profile 一次性导入设定库（幂等）
-warn_legacy_edits = true         # 迁移后仍改 config 里的 infos 时打一次 WARNING
+auto_migrate = true              # 首启把 infos + profile 一次性导入设定库（幂等）
 
 [import_]                        # v1.9.0：规则切分批量导入（纯本地，零 LLM、零 token）
 max_input_chars = 20000          # 单次粘贴文档字数上限（200~20000）；只防超大粘贴，没有成本顾虑
@@ -522,11 +530,11 @@ synonyms = [
 
 **不动 `config.toml`**，并写入 `migrated_from` 标记。之后：
 
-- 再改 `config.toml` 里的 infos **不生效**，插件按指纹检测到改动会打**一次** WARNING（`warn_legacy_edits`）；
+- 再改 `config.toml` 里的 infos **不生效**（条目本体已在 `lorebook.json`，请去设定库页编辑）；
 - 在 WebUI 手改过 `profile-identity` 后，它的 `source` 变成 `webui`，**配置热重载不再覆盖你的手改**；
 - 想重新从配置同步身份条目：删掉 WebUI 里那条 `profile-identity`，再 `/设定库刷新`。
 
-**回滚到 v1.4.0**：整目录换回旧版本 + 完整重启即可——旧配置一行没删，旧版本继续读 `[general] infos`。
+**回滚到仓库版**：整目录换回旧版本 + 完整重启即可——旧配置一行没删，旧版本继续读 `[general] infos`。
 `lorebook.json` 会留在 data 目录里不影响旧版本；再升回来时它已存在，**不会重复导入**。
 
 **不想自动迁移**：`[lorebook] auto_migrate = false`，设定库从空开始，全部条目在 WebUI 手工建。
@@ -544,7 +552,7 @@ synonyms = [
 | 提示「命中 N 条但全部超出 token 预算」 | 调大 `[search] token_budget`，或把长条目拆短（长文改标备查，只留短事实在命中层） |
 | 某条目怎么都不命中 | 依次检查：`enabled` 是否关、**`searchable` 是否被取消**（备查条目不参与打分，只能按标题取）、得分是否低于阈值、是不是长文被短条目加权压过 |
 | **长故事查不到了（升级后）** | >200 字的条目导入时自动进**备查层**。想让它参与检索：编辑框勾上「参与检索」；想按需取全文：用 `title` 参数点名 |
-| 配置页改 infos 不生效 | v1.5.0 起 infos 只读兼容：去设定库页编辑。日志里应有一次「请改到 WebUI」的 WARNING |
+| 配置页改 infos 不生效 | infos 只是首启建库素材：条目本体在 `lorebook.json`，去侧栏「设定库」页编辑 |
 | 状态里「⚠ 设定库异常」 | `lorebook.json` 损坏或超 4 MB：**原文件已保留未覆盖**，按提示手工修复或改名后重启重新迁移 |
 | WebUI 改过的身份条目又被配置覆盖 | 不应发生（source 已归一为 webui）；若出现请贴日志，这是回归 |
 | 模型还在调 compare_with_self_image | v1.5.0 已彻底移除该工具。把宿主提示词里的旧调用改成 `recognize_character_image` |
@@ -638,7 +646,7 @@ synonyms = [
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.9.2，2026-11-16）
+## 交付实测（v1.9.3，2026-11-16）
 
 官方渠道核实（**本轮重新查证**）：
 `api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**（`published_at` 2026-11-14T15:27:40Z）；
@@ -647,9 +655,9 @@ synonyms = [
 | 项目 | 环境 | 结果 |
 | --- | --- | --- |
 | devkit 门禁 `gate.sh`（唯一入口） | devkit venv | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 57 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停） | SDK **2.23.0** 隔离环境 | **204 passed / 0 failed**（v1.9.1 为 203，新增 1 条术语清理守卫） |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 161 / FAIL 0** |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.2` |
+| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量启停） | SDK **2.23.0** 隔离环境 | **198 passed / 0 failed**（v1.9.2 为 204：删 7 个已删功能用例，新增 1 条仓库版升级验收） |
+| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 160 / FAIL 0**（v1.9.2 为 161：删掉 1 条死状态断言） |
+| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=21`、`caps=4`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.9.3` |
 
 组件数 **21**（5 Tool + 4 Command + 12 API），capabilities **4 项**
 （`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`）。
@@ -664,9 +672,10 @@ synonyms = [
 | 塞回一个零引用死函数 | `test_no_dead_public_helpers_left_behind` **FAILED** ✅ |
 | 把旧称写回 `lorebook_si.py` 注释 | `test_retired_lorebook_term_is_gone_from_code_and_ui` **FAILED** ✅ |
 | 把已下线的旧别名塞回清单命令正则 | `test_command_aliases_are_unambiguous_and_backward_compatible` **FAILED**（旧名必须已失效）✅ |
+| 把 `auto_migrate` 默认值改成 `False`（切断首启建库） | `test_repo_v133_config_upgrades_to_current_end_to_end` **FAILED**（`仓库版条目「身高」升级后丢了：[]`）✅ |
 | 去掉 CHANGELOG 一处历史退役标注 / 在最新小节塞假用例 | `test_changelog_referenced_test_names_exist` 两次都 **FAILED** ✅ |
 
-还原后 204 全绿，探针痕迹已 grep 清零。`test_no_ctx_llm_anywhere` 另内置判别力探针，
+还原后 198 全绿，探针痕迹已 grep 清零。`test_no_ctx_llm_anywhere` 另内置判别力探针，
 防「白名单为空 + 匹配器失效」组合出永久绿。
 
 > **各版本实测抓出的真实缺陷**（含根因、修法与反向验证记录）已迁入
@@ -683,7 +692,7 @@ python -m pytest plugins/self-identity/tests/test_self_identity.py -q  # 行为�
 python -m pytest plugins/self-identity/tests/test_audit.py -q          # 审计用例
 python -m pytest plugins/self-identity/tests/test_search.py -q         # 本地语义检索（同义词/加权/兜底/备查）
 python -m pytest plugins/self-identity/tests/test_import.py -q         # 规则切分导入（三模式/确定性/防编造）
-python -m pytest plugins/self-identity/tests/test_draft.py -q          # 批量启停（文件名沿用历史，LLM 用例已删）
+python -m pytest plugins/self-identity/tests/test_batch_toggle.py -q   # 批量启停
 python plugins/self-identity/tests/smoke_test.py                       # 包式加载冒烟 + 真机探针
 ```
 

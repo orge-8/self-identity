@@ -617,21 +617,3 @@ def migrate_from_config(
             1 if profile_entry is not None else 0,
         )
     return LoreBook(entries=entries, migrated_from=MIGRATED_FROM_VERSION, updated_at=time.time())
-
-
-def config_infos_fingerprint(infos: Iterable[Any]) -> str:
-    """给 config.infos 算指纹：迁移后检测「用户还在改旧配置」并告警。"""
-    import hashlib
-
-    parts: List[str] = []
-    for raw in infos or ():
-        parts.append(
-            "|".join(
-                (
-                    str(_pick(raw, "title") or ""),
-                    ",".join(normalize_keys(_pick(raw, "keywords"))),
-                    str(_pick(raw, "full_information") or ""),
-                )
-            )
-        )
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
