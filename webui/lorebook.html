@@ -110,6 +110,17 @@
   .si-draft-src { font-family: var(--si-font-mono); font-size: 11.5px; color: var(--si-muted); }
   .si-counter { font-size: 11.5px; color: var(--si-muted); font-family: var(--si-font-mono); }
   .si-counter.over { color: var(--si-danger); font-weight: 650; }
+  /* ── 关键词增强（v1.11.0，后台 job + 轮询）：进度条与明细 */
+  .si-badge-run { border-color: var(--si-primary); color: var(--si-primary); }
+  .si-badge-warn2 { border-color: var(--si-warn); color: var(--si-warn); }
+  .si-progress { height: 8px; border-radius: 999px; background: var(--si-soft);
+    border: 1px solid var(--si-border); overflow: hidden; margin: 10px 0 6px; }
+  .si-progress-fill { height: 100%; width: 0%; background: var(--si-primary);
+    transition: width .25s ease; }
+  .si-progress-fill.done { background: var(--si-accent); }
+  .si-progress-fill.bad { background: var(--si-warn); }
+  .si-enhance-detail { font-size: 12px; color: var(--si-muted); white-space: pre-wrap;
+    line-height: 1.65; margin-top: 8px; }
 </style>
 
 <div class="maibot-page si-root">
@@ -118,7 +129,7 @@
       <div class="si-brand-icon" aria-hidden="true">书</div>
       <div>
         <h1 class="si-brand-title">设定库 · Bot 的自我设定条目</h1>
-        <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）· 全链路零 LLM</div>
+        <div class="si-brand-sub" id="si-sub">工具检索模式（零 hook，不自动注入）· 导入零 LLM · 关键词增强可选用模型</div>
       </div>
     </div>
     <div class="si-nav">
@@ -191,6 +202,41 @@
     <div id="si-import-list"></div>
   </section>
 
+  <section class="si-card" id="si-enhance">
+    <div class="si-card-header">
+      <h2 class="si-card-title">关键词增强（模型辅助 · 可选）</h2>
+      <div class="si-nav">
+        <span class="si-badge">只补关键词，正文永不改写</span>
+        <span class="si-badge si-badge-done">跑完可一键撤销</span>
+      </div>
+    </div>
+    <div class="si-note" style="margin-bottom:12px">
+      让模型给<strong>关键词太少</strong>的条目补几个<strong>同义说法</strong>，提升检索命中率。
+      例：正文写「雷声」，用户问「你怕打雷吗」原本查不到；补上「打雷/害怕」就命中了。
+      <strong>只补「正文里没有的说法」</strong>——搬原文词进关键词是零增益（正文本来就参与检索）。
+      正文、启用状态、常驻标记<strong>一律不动</strong>；自动标题（如「第3段·…」）才会另起一个短标题。
+      <strong>补过的条目不会重复补</strong>（重复点不重复烧 token；重启后依然记得），
+      关键词已够 <span id="si-enh-skip">5</span> 个的也自动跳过。
+      你自己改过关键词的条目会重新纳入；想全部重补就勾「强制重跑」。
+      单次最多 <span id="si-enh-max">60</span> 条，每条最多补 <span id="si-enh-keys">8</span> 个。
+      任务名 <code id="si-enh-task">utils</code>，单条超时 <span id="si-enh-timeout">30</span> 秒。
+      <strong>会消耗模型 token</strong>；在宿主配置「关键词增强」节可改参数。
+    </div>
+    <div class="si-toolbar">
+      <button type="button" class="si-btn si-btn-sm si-btn-primary" id="si-enh-start">开始增强</button>
+      <button type="button" class="si-btn si-btn-sm si-btn-danger" id="si-enh-cancel" disabled>取消</button>
+      <button type="button" class="si-btn si-btn-sm" id="si-enh-undo" disabled>撤销上次</button>
+      <label class="si-check" title="忽略「关键词已够多」的跳过规则，全库重补">
+        <input type="checkbox" id="si-enh-force"> 强制重跑
+      </label>
+      <span class="si-badge" id="si-enh-pending">待增强 —</span>
+      <span class="si-badge" id="si-enh-state">未运行</span>
+    </div>
+    <div class="si-progress"><div class="si-progress-fill" id="si-enh-bar"></div></div>
+    <div class="si-counter" id="si-enh-progress"></div>
+    <div class="si-enhance-detail" id="si-enh-detail"></div>
+  </section>
+
   <section class="si-card si-editor" id="si-editor">
     <div class="si-card-header">
       <h2 class="si-card-title" id="si-editor-title">新建条目</h2>
@@ -255,7 +301,12 @@
     // v1.10.0：一键入库（batch_save 分片 ≤60 条/次）+ 每卡勾选（picked）
     drafts: [], draftSeq: 0, importLimit: 20000, draftBusy: false,
     // v1.8.0：批量启停选中集合（按条目 id，跨刷新保留）/ 本页 id 快照 / 批量请求中
-    selected: {}, pageIds: [], batchBusy: false
+    selected: {}, pageIds: [], batchBusy: false,
+    // v1.11.0 关键词增强：后台 job + 轮询。
+    // ⚠ 轮询用 setTimeout 递归而非 setInterval：宿主每插件 WebUI 并发上限只有 2，
+    //   固定间隔会在慢响应时堆叠请求，直接把「Concurrency limit reached」打出来。
+    // enhancePolling：定时器句柄；enhanceBusy：start/undo 请求在途（防连点）。
+    enhanceTimer: null, enhanceBusy: false, enhanceState: 'idle', enhanceFails: 0
   };
   var $ = function (id) { return document.getElementById(id); };
 
@@ -292,6 +343,7 @@
     text($('si-page-label'), '第 ' + state.page + ' / ' + state.totalPages + ' 页');
     if (data.error) fail(data.error);
     applyImportConfig(data.import_assist);
+    applyEnhanceAssist(data.enhance_assist);
     // v1.8.0：快照本页 id（全选本页只作用于当前页）
     state.pageIds = (data.entries || []).map(function (entry) { return entry.id; });
     updateBatchBar();
@@ -799,6 +851,242 @@
     }).then(function () { updateImportCount(); });
   }
 
+  // ══════════════════════════════════════════ 关键词增强（v1.11.0，后台 job）
+  // 与「批量导入」的本质区别：导入是确定性规则（毫秒级、零 token），增强要调模型
+  // （秒级/条、烧 token）。所以增强必须走**后台 job + 轮询**：宿主 invoke_api
+  // 只有 10s 超时，同步跑一批必然超时，且用户看不到进度、没法中途停。
+  //
+  // 三条前端纪律：
+  // 1. 轮询用 setTimeout 递归（不用 setInterval）：宿主每插件并发上限 2，
+  //    固定间隔遇到慢响应会堆叠请求 → "Concurrency limit reached"。
+  // 2. 二次确认交给宿主 binding.confirmation 弹窗，前端**绝不自己传 confirmed**
+  //    （宿主按未声明参数拒绝 422）。用户点「取消」时宿主抛 'Action cancelled'，
+  //    这是正常路径，不当错误红条弹给用户。
+  // 3. 页面卸载/切页要停轮询（pagehide），否则 iframe 销毁后定时器还在打请求。
+
+  var ENHANCE_POLL_MS = 1200;
+  var ENHANCE_MAX_FAILS = 5;  // 连续失败上限：到点停轮询并提示，不无限重试
+
+  function stopEnhancePoll() {
+    if (state.enhanceTimer) { clearTimeout(state.enhanceTimer); state.enhanceTimer = null; }
+  }
+
+  function scheduleEnhancePoll() {
+    stopEnhancePoll();
+    state.enhanceTimer = setTimeout(function () {
+      state.enhanceTimer = null;
+      pollEnhance();
+    }, ENHANCE_POLL_MS);
+  }
+
+  // 宿主取消确认弹窗时抛的是普通 Error('Action cancelled')，不是业务失败
+  function isUserCancelled(error) {
+    var msg = String((error && error.message) || error || '');
+    return /cancel/i.test(msg) || /取消/.test(msg);
+  }
+
+  function applyEnhanceAssist(config) {
+    var info = config || {};
+    text($('si-enh-skip'), Number(info.skip_key_count) || 5);
+    text($('si-enh-max'), Number(info.max_entries) || 60);
+    text($('si-enh-keys'), Number(info.max_new_keys) || 8);
+    text($('si-enh-task'), info.task_name || 'utils');
+    text($('si-enh-timeout'), Number(info.timeout_seconds) || 30);
+    text($('si-enh-pending'), '待增强 ' + (Number(info.pending) || 0) + ' 条');
+    // 列表刷新是用户主动核实动作：重置失败计数，让停掉的轮询有机会恢复
+    state.enhanceFails = 0;
+    if (info.running && state.enhanceState !== 'running') {
+      state.enhanceState = 'running';
+      scheduleEnhancePoll();
+    }
+    // 列表回来的 assist 是权威口径（含最新落盘的快照状态）
+    $('si-enh-undo').disabled = state.enhanceBusy
+      || state.enhanceState === 'running' || !info.undo_available;
+    updateEnhanceButtons();
+  }
+
+  function updateEnhanceButtons() {
+    var running = state.enhanceState === 'running';
+    $('si-enh-start').disabled = state.enhanceBusy || running;
+    text($('si-enh-start'), running ? '增强中…' : '开始增强');
+    $('si-enh-cancel').disabled = state.enhanceBusy || !running;
+    $('si-enh-force').disabled = state.enhanceBusy || running;
+    // running 时禁用撤销：后端撤销虽会先取消 job，但让用户先明确取消更不易误操作。
+    // ⚠ 非 running 时**不要**在这里放开撤销：可用性由 undo_available 决定
+    //   （见 applyEnhanceAssist / renderEnhanceStatus），否则会点亮一个空撤销。
+    if (running) $('si-enh-undo').disabled = true;
+  }
+
+  function renderEnhanceStatus(data) {
+    var info = data || {};
+    state.enhanceState = String(info.state || 'idle');
+    var running = !!info.running;
+    var total = Number(info.total) || 0;
+    var done = Number(info.done) || 0;
+    var changed = Number(info.changed) || 0;
+    var labels = {
+      idle: '未运行', running: '进行中', finished: '已完成',
+      cancelled: '已取消', config_error: '模型配置有误', budget_stopped: '达时长上限'
+    };
+    var badge = $('si-enh-state');
+    badge.textContent = labels[state.enhanceState] || state.enhanceState;
+    badge.className = 'si-badge' + (running ? ' si-badge-run'
+      : (state.enhanceState === 'finished' ? ' si-badge-done'
+        : (state.enhanceState === 'idle' ? '' : ' si-badge-warn2')));
+
+    var bar = $('si-enh-bar');
+    var percent = total > 0 ? Math.round(done * 100 / total) : 0;
+    bar.style.width = (running || done > 0 ? percent : 0) + '%';
+    bar.className = 'si-progress-fill' + (running ? ''
+      : (state.enhanceState === 'finished' ? ' done' : (done > 0 ? ' bad' : '')));
+
+    var lines = [];
+    if (state.enhanceState !== 'idle') {
+      text($('si-enh-progress'), done + ' / ' + total + ' 条已处理（改动 ' + changed
+        + '，跳过 ' + (Number(info.skipped) || 0) + '）');
+      if (Number(info.no_gain) > 0) lines.push('· ' + info.no_gain + ' 条模型没给出可用的新说法（已保留原样）');
+      if (Number(info.remaining_candidates) > 0) {
+        lines.push('· 还有 ' + info.remaining_candidates + ' 条超出单次上限未处理，再点一次即可继续（已处理的会自动跳过）');
+      }
+      if (Number(info.failed_total) > 0) {
+        lines.push('· ' + info.failed_total + ' 条失败：' + (info.failed || []).map(function (item) {
+          return (item.title || item.id || '?') + '（' + (item.error || '未知') + '）';
+        }).join('；'));
+      }
+      if ((info.rejected || []).length) {
+        lines.push('· 已丢弃不合格建议：' + info.rejected.map(function (item) {
+          return (item.key || '?') + '（' + (item.reason || '') + '）';
+        }).join('；'));
+      }
+      if (info.note) lines.push('· ' + info.note);
+      if (info.undo_available) lines.push('· 可撤销：本次快照含 ' + (Number(info.undo_count) || 0) + ' 条改动');
+    } else {
+      text($('si-enh-progress'), '');
+    }
+    text($('si-enh-detail'), lines.join('\n'));
+    $('si-enh-undo').disabled = state.enhanceBusy || running || !info.undo_available;
+    updateEnhanceButtons();
+    return running;
+  }
+
+  // refreshList=false 用于调用方紧接着自己会 load() 的场合（初始化 / 撤销），
+  // 避免同一轮里连打两次 list 挤占并发额度（宿主每插件上限 2）。
+  function pollEnhance(refreshList) {
+    return window.maibot.query('enhance_status', {}).then(function (data) {
+      if (!data || !data.ok) {
+        // 单次失败不改状态、不清面板（可能只是抖动），下一轮再试
+        scheduleEnhancePoll();
+        return false;
+      }
+      state.enhanceFails = 0;
+      var running = renderEnhanceStatus(data);
+      if (running) { scheduleEnhancePoll(); return true; }
+      if (refreshList === false) return false;
+      // 收尾：把列表刷一遍，让新关键词立刻可见（此时 job 已结束，不占并发）
+      return load().then(function () { return false; });
+    }).catch(function () {
+      // ★ 有限重试：连续失败到上限就停手并提示，绝不无限静默轮询
+      //   （插件被卸载/宿主重启时通道已死，无限重试会一直打空请求）。
+      state.enhanceFails = (state.enhanceFails || 0) + 1;
+      if (state.enhanceFails >= ENHANCE_MAX_FAILS) {
+        stopEnhancePoll();
+        // ★ 刻意**不**把 state 改成 idle：查询失败不等于任务没在跑。
+        //   写成 idle 会点亮「开始增强」诱导用户重复触发（后端虽会拒绝，
+        //   但用户会以为可以重跑）。保持原状态，让用户先点「刷新」核实。
+        updateEnhanceButtons();
+        fail('增强进度查询连续失败，已停止刷新。请点「刷新」重试；若插件已重载，任务可能已终止。');
+        return false;
+      }
+      scheduleEnhancePoll();
+      return false;
+    });
+  }
+
+  function startEnhance() {
+    if (state.enhanceBusy || state.enhanceState === 'running') return;
+    state.enhanceBusy = true;
+    updateEnhanceButtons();
+    clearFail();
+    // ⚠ 只传 force：confirmed 由宿主按 binding.confirmation 自动附加，
+    //   插件自己传会被当未声明参数拒绝（422）。
+    return window.maibot.action('enhance_start', { force: $('si-enh-force').checked })
+      .then(function (data) {
+        if (!data || !data.ok) {
+          // 「已有任务在跑」不是错误而是状态：转入轮询即可
+          if (data && data.running) { state.enhanceState = 'running'; scheduleEnhancePoll(); return; }
+          fail((data && data.error) || '启动增强失败');
+          return;
+        }
+        state.enhanceState = 'running';
+        // ★ 立刻把面板渲染成 running：只改内部 state 的话，徽标会停在
+        //   「未运行」直到 1.2s 后首轮轮询才纠正（按钮却已显示「增强中…」，
+        //   自相矛盾）。这里用 start 的返回值打底，后续轮询覆盖。
+        // ⚠ undo_available 必须沿用当前按钮态：传 false 会把「上次遗留的
+        //   可撤销快照」按钮误灭掉（新 job 跑完才会覆盖快照）。
+        renderEnhanceStatus({
+          ok: true, running: true, state: 'running',
+          total: Number(data.total) || 0, done: 0, changed: 0,
+          skipped: Number(data.skipped) || 0,
+          remaining_candidates: Number(data.remaining_candidates) || 0,
+          failed: [], failed_total: 0, rejected: [], note: '',
+          undo_available: !$('si-enh-undo').disabled, undo_count: 0
+        });
+        scheduleEnhancePoll();
+      }).catch(function (error) {
+        if (!isUserCancelled(error)) fail(error.message || error);
+      }).then(function () {
+        state.enhanceBusy = false;
+        updateEnhanceButtons();
+      });
+  }
+
+  function cancelEnhance() {
+    if (state.enhanceBusy) return;
+    state.enhanceBusy = true;
+    updateEnhanceButtons();
+    return window.maibot.action('enhance_cancel', {}).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '取消失败'); return; }
+      stopEnhancePoll();
+      return pollEnhance();
+    }).catch(function (error) { fail(error.message || error); })
+      .then(function () { state.enhanceBusy = false; updateEnhanceButtons(); });
+  }
+
+  function undoEnhance() {
+    if (state.enhanceBusy) return;
+    state.enhanceBusy = true;
+    $('si-enh-undo').disabled = true;
+    clearFail();
+    return window.maibot.action('enhance_undo', {}).then(function (data) {
+      if (!data || !data.ok) { fail((data && data.error) || '撤销失败'); return; }
+      stopEnhancePoll();
+      // ⚠ 不能在这里把 state 写成 idle：job 结果还在 TTL 内，写成 idle 会让
+      //   面板把「本次改动 N 条」整段抹掉。真实 state 交给下面的 status 查询。
+      // ⚠ 提示必须写在所有刷新**之后**：renderEnhanceStatus 会重写明细，
+      //   load() 开头还会 clearFail()。先写提示会被这两步擦掉（踩过）。
+      // 串行 status → list：宿主每插件并发上限 2，绝不并行打两个请求。
+      return pollEnhance(false).then(load).then(function () {
+        var note = '已撤销：恢复 ' + (Number(data.restored) || 0) + ' 条的关键词与标题';
+        var detail = $('si-enh-detail');
+        text(detail, detail.textContent ? detail.textContent + '\n· ' + note : note);
+        if ((data.missing || []).length) {
+          fail('有 ' + data.missing.length + ' 条已不存在，未能恢复：' + data.missing.slice(0, 5).join('、'));
+        }
+      });
+    }).catch(function (error) {
+      if (!isUserCancelled(error)) fail(error.message || error);
+    }).then(function () {
+      state.enhanceBusy = false;
+      updateEnhanceButtons();
+    });
+  }
+
+  $('si-enh-start').addEventListener('click', startEnhance);
+  $('si-enh-cancel').addEventListener('click', cancelEnhance);
+  $('si-enh-undo').addEventListener('click', undoEnhance);
+  // 页面被销毁/切走时停轮询，避免向已关闭的通道继续发请求
+  window.addEventListener('pagehide', stopEnhancePoll);
+
   $('si-import-run').addEventListener('click', runImport);
   $('si-import-clear').addEventListener('click', function () {
     if (state.draftBusy) return;
@@ -848,7 +1136,9 @@
   window.maibot.ready.then(function () {
     var initial = (window.maibot.page && window.maibot.page.state) || {};
     if (initial.search) $('si-search').value = String(initial.search).slice(0, 120);
-    return load();
+    // 先探一次增强状态：job 活在插件进程里，刷新页面/切页回来都还在跑，
+    // 必须接上进度（否则用户以为没跑，重复点会撞「已有任务在跑」）。
+    return pollEnhance(false).then(function () { return load(); });
   }).catch(function (error) { fail(error.message || error); });
 })();
 </script>

@@ -7,7 +7,7 @@
       "id": "lorebook",
       "mode": "custom",
       "title": "设定库",
-      "description": "管理 Bot 的自我设定条目：关键词、常驻、备查与 token 预算试跑；粘贴整篇设定文档按规则批量导入（零 LLM）。条目落 data/plugins 目录，整目录替换不丢。",
+      "description": "管理 Bot 的自我设定条目：关键词、常驻、备查与 token 预算试跑；粘贴整篇设定文档按规则批量导入（零 LLM）；可选用模型批量补关键词（只补关键词，正文永不改写，可一键撤销）。条目落 data/plugins 目录，整目录替换不丢。",
       "icon": "list",
       "entry": "webui/lorebook.html",
       "layout": "document",
@@ -36,6 +36,11 @@
             "mode": { "type": "string", "choices": ["field", "paragraph", "whole"] },
             "title": { "type": "string", "max_length": 60 }
           }
+        },
+        "enhance_status": {
+          "api": "enhance_status",
+          "version": "1",
+          "parameters": {}
         }
       },
       "actions": {
@@ -116,6 +121,25 @@
             },
             "enabled": { "type": "boolean", "required": true }
           }
+        },
+        "enhance_start": {
+          "api": "enhance_start",
+          "version": "1",
+          "confirmation": "将调用模型为设定条目补关键词，会消耗 token。只补关键词与自动标题，正文不会被改写；跑完可一键撤销。确认开始？",
+          "parameters": {
+            "force": { "type": "boolean" }
+          }
+        },
+        "enhance_cancel": {
+          "api": "enhance_cancel",
+          "version": "1",
+          "parameters": {}
+        },
+        "enhance_undo": {
+          "api": "enhance_undo",
+          "version": "1",
+          "confirmation": "将恢复最近一次增强前的关键词与标题（只保留最近一次记录，撤销后无法再撤销）。确认撤销？",
+          "parameters": {}
         }
       }
     },

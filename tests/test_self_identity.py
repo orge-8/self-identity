@@ -616,10 +616,11 @@ def test_decorator_pairing_static():
     # v1.9.0：删 3 个 LLM API（lorebook_draft / lorebook_summarize / lorebook_draft_status），
     # 加 1 个纯规则导入 API（lorebook_import）⇒ API 14 → 12，组件总数 23 → 21。
     # v1.10.0：加 lorebook_batch_save（草稿一键入库）⇒ API 13，组件总数 22。
+    # v1.11.0：加增强四件套（enhance_start/status/cancel/undo）⇒ API 17，组件总数 26。
     # ⚠ 组件数变更必须完整重启 MaiBot（热重载不会重注册）。
     # ⚠ 命令名刻意不叫 lorebook_list：宿主 handler 映射是跨类型的单一 dict，
     # 与同名 API 冲突会互相覆盖（见 test_audit.py::test_component_names_are_globally_unique）。
-    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 13
+    assert len(tools) == 5 and len(commands) == 4 and len(apis) == 17
     assert {p[1] for p in tools} == {
         "search_self_information", "view_all_image", "get_self_image", "get_self_avatar",
         "verify_self_claim",
@@ -629,6 +630,7 @@ def test_decorator_pairing_static():
         "lorebook_list", "lorebook_import", "lorebook_save", "lorebook_batch_save",
         "lorebook_delete", "lorebook_toggle",
         "lorebook_preview", "lorebook_batch_toggle",
+        "enhance_start", "enhance_status", "enhance_cancel", "enhance_undo",
         "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics",
     }
     # 反向验证：LLM 三件套不得复活（删了就得删干净，不能留半截）
@@ -668,8 +670,9 @@ def test_component_registry_counts():
                      "lorebook_save", "lorebook_batch_save",
                      "lorebook_delete", "lorebook_toggle", "lorebook_preview",
                      "lorebook_batch_toggle",
+                     "enhance_start", "enhance_status", "enhance_cancel", "enhance_undo",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    assert len(components) == 22  # 5 Tool + 4 Command + 13 API（v1.10.0：+1 批量保存 API）
+    assert len(components) == 26  # 5 Tool + 4 Command + 17 API（v1.11.0：+4 增强 API）
     # ⚠ 名字集合必须与组件数**相等**：早期版本这里用 set 比较，
     # Command 与 API 同名 lorebook_list 被 set 悄悄去重（19→18）却仍然通过，
     # 真机上 WebUI 设定库页因此被路由到命令函数。唯一性另见
@@ -1093,45 +1096,42 @@ def test_plugin_gallery_tag_flow(tmp_path: Path):
         asyncio.run(plugin.on_unload())
 
 
-def test_plugin_is_llm_free_everywhere():
-    """★ v1.9.0 纪律收紧：从「LLM 只服务管理页」升级为**全链路零 LLM**。
+def test_llm_usage_is_enhance_only_and_never_touches_content():
+    """★ v1.11.0：模型能力回来了，但**只服务关键词增强**，且只补关键词。
 
-    版本演进史（写在这里，免得后人以为是回退）：
+    版本演进史（写在这里，免得后人以为是简单回退）：
     - v1.4.0：禁一切 llm.*（那时插件确实不用模型）；
-    - v1.6.0~v1.8.3：放宽为「只允许 llm.generate，且只能出现在管理 API」，
-      服务 WebUI 的 LLM 拆解 / 摘要；
-    - v1.9.0：用户要求「像记忆库一样按需检索自己的设定」⇒ 删掉 LLM 辅助，
-      检索改本地同义词 + 分层加权（search_si），导入改纯规则切分（import_si）。
+    - v1.6.0~v1.8.3：放宽为「只允许 llm.generate，只能出现在管理 API」，
+      服务 WebUI 的 LLM 拆解 / 摘要 —— **让模型生成正文**；
+    - v1.9.0：删掉 LLM 辅助（生成正文不可靠、会编造设定），检索改本地
+      同义词 + 分层加权（search_si），导入改纯规则切分（import_si）；
+    - v1.11.0：重新引入 llm.generate，但用途完全不同 —— 只给现有条目
+      **补同义关键词**，正文/开关一律不动，失败可一键撤销。
 
-    因此本条断言比 v1.4.0 更严：不只查 manifest，还 AST 扫**全部函数**
-    （不再豁免管理 API），任何 ``ctx.llm`` / ``self.ctx.llm`` 都算违规。
+    所以本条不是放宽 v1.9.0，而是换了一个更精确的边界：
+    「模型可以补检索入口，但永远不许改写设定内容」。
+    调用点唯一性由 test_audit.py::test_llm_calls_confined_to_enhance 用
+    AST 双限定强制；本条管能力面与「拆解模块不许复活」。
     """
-    import ast
     import json
 
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest["capabilities"])
     assert not [c for c in caps if c.startswith("message.")], f"仍声明消息能力：{caps}"
-    assert not [c for c in caps if c.startswith("llm.")], f"仍声明 LLM 能力：{caps}"
-    assert caps == {"config.get", "send.text", "webui.claim_upload", "personality.get_current"}, caps
+    assert [c for c in caps if c.startswith("llm.")] == ["llm.generate"], f"模型能力面越界：{caps}"
+    assert caps == {
+        "config.get", "send.text", "webui.claim_upload", "personality.get_current", "llm.generate",
+    }, caps
 
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
     assert "self.ctx.message." not in source, "源码仍在调用 message 能力"
     assert not (PLUGIN_DIR / "compare_si.py").exists(), "VLM 模块应已删除"
-    assert not (PLUGIN_DIR / "draft_si.py").exists(), "LLM 拆解模块应已删除"
+    assert not (PLUGIN_DIR / "draft_si.py").exists(), "LLM 拆解模块不许复活（生成正文不可靠）"
 
-    # AST 判定（不能文本匹配：本文件与 docstring 都会提到 ctx.llm 这个词）
-    offenders: List[str] = []
-    for path in sorted(PLUGIN_DIR.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "llm"
-            ):
-                offenders.append(f"{path.name}:{node.lineno}")
-    assert not offenders, f"源码仍在调用 ctx.llm：{offenders}"
+    # 增强模块必须是纯逻辑：零 ctx、零 IO（便于单测，也防它偷偷调模型）
+    enhance_source = (PLUGIN_DIR / "enhance_si.py").read_text(encoding="utf-8")
+    assert "self.ctx" not in enhance_source, "enhance_si.py 不许碰 ctx"
+    assert "ctx.llm" not in enhance_source, "模型调用只许在 plugin.py 的增强函数里"
 
 
 def test_no_llm_config_section_and_import_section_replaces_it():

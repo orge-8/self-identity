@@ -155,6 +155,11 @@ class LoreEntry:
     #: 内部字段：自动化，不接受用户输入（常驻 1000 / 普通 100）
     priority: int = PRIORITY_NORMAL
     source: str = "webui"
+    #: v1.11.0 内部字段：关键词增强留下的「已增强」指纹，**不接受用户输入**。
+    #: 存的是增强完成后 keys 的指纹，而不是一个布尔标记 —— 这样用户之后
+    #: 手改关键词（指纹变了）会自动重新变成待增强，不需要额外清理逻辑。
+    #: 空串 = 从未增强过（旧数据缺省即空，行为与升级前一致）。
+    enhanced_sig: str = ""
 
     @property
     def token_estimate(self) -> int:
@@ -184,6 +189,7 @@ class LoreEntry:
             "enabled": self.enabled,
             "priority": self.priority,
             "source": self.source,
+            "enhanced_sig": self.enhanced_sig,
             "token_estimate": self.token_estimate,
         }
 
@@ -236,6 +242,10 @@ def make_entry(raw: Mapping[str, Any], *, entry_id: str = "", source: str = "web
         enabled=bool(raw.get("enabled", True)),
         priority=PRIORITY_CONSTANT if constant else PRIORITY_NORMAL,
         source=str(raw.get("source") or source).strip()[:40] or source,
+        # ⚠ 刻意**不**从 raw 读 enhanced_sig：它是内部字段，WebUI 提交一律不带。
+        # 编辑已有条目时由 api_lorebook_save 显式决定是否保留（见那里的注释），
+        # 否则前端随便传个值就能把「已增强」状态刷掉或伪造出来。
+        enhanced_sig="",
     )
 
 
@@ -252,6 +262,9 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
         return None
     try:
         entry = make_entry(raw, source=str(raw.get("source") or "webui"))
+        # ★ make_entry 刻意不认 enhanced_sig（防前端伪造），但**读盘**必须保留它，
+        #   否则每次重启都把「已增强」状态清空 ⇒ 幂等跳过失效、重复烧 token。
+        entry.enhanced_sig = str(raw.get("enhanced_sig") or "")[:64]
     except EntryValidationError:
         # 读盘容错：脏字段不该让整个设定库失效，退到最小可用形态。
         # v1.9.0：旧字段（group/order/scan_depth/secondary_*）在此静默忽略，
@@ -267,6 +280,7 @@ def parse_entry(raw: Any, log: Optional[LogFn] = None) -> Optional[LoreEntry]:
             enabled=bool(raw.get("enabled", True)),
             priority=PRIORITY_CONSTANT if constant else PRIORITY_NORMAL,
             source=str(raw.get("source") or "webui").strip()[:40] or "webui",
+            enhanced_sig=str(raw.get("enhanced_sig") or "")[:64],
         )
         if not _ID_RE.match(entry.id):
             entry.id = new_entry_id()

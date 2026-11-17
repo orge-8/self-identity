@@ -16,7 +16,9 @@
 
 import asyncio
 import copy
+import json
 import logging
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -28,8 +30,11 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from pydantic import field_validator
 
 if __package__:  # 包式加载（Runner 真机）
-    from . import fetch_si, gallery_si, identity_si, imageio_si, import_si, lorebook_si, search_si
+    from . import (
+        enhance_si, fetch_si, gallery_si, identity_si, imageio_si, import_si, lorebook_si, search_si,
+    )
 else:  # 平铺兜底（脚本直跑/本地测试）
+    import enhance_si
     import fetch_si
     import gallery_si
     import identity_si
@@ -42,7 +47,7 @@ else:  # 平铺兜底（脚本直跑/本地测试）
 PLUGIN_ID = "org.mai-mai.self-identity"
 
 #: 配置版本（1.2.3+ 硬性要求；与 PluginSectionConfig.config_version 同步）
-SUPPORTED_CONFIG_VERSION = "1.10.0"
+SUPPORTED_CONFIG_VERSION = "1.11.0"
 
 #: 人设图目录默认值（插件目录相对路径）
 DEFAULT_IMAGE_DIR = "self_image"
@@ -97,7 +102,7 @@ def webui_thumb_char_budget(page_size: int = WEBUI_GALLERY_PAGE_SIZE) -> int:
     usable = max(0, WEBUI_PAYLOAD_BUDGET_BYTES - WEBUI_PAYLOAD_META_RESERVE)
     return max(WEBUI_THUMB_MIN_CHARS, min(WEBUI_THUMB_MAX_CHARS, usable // count))
 
-#: ★ v1.9.0：**LLM 辅助已整体移除**（拆解/摘要/后台 job 全部删掉）。
+#: ★ v1.9.0：**LLM 辅助拆解/摘要已整体移除**（那次删的是「让模型拆文档」）。
 #:
 #: 为什么删：真机连续三轮报错（空回复 → 思考耗尽预算 → 思考碎片被当答案）
 #: 都源自「让模型把文档拆成条目」这件事本身不可靠；而用户的真实痛点是
@@ -105,15 +110,52 @@ def webui_thumb_char_budget(page_size: int = WEBUI_GALLERY_PAGE_SIZE) -> int:
 #: 现在改为：规则切分导入（确定性、零 token）+ 本地语义检索（同义词 +
 #: 分层加权 + 单字兜底，实测 6/6 命中）。
 #:
-#: 由此插件回到**全链路零 LLM**：不再声明 llm.generate 能力，
-#: 不再有后台任务、job 表、轮询取件，也不受宿主 WebUI 10s 硬墙影响
-#: （所有 API 都是纯内存/纯规则计算，毫秒级返回）。
+#: ★ v1.11.0：**LLM 以「关键词增强」的身份回来了，但与拆解是两件事**：
+#: - 拆解（已删）：让模型**生成条目正文** ⇒ 会编造事实、不可靠；
+#: - 增强（本版）：条目正文**已由规则切分/用户写好且永不改写**，
+#:   模型只补 ``keys`` 检索入口词（同义/口语说法）。正文不动 ⇒ 不会人设漂移。
+#:
+#: 为什么值得引入（真实 rank_entries 打分实测）：内置 56 组同义词表覆盖不到
+#: 长尾说法。「怕的东西/雷声」条目问「你怕打雷吗」只有 13.5 分（阈值 15 被滤），
+#: 补「打雷/害怕/下雨」后三问全 30 分命中。**注意：补原文已有的词零增益**
+#: （正文层本来就匹配原文词），有效性全在「原文没有的说法」上。
+#:
+#: 因此本版恢复 ``llm.generate`` 能力（caps 4→5），但严格限定：
+#: 只有 ``enhance_si`` 相关的增强函数可以碰 ctx.llm（AST 守卫按
+#: **文件+函数**双限定，见 tests/test_audit.py），检索/导入/命令全链路仍零 LLM。
+#: 增强走**后台 job + 轮询**：宿主 WebUI action 有 10s 硬墙
+#: （``webui_extensions.py:230`` timeout_ms=10000），同步调模型必然超时。
 #:
 #: 单次导入的文档字数上限（纯规则切分，无 token 成本，只防超大粘贴）
 MAX_IMPORT_CHARS = 20000
 
 #: 单次导入最多产出几条草稿（防一次粘贴切出上百条淹没审阅列表）
 MAX_IMPORT_ENTRIES = 60
+
+# ── 关键词增强（v1.11.0）────────────────────────────────────────
+#: 单条模型调用的 RPC 超时默认值。
+#:
+#: ⚠ 这个预算覆盖宿主**整条模型回退链**（模型数 × Provider超时 × 重试次数），
+#: 不是单个模型的超时（runtime-gotchas §69.1）。调大它治不了 Provider 不可达，
+#: 治本在宿主模型配置里。默认 30s：增强提示词短、输出只要几个词，
+#: 正常几秒就回；给 30s 是给抖动留余量，不是给长思考留余量。
+DEFAULT_ENHANCE_TIMEOUT_SECONDS = 30
+
+#: job 总时长上限默认值（0 = 不限，靠用户手动取消）。
+#: 单次 ≤60 条、正常每条几秒 ⇒ 几分钟跑完，默认不设硬上限。
+DEFAULT_ENHANCE_BUDGET_SECONDS = 0
+
+#: 增强 job 结果的内存保留时长（秒）。job 不做持久化/断点续跑：
+#: 已增强的条目**逐条原子落盘**，重启不丢数据；重启后重点一次按钮，
+#: 「幂等跳过」会自动只跑剩下的（效果等同续跑，且零进度文件、无失效判定）。
+ENHANCE_JOB_TTL_SECONDS = 600
+
+#: 撤销快照文件名（落 data_dir，只留最近 1 次；重启后仍可撤销）
+ENHANCE_UNDO_FILENAME = "enhance_undo.json"
+
+#: 增强默认使用的宿主模型任务名。宿主 ``_DEFAULT_PLUGIN_LLM_TASK = "utils"``
+#: （capabilities/core.py:12），留空也走它；显式写出来便于用户改。
+DEFAULT_ENHANCE_TASK = "utils"
 
 logger = logging.getLogger(f"plugin.{PLUGIN_ID}")
 
@@ -136,6 +178,26 @@ def _unavailable_result(reason: str, **extra: Any) -> Dict[str, Any]:
     result: Dict[str, Any] = {"success": False, "content": str(reason or "功能暂时不可用。")}
     result.update(extra)
     return result
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """原子写 JSON（与 ``lorebook_si.save_lorebook`` 同口径：tmp + os.replace）。
+
+    撤销快照也必须是原子写：写一半被杀会留下坏文件，而坏快照意味着
+    「用户以为能撤销，实际撤不了」。
+    """
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def _move_file(source: Path, destination: Path) -> None:
@@ -324,6 +386,78 @@ class ImportSectionConfig(PluginConfigBase):
     )
 
 
+class EnhanceSectionConfig(PluginConfigBase):
+    """关键词增强（v1.11.0，**唯一用到模型的功能**）。
+
+    给已入库条目补「检索入口词」：用户会问「打雷」而设定原文写「雷声」，
+    内置同义词表覆盖不到这类长尾说法，交给模型补。
+    **正文永不改写**，标题只在「第N段」这类无意义自动标题时建议新名。
+
+    执行方式：WebUI 点按钮 → 后台 job 逐条串行 → 前端轮询进度。
+    为什么不放在按钮里同步做：宿主 WebUI action 有 10s 硬墙
+    （``webui_extensions.py:230``），同步调模型必然超时。
+    """
+
+    __ui_label__ = "关键词增强"
+    __ui_icon__ = "sparkles"
+    __ui_order__ = 8
+
+    task_name: str = Field(
+        default=DEFAULT_ENHANCE_TASK,
+        description=(
+            "增强使用的宿主模型**任务名**（不是具体模型名）。"
+            "必须是宿主模型配置里已存在的任务名，否则整个 job 会立即中止并提示"
+            "「未找到名为 xxx 的模型配置」。留空 = 用宿主默认任务（utils）"
+        ),
+    )
+    timeout_seconds: int = Field(
+        default=DEFAULT_ENHANCE_TIMEOUT_SECONDS,
+        ge=5,
+        le=300,
+        description=(
+            "单条调用的超时秒数。⚠ 这是宿主**整条模型回退链**的总预算"
+            "（模型数 × 每模型超时 × 重试次数），不是单个模型的超时。"
+            "超时的条目记为失败并跳过，不影响后面的条目。"
+            "Provider 本身不可达时调大这里没用，要改宿主的模型配置"
+        ),
+    )
+    budget_seconds: int = Field(
+        default=DEFAULT_ENHANCE_BUDGET_SECONDS,
+        ge=0,
+        le=7200,
+        description=(
+            "整个增强任务的总时长上限（秒），0 = 不限（靠手动取消）。"
+            "到点主动停手，已完成的条目保留"
+        ),
+    )
+    max_entries: int = Field(
+        default=enhance_si.MAX_ENHANCE_ENTRIES,
+        ge=1,
+        le=enhance_si.MAX_ENHANCE_ENTRIES,
+        description=(
+            "单次增强最多处理几条（与单次导入上限同值）。"
+            "全库更多条目时分多次点——已增强的会被自动跳过，不会重复烧 token"
+        ),
+    )
+    skip_key_count: int = Field(
+        default=enhance_si.DEFAULT_SKIP_KEY_COUNT,
+        ge=1,
+        le=lorebook_si.MAX_KEYS,
+        description=(
+            "幂等跳过阈值：条目已有这么多关键词就不再增强（省 token）。"
+            "★ 这是「重启后接着跑」的实现方式：判定看条目**当前状态**，"
+            "所以撤销后、改正文清空关键词后都会自动重新纳入。"
+            "想强制重跑可在 WebUI 勾「强制重跑」"
+        ),
+    )
+    max_new_keys: int = Field(
+        default=enhance_si.MAX_NEW_KEYS_PER_ENTRY,
+        ge=1,
+        le=enhance_si.MAX_NEW_KEYS_PER_ENTRY,
+        description="单条最多补几个新关键词（防模型一次吐几十个把关键词灌满噪声）",
+    )
+
+
 class ProfileSectionConfig(PluginConfigBase):
     """身份档案（v1.5.0：作为设定库的**常驻条目**来源，不再渲染人设卡片）。
 
@@ -420,6 +554,7 @@ class SelfIdentityConfig(PluginConfigBase):
     #: 统一 import_ 后读、写、校验全链路一致；用户在配置页看到的是中文标签
     #: 「批量导入」，不会接触到这个内部节名。
     import_: ImportSectionConfig = Field(default_factory=ImportSectionConfig)
+    enhance: EnhanceSectionConfig = Field(default_factory=EnhanceSectionConfig)
 
 
 
@@ -453,6 +588,12 @@ class SelfIdentityPlugin(MaiBotPlugin):
         # ── WebUI 缩略图缓存（v1.7.0，**仅内存**，重启即丢）
         #: (image_id, mtime, 字符配额) → data URL；OrderedDict 做 LRU 淘汰
         self._thumb_cache: "OrderedDict[Tuple[str, float, int], str]" = OrderedDict()
+        # ── 关键词增强 job（v1.11.0，**仅内存**，不持久化、不做断点续跑）
+        #: 当前 job（同一时刻只允许一个：重复点直接拒绝，防并发烧 token）。
+        #: 已增强的条目逐条原子落盘 ⇒ 重启不丢数据；重启后重点一次按钮，
+        #: 「幂等跳过」自动只跑剩下的（效果等同续跑，零进度文件）。
+        self._enhance_job: Optional[Dict[str, Any]] = None
+        self._enhance_task: Optional[asyncio.Task] = None
 
     # ---------------------------------------------------------- 配置注入防御
 
@@ -586,14 +727,18 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "on_load 执行异常（插件继续运行）：%s: %s", type(exc).__name__, exc)
 
     async def on_unload(self) -> None:
-        """插件卸载：清空内存状态（磁盘缓存按 TTL 自然过期，不清理）。
+        """插件卸载：先取消增强 job，再清空内存状态。
 
-        v1.9.0：全链路零 LLM、零后台任务——卸载不再需要取消任何任务。
+        v1.11.0：增强 job 回来了 ⇒ 卸载**必须取消它**，否则任务会留成僵尸
+        继续占宿主模型配额（runtime-gotchas §70.2）。已完成的条目已逐条
+        落盘，取消不丢数据；撤销快照也在磁盘上，重启后仍可撤销。
         """
+        await self._cancel_enhance_job("插件卸载")
         self._gallery = []
         self._avatar_cache = None
         self._book = None
         self._thumb_cache.clear()
+        self._enhance_job = None
         self._log("info", "自我设定库已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
@@ -1547,11 +1692,312 @@ class SelfIdentityPlugin(MaiBotPlugin):
             self._log("error", "cmd_lorebook_entries 异常：%s: %s", type(exc).__name__, exc)
             return await self._reply(kwargs, f"读取设定库失败：{type(exc).__name__}: {exc}")
 
+    # ══════════════════════════════════════════════════════════ 关键词增强 job（v1.11.0）
+    #
+    # ★ 这里是**全插件唯一**允许碰 ctx.llm 的区域（AST 守卫按文件+函数双限定）。
+    #
+    # 为什么必须是后台 job：宿主 WebUI action 路径硬编码 10s 超时
+    # （``webui/routers/plugin/webui_extensions.py:230`` invoke_api(timeout_ms=10000)
+    # ＋外层 wait_for(11)），且每插件 WebUI 并发上限 2。同步调模型必然超时。
+    # 所以 start 只**登记并起任务**后立即返回（毫秒级），进度靠 status 轮询。
+    #
+    # 不做断点续跑（已评估否决）：已增强条目逐条原子落盘 ⇒ 重启不丢数据；
+    # 「幂等跳过」按条目**当前 keys 数量**判定 ⇒ 重启后重点一次只跑剩下的，
+    # 效果等同续跑，但不需要进度文件、不需要失效判定、与撤销天然兼容。
+
+    def _enhance_config(self) -> Dict[str, int]:
+        """读取并夹取增强配置（运行期夹取，不依赖配置默认值）。
+
+        ⚠ 为什么在运行期夹取而不是只靠 Field(ge/le)：已部署实例的
+        ``config.toml`` 首跑落盘后**不再跟随插件升级**，旧值可能越界。
+        """
+        cfg = self.config.enhance
+        return {
+            "timeout_seconds": max(5, min(int(cfg.timeout_seconds or DEFAULT_ENHANCE_TIMEOUT_SECONDS), 300)),
+            "budget_seconds": max(0, min(int(cfg.budget_seconds or 0), 7200)),
+            "max_entries": max(1, min(int(cfg.max_entries or enhance_si.MAX_ENHANCE_ENTRIES),
+                                      enhance_si.MAX_ENHANCE_ENTRIES)),
+            "skip_key_count": max(1, min(int(cfg.skip_key_count or enhance_si.DEFAULT_SKIP_KEY_COUNT),
+                                         lorebook_si.MAX_KEYS)),
+            "max_new_keys": max(1, min(int(cfg.max_new_keys or enhance_si.MAX_NEW_KEYS_PER_ENTRY),
+                                       enhance_si.MAX_NEW_KEYS_PER_ENTRY)),
+        }
+
+    def _enhance_assist(self, entries: List[Any]) -> Dict[str, Any]:
+        """增强面板参数 + 待增强规模（纯本地计算，零 token）。"""
+        options = self._enhance_config()
+        pending = sum(
+            1 for entry in entries
+            if not enhance_si.should_skip(entry, skip_key_count=int(options["skip_key_count"]))
+        )
+        undo = self._load_undo()
+        return {
+            "task_name": str(self.config.enhance.task_name or DEFAULT_ENHANCE_TASK),
+            "max_entries": int(options["max_entries"]),
+            "skip_key_count": int(options["skip_key_count"]),
+            "timeout_seconds": int(options["timeout_seconds"]),
+            "budget_seconds": int(options["budget_seconds"]),
+            "max_new_keys": int(options["max_new_keys"]),
+            "pending": pending,
+            "running": self._enhance_job_alive(),
+            "undo_available": bool(undo),
+            "undo_count": int((undo or {}).get("count") or 0),
+        }
+
+    def _enhance_job_alive(self) -> bool:
+        """当前是否有正在跑的增强 job（同一时刻只允许一个）。
+
+        ⚠ 必须同时看任务对象：取消路径下 worker 的 finally 已跑完、但
+        ``state`` 要等取消方写（避免覆盖取消原因），这中间只看 state
+        会误判成「还在跑」。任务已结束就是结束了。
+        """
+        job = self._enhance_job
+        if not job or job.get("state") != "running":
+            return False
+        task = self._enhance_task
+        return bool(task is not None and not task.done())
+
+    def _prune_enhance_job(self) -> None:
+        """过期 job 结果清出内存（跑完的结果只留 TTL 时长供前端取件）。"""
+        job = self._enhance_job
+        if job is None or job.get("state") == "running":
+            return
+        finished = float(job.get("finished_at") or 0.0)
+        if finished and time.time() - finished > ENHANCE_JOB_TTL_SECONDS:
+            self._enhance_job = None
+
+    async def _cancel_enhance_job(self, reason: str) -> bool:
+        """取消正在跑的 job；已完成的条目保留（逐条已落盘）。
+
+        返回是否真的取消了一个在跑的任务。``CancelledError`` 由 worker
+        原样上抛，统计由**发起取消的一方**（本函数）记，避免双记。
+        """
+        task = self._enhance_task
+        job = self._enhance_job
+        if task is None or task.done() or not self._enhance_job_alive():
+            return False
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - 取消收尾异常不该拖垮调用方
+            self._log("warning", "增强 job 取消收尾异常：%s: %s", type(exc).__name__, exc)
+        if job is not None:
+            job["state"] = "cancelled"
+            job["finished_at"] = time.time()
+            job["note"] = f"已取消（{reason}）；已完成的条目保留"
+        self._enhance_task = None
+        self._log("info", "关键词增强已取消（%s）：已完成 %s 条",
+                  reason, (job or {}).get("done", 0))
+        return True
+
+    def _undo_path(self) -> Path:
+        return self._data_dir() / ENHANCE_UNDO_FILENAME
+
+    def _load_undo(self) -> Optional[Dict[str, Any]]:
+        """读撤销快照；坏文件/不存在都返回 None（**不当成空快照静默覆盖**）。"""
+        path = self._undo_path()
+        try:
+            if not path.is_file():
+                return None
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            self._log("warning", "撤销快照不可读（忽略）：%s: %s", type(exc).__name__, exc)
+            return None
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("items"), list):
+            return None
+        return dict(raw)
+
+    async def _save_undo(self, items: List[Dict[str, Any]], *, job_id: str) -> bool:
+        """写撤销快照（原子写，只留最近 1 次；新增强覆盖旧快照）。"""
+        if not items:
+            return True  # 没有任何改动就不必留快照
+        payload = {
+            "job_id": job_id,
+            "created_at": time.time(),
+            "count": len(items),
+            "items": items,
+        }
+        path = self._undo_path()
+        try:
+            await asyncio.to_thread(_write_json_atomic, path, payload)
+        except OSError as exc:
+            self._log("warning", "撤销快照写盘失败（增强结果仍已落盘）：%s", exc)
+            return False
+        return True
+
+    async def _generate_enhance(self, prompt: str, *, timeout_seconds: int, task_name: str) -> Dict[str, Any]:
+        """调模型产出增强建议（**唯一**的 ctx.llm 调用点）。
+
+        超时口径（runtime-gotchas §69/§70）：
+        - ``timeout_ms`` 交给 SDK 设置本次 RPC 传输超时（``call_capability``
+          的具名参数，不会混进业务 args）；
+        - 插件侧 ``wait_for`` 是内层闸，**必须比 RPC 层短**，否则外层先断、
+          抛的是 RPC 异常而非 asyncio.TimeoutError，日志会把病因带偏。
+          这里内层 = timeout_seconds，RPC = timeout_seconds + 5s 余量。
+        """
+        rpc_ms = int(timeout_seconds + 5) * 1000
+        return await asyncio.wait_for(
+            self.ctx.llm.generate(
+                prompt,
+                task_name=str(task_name or DEFAULT_ENHANCE_TASK),
+                timeout_ms=rpc_ms,
+            ),
+            timeout=timeout_seconds,
+        )
+
+    async def _enhance_worker(self, job_id: str, entry_ids: List[str], options: Dict[str, Any]) -> None:
+        """后台逐条增强：**按单元隔离** + 总预算 + 取消原样上抛。
+
+        纪律（runtime-gotchas §69.3，better-diary 真机踩出来的）：
+        - 循环体必须按单元 try/except，否则第一条抛异常后面全做不了；
+        - ``CancelledError`` 必须原样上抛，否则卸载时取消不掉；
+        - 只对**超时类**失败继续（网络抖动性质），格式类失败不重试；
+        - **配置类错误立刻中止整个 job**：任务名写错时逐条试 60 次
+          只会烧 60 次无效调用，还把真正病因埋在 60 条失败里。
+          ⚠ 宿主把配置错误当**返回值**给出（core.py:759），不抛异常。
+        """
+        job = self._enhance_job
+        if job is None:
+            return
+        started = time.time()
+        snapshots: List[Dict[str, Any]] = []
+        budget_seconds = int(options["budget_seconds"])
+        # ★ 终态与统计必须**一次性原子发布**（本轮实测踩出来的竞态）：
+        # 早先实现在 for...else 里先把 state 写成 finished，再到 finally 里
+        # 写 changed/finished_at。前端轮询看到 state≠running 就停止轮询，
+        # 于是可能读到「已完成但 changed=0」的半截状态（实测复现）。
+        # 现在：过程只记局部变量，收尾算完所有统计后**最后**才写 state。
+        final_state, final_note = "finished", "全部处理完成"
+        cancelled = False
+        try:
+            for index, entry_id in enumerate(entry_ids):
+                # 总预算：到点主动停手，剩余条目留给下次（幂等跳过会接上）
+                if budget_seconds and time.time() - started > budget_seconds:
+                    final_state = "budget_stopped"
+                    final_note = f"已达总时长上限 {budget_seconds}s，剩余 {len(entry_ids) - index} 条未处理"
+                    self._log("warning", "关键词增强达总预算 %ds，已处理 %d/%d 条",
+                              budget_seconds, index, len(entry_ids))
+                    break
+                job["current"] = entry_id
+                try:
+                    await self._enhance_one(entry_id, options, snapshots)
+                except asyncio.CancelledError:
+                    raise  # ★ 原样上抛：统计由取消方记
+                except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
+                    reason = f"{type(exc).__name__}: {exc}"
+                    job["failed"].append({"id": entry_id, "error": reason})
+                    if enhance_si.is_config_error(str(exc)):
+                        final_state = "config_error"
+                        final_note = f"模型配置不可用，已中止：{exc}"
+                        self._log("error", "关键词增强中止（模型配置问题）：%s", exc)
+                        break
+                    self._log("warning", "增强条目 %s 失败（跳过，继续后面）：%s", entry_id, reason)
+                finally:
+                    job["done"] = index + 1
+        except asyncio.CancelledError:
+            cancelled = True
+            final_state, final_note = "cancelled", "已取消；已完成的条目保留"
+            raise
+        except Exception as exc:  # noqa: BLE001 - worker 顶层兜底，绝不静默
+            final_state = "error"
+            final_note = f"任务异常终止：{type(exc).__name__}: {exc}"
+            self._log("error", "关键词增强任务异常：%s: %s", type(exc).__name__, exc)
+        finally:
+            # 快照先落盘（取消路径也要保住，否则撤销不了已改的条目）
+            undo_ok = await self._save_undo(snapshots, job_id=job_id)
+            job["changed"] = len(snapshots)
+            job["undo_saved"] = undo_ok
+            job["finished_at"] = time.time()
+            job["current"] = ""
+            job["note"] = final_note
+            self._enhance_task = None
+            # ★ state 最后写：写完这一刻前端才认为结束，此时统计已全部就绪。
+            # 取消路径由 _cancel_enhance_job 负责写 state（它 await 本任务，
+            # 那时本 finally 已跑完），这里不抢先写以免覆盖它的取消原因。
+            if not cancelled:
+                job["state"] = final_state
+            self._log(
+                "info",
+                "关键词增强结束（%s）：改动 %d 条，跳过 %d 条，失败 %d 条，耗时 %.1fs",
+                final_state, len(snapshots), job.get("skipped", 0),
+                len(job.get("failed") or []), time.time() - started,
+            )
+
+    async def _enhance_one(
+        self, entry_id: str, options: Dict[str, Any], snapshots: List[Dict[str, Any]]
+    ) -> None:
+        """增强单条：调模型 → 解析净化 → 改 keys → **立即原子落盘**。
+
+        落盘失败时把内存改回快照（不留「内存改了盘上没改」的半截状态）。
+        """
+        job = self._enhance_job
+        async with self._book_lock:
+            book = self._book
+            entry = book.find(entry_id) if book is not None else None
+        if entry is None:
+            raise ValueError(f"条目不存在（可能已被删除）：{entry_id}")
+        prompt = enhance_si.build_prompt(entry, max_keys=int(options["max_new_keys"]))
+        result = await self._generate_enhance(
+            prompt, timeout_seconds=int(options["timeout_seconds"]), task_name=str(options["task_name"]),
+        )
+        # ★ 宿主把失败当返回值给出（core.py:759），必须判 success 而不是只 catch
+        if not isinstance(result, Mapping) or not result.get("success"):
+            error = str((result or {}).get("error") or "模型未返回成功结果")
+            if enhance_si.is_config_error(error):
+                raise ValueError(error)  # 交给 worker 中止整个 job
+            raise ValueError(f"模型调用失败：{error}")
+        suggestion = enhance_si.parse_suggestion(
+            str(result.get("response") or ""), entry, max_keys=int(options["max_new_keys"]),
+        )
+        if job is not None and suggestion.rejected:
+            job["rejected"].extend(suggestion.rejected[:3])
+        if suggestion.is_empty:
+            if job is not None:
+                job["no_gain"] = int(job.get("no_gain", 0)) + 1
+            # ★ 无增益也要打「已增强」指纹并落盘：模型已经为这条花过 token，
+            #   不打标记的话下次点增强会**再问一遍同一条**（实测踩到的重复烧
+            #   token 缺口）。关键词没变 ⇒ 指纹按现有 keys 计算，语义仍是
+            #   「这套词已经问过模型了」。不进 snapshots：没有改动可撤销。
+            async with self._book_lock:
+                book = self._book
+                target = book.find(entry_id) if book is not None else None
+                if target is None:
+                    raise ValueError(f"条目在增强期间被删除：{entry_id}")
+                previous_sig = target.enhanced_sig
+                target.enhanced_sig = enhance_si.keys_signature(target.keys)
+                ok, error = await self._save_book()
+                if not ok:
+                    target.enhanced_sig = previous_sig
+                    raise ValueError(error or "设定库写盘失败")
+            return
+        async with self._book_lock:
+            book = self._book
+            target = book.find(entry_id) if book is not None else None
+            if target is None:
+                raise ValueError(f"条目在增强期间被删除：{entry_id}")
+            snapshot = enhance_si.apply_suggestion(target, suggestion)
+            ok, error = await self._save_book()
+            if not ok:
+                # 写盘失败：内存回滚，绝不留下与磁盘不一致的状态
+                # ⚠ 指纹也要回滚，否则内存里「已增强」而盘上没有 ⇒ 重启后判定漂移
+                target.keys = tuple(snapshot["keys"])
+                target.title = snapshot["title"]
+                target.enhanced_sig = snapshot["enhanced_sig"]
+                raise ValueError(error or "设定库写盘失败")
+        snapshots.append(snapshot)
+
     # ══════════════════════════════════════════════════════════ WebUI API（v1.5.0）
     #
     # 边界说明（宿主 1.4.5 源码核实）：
-    # - 这些 API 只经 ``webui.json`` 声明的 binding 暴露，宿主 dashboard 已带登录态；
-    #   插件侧不再重复鉴权（也拿不到 QQ 身份）。命令侧的 admin_ids 与此无关。
+    # - 这些 API 只经 ``webui.json`` 声明的 binding 暴露。**宿主已强制登录**：
+    #   ``host/proxy.py:114`` BotProxy.http 先 _require_session()，未登录 401；
+    #   另有 IP 白名单（默认 127.0.0.1）与 AntiCrawlerMiddleware。
+    #   但宿主**不传调用者身份**（webui_extensions.py:230 只传 args/confirmed）
+    #   ⇒ 插件拿不到 QQ 号，无法复用命令侧的 admin_ids 鉴权。
+    #   烧 token 的增强入口因此改用宿主原生 ``confirmation`` 二次确认
+    #   ＋「同一时刻只允许一个 job」双闸（Q10 决策）。
     # - 返回体经宿主 ``validate_json(max_bytes=512*1024)``：单页最多 12 张缩略图，
     #   每张 data URL ≤ 24000 字符，条目列表分页，避免 502。
     # - 结构化参数（array/object）必须在 webui.json 声明 structured_arguments。
@@ -1620,6 +2066,10 @@ class SelfIdentityPlugin(MaiBotPlugin):
                     "reference_chars": int(import_cfg.reference_chars or import_si.REFERENCE_MIN_CHARS),
                     "modes": list(import_si.IMPORT_MODES),
                 },
+                # v1.11.0：增强面板参数随列表下发（不另开 query，
+                # 宿主 WebUI 每插件并发上限只有 2）。
+                # pending = 按当前幂等阈值还有多少条值得增强，让用户点前就知道规模。
+                "enhance_assist": self._enhance_assist(entries),
             }
         except Exception as exc:  # noqa: BLE001
             self._log("error", "api_lorebook_list 异常：%s: %s", type(exc).__name__, exc)
@@ -1697,6 +2147,13 @@ class SelfIdentityPlugin(MaiBotPlugin):
                 # 身份条目也是如此——否则 _sync_profile_entry 会在下次配置热重载时
                 # 把用户的手改内容冲掉（source 仍是 profile 就会被覆盖）。
                 parsed = lorebook_si.make_entry(raw, entry_id=entry_id, source="webui")
+                # ★ v1.11.0：编辑已有条目时保留「已增强」指纹，但**仅当关键词没变**。
+                #   make_entry 刻意不认这个内部字段（防前端伪造），所以在这里显式搬。
+                #   用户改了关键词 ⇒ 指纹留空 ⇒ 该条目重新变成待增强（符合直觉：
+                #   我自己重写了关键词，下次增强应该按新词再补一遍）。
+                if existing is not None and existing.enhanced_sig:
+                    if enhance_si.keys_signature(parsed.keys) == enhance_si.keys_signature(existing.keys):
+                        parsed.enhanced_sig = existing.enhanced_sig
                 if existing is None:
                     book.entries.append(parsed)
                 else:
@@ -1861,6 +2318,194 @@ class SelfIdentityPlugin(MaiBotPlugin):
             if not ok:
                 return {"ok": False, "error": error}
             return {"ok": True, "changed": changed, "missing": missing, "enabled": bool(enabled)}
+
+    @API("enhance_start", description="启动关键词增强后台任务（消耗模型 token）", version="1")
+    async def api_enhance_start(self, force: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        """登记增强 job 并立即返回（毫秒级，绝不在此同步调模型）。
+
+        - **同一时刻只允许一个 job**：已有在跑的直接拒绝（防并发烧 token）；
+        - 二次确认由宿主 ``binding.confirmation`` 弹窗（前端不许自己传 confirmed）；
+        - 候选 = 全库条目按「幂等跳过」过滤后的前 N 条（N ≤ 60）；
+        - ``force=True`` 忽略跳过阈值强制重跑（用户手写过关键词的条目也重补）。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        self._prune_enhance_job()
+        if self._enhance_job_alive():
+            job = self._enhance_job or {}
+            return {
+                "ok": False,
+                "error": "已有增强任务在跑，请等它结束或先取消",
+                "job_id": job.get("job_id", ""),
+                "running": True,
+            }
+        try:
+            options = self._enhance_config()
+            options["task_name"] = str(self.config.enhance.task_name or DEFAULT_ENHANCE_TASK).strip()
+            forced = bool(force)
+            candidates = [
+                entry for entry in self._entries()
+                if not enhance_si.should_skip(
+                    entry, skip_key_count=int(options["skip_key_count"]), force=forced,
+                )
+            ]
+            skipped = len(self._entries()) - len(candidates)
+            selected = candidates[: int(options["max_entries"])]
+            if not selected:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"没有需要增强的条目（{skipped} 条已跳过：已增强过、关键词已够多、"
+                        "正文为空或已停用）。想重补请勾「强制重跑」"
+                    ),
+                    "skipped": skipped,
+                }
+            job_id = f"enh-{int(time.time() * 1000)}"
+            self._enhance_job = {
+                "job_id": job_id,
+                "state": "running",
+                "total": len(selected),
+                "done": 0,
+                "changed": 0,
+                "skipped": skipped,
+                "no_gain": 0,
+                "remaining_candidates": max(0, len(candidates) - len(selected)),
+                "failed": [],
+                "rejected": [],
+                "current": "",
+                "note": "",
+                "forced": forced,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+            }
+            self._enhance_task = asyncio.create_task(
+                self._enhance_worker(job_id, [entry.id for entry in selected], options)
+            )
+            self._log(
+                "info", "关键词增强已启动：%d 条待处理（跳过 %d 条），任务名=%s，单条超时=%ds",
+                len(selected), skipped, options["task_name"], options["timeout_seconds"],
+            )
+            return {
+                "ok": True, "job_id": job_id, "total": len(selected),
+                "skipped": skipped, "running": True,
+                "remaining_candidates": max(0, len(candidates) - len(selected)),
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_enhance_start 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("enhance_status", description="查询关键词增强进度", version="1")
+    async def api_enhance_status(self, **kwargs: Any) -> Dict[str, Any]:
+        """轮询进度（纯内存读，毫秒级）。
+
+        随进度下发 ``undo_available``：前端据此决定是否显示撤销按钮，
+        不另开 query（宿主 WebUI 每插件并发上限只有 2）。
+        """
+        del kwargs
+        self._prune_enhance_job()
+        undo = self._load_undo()
+        job = self._enhance_job
+        if job is None:
+            return {
+                "ok": True, "running": False, "state": "idle",
+                "total": 0, "done": 0, "changed": 0, "skipped": 0,
+                "failed": [], "rejected": [], "note": "",
+                "undo_available": bool(undo), "undo_count": int((undo or {}).get("count") or 0),
+            }
+        return {
+            "ok": True,
+            "running": job.get("state") == "running",
+            "job_id": job.get("job_id", ""),
+            "state": job.get("state", ""),
+            "total": int(job.get("total") or 0),
+            "done": int(job.get("done") or 0),
+            "changed": int(job.get("changed") or 0),
+            "skipped": int(job.get("skipped") or 0),
+            "no_gain": int(job.get("no_gain") or 0),
+            "remaining_candidates": int(job.get("remaining_candidates") or 0),
+            # 失败/丢弃明细只回前若干条：返回体上限 512KiB，且用户只需看到代表性原因
+            "failed": list(job.get("failed") or [])[:5],
+            "failed_total": len(job.get("failed") or []),
+            "rejected": list(job.get("rejected") or [])[:5],
+            "note": str(job.get("note") or ""),
+            "undo_available": bool(undo),
+            "undo_count": int((undo or {}).get("count") or 0),
+        }
+
+    @API("enhance_cancel", description="取消关键词增强任务（已完成的保留）", version="1")
+    async def api_enhance_cancel(self, **kwargs: Any) -> Dict[str, Any]:
+        """取消在跑的 job；已增强的条目保留（逐条已落盘），快照仍可撤销。"""
+        del kwargs
+        try:
+            cancelled = await self._cancel_enhance_job("用户取消")
+            job = self._enhance_job or {}
+            return {
+                "ok": True, "cancelled": cancelled,
+                "changed": int(job.get("changed") or 0),
+                "done": int(job.get("done") or 0),
+                "error": "" if cancelled else "当前没有正在运行的增强任务",
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_enhance_cancel 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @API("enhance_undo", description="撤销最近一次关键词增强（恢复旧关键词与标题）", version="1")
+    async def api_enhance_undo(self, **kwargs: Any) -> Dict[str, Any]:
+        """按快照回填 ``keys`` / ``title``（只留最近 1 次，撤销后即删快照）。
+
+        - 在跑的 job 先取消（否则边撤边改会互相打架）；
+        - 快照里已被删除的条目进 ``missing``，不静默；
+        - **只回填 keys/title**：用户在增强后手改的正文/启用状态不受影响；
+        - 一次原子写盘；写盘失败则内存整体回滚。
+        """
+        del kwargs
+        guard = await self._api_guard()
+        if guard is not None:
+            return guard
+        try:
+            if self._enhance_job_alive():
+                await self._cancel_enhance_job("撤销前自动取消")
+            undo = self._load_undo()
+            if undo is None:
+                return {"ok": False, "error": "没有可撤销的增强记录（只保留最近一次）"}
+            items = [item for item in (undo.get("items") or []) if isinstance(item, Mapping)]
+            async with self._book_lock:
+                book = self._book
+                if book is None:
+                    return {"ok": False, "error": "设定库不可用"}
+                rollback: List[Tuple[Any, Tuple[str, ...], str]] = []
+                restored, missing = 0, []
+                for item in items:
+                    entry_id = str(item.get("id") or "")
+                    entry = book.find(entry_id)
+                    if entry is None:
+                        missing.append(entry_id)
+                        continue
+                    rollback.append((entry, tuple(entry.keys), entry.title, entry.enhanced_sig))
+                    entry.keys = lorebook_si.normalize_keys(item.get("keys") or ())
+                    entry.title = str(item.get("title") or "")[: lorebook_si.MAX_TITLE_CHARS]
+                    # ★ 指纹一起回填（通常是空串）：撤销后条目重新变成待增强，
+                    #   于是「撤销 → 再点一次」能重新补，不需要任何进度名单。
+                    entry.enhanced_sig = str(item.get("enhanced_sig") or "")[:64]
+                    restored += 1
+                if restored:
+                    ok, error = await self._save_book()
+                    if not ok:
+                        for entry, keys, title, sig in rollback:
+                            entry.keys, entry.title, entry.enhanced_sig = keys, title, sig
+                        return {"ok": False, "error": error}
+            # 撤销成功即删快照：只留最近 1 次，且防重复撤销把更早的状态盖回来
+            try:
+                await asyncio.to_thread(self._undo_path().unlink)
+            except OSError as exc:
+                self._log("warning", "撤销快照删除失败（不影响撤销结果）：%s", exc)
+            self._log("info", "关键词增强已撤销：恢复 %d 条，%d 条已不存在", restored, len(missing))
+            return {"ok": True, "restored": restored, "missing": missing}
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", "api_enhance_undo 异常：%s: %s", type(exc).__name__, exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     @API("lorebook_preview", description="试跑设定检索（不写盘）", version="1")
     async def api_lorebook_preview(self, query: str = "", limit: int = 5, **kwargs: Any) -> Dict[str, Any]:

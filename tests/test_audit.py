@@ -746,9 +746,12 @@ def test_manifest_capabilities_match_literal_ctx_calls():
     v1.5.0：新增 ``webui.claim_upload``（图库上传）与 ``personality.get_current``
     （**只读**漂移检测）。
     v1.6.0：曾新增 ``llm.generate``（仅管理 WebUI 的拆解 API 使用）。
-    ★ v1.9.0：LLM 辅助删除 ⇒ ``llm.generate`` **撤声明**，能力面回到 4 项。
-    ``message.*`` 始终为零。零 LLM 的源码边界由
-    ``test_no_ctx_llm_anywhere`` 用 AST 强制（不再豁免管理 API）。
+    v1.9.0：LLM 拆解删除 ⇒ ``llm.generate`` 撤声明，能力面回到 4 项。
+    ★ v1.11.0：关键词增强重新引入 ``llm.generate`` ⇒ 能力面 5 项。
+    与 v1.6.0 的关键差别：那次是「模型生成正文」（不可靠，已删），
+    这次是「模型只补关键词、正文永不改写」，且调用点被
+    ``test_llm_calls_confined_to_enhance`` 用 AST 锁死在单个函数里。
+    ``message.*`` 始终为零。
     """
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
@@ -760,31 +763,34 @@ def test_manifest_capabilities_match_literal_ctx_calls():
     assert declared <= used, f"声明但未用到：{sorted(declared - used)}"
     assert declared == {
         "config.get", "send.text", "webui.claim_upload", "personality.get_current",
-    }, f"能力面与 v1.9.0 设计不符（应为 4 项、零 llm.*）：{sorted(declared)}"
+        "llm.generate",
+    }, f"能力面与 v1.11.0 设计不符（应为 5 项，llm.* 只许 generate）：{sorted(declared)}"
+    assert [cap for cap in declared if cap.startswith("llm.")] == ["llm.generate"], (
+        "模型能力只许 llm.generate（增强只补关键词，不做别的模型操作）"
+    )
     assert not [cap for cap in declared if cap.startswith("message.")], "消息能力不该回来"
     # 只读边界：绝不能出现 personality.switch（Q2 决策：零写盘）
     assert "personality.switch" not in source, "漂移检测必须只读，不得切换宿主人设"
 
 
-def test_no_ctx_llm_anywhere():
-    """★ v1.9.0 边界收紧：``ctx.llm`` 在**任何文件任何函数**里都不许出现。
+#: ★ v1.11.0 唯一的模型调用点：**文件名 + 函数名双限定**。
+#: 只写函数名不够（别的文件里同名函数会被顺带豁免）；只写文件名不够
+#: （plugin.py 里任何函数都能偷偷调模型）。两者必须同时命中才放行。
+LLM_CALL_ALLOWLIST = {("plugin.py", "_generate_enhance")}
 
-    取代 v1.6.0 的 ``test_llm_calls_confined_to_draft_api``（白名单豁免
-    拆解 API + worker + generate 辅助）。那条用例的前提是「管理页可以用模型」，
-    v1.9.0 已不成立：检索是本地同义词打分，导入是确定性规则切分。
 
-    为什么用 AST 而不是文本匹配：文档字符串与本用例自身都会提到 ``ctx.llm``，
-    文本匹配会把注释当成调用（假阳性），也抓不到「换个方法名偷偷调」（假阴性）。
+def _find_ctx_llm_calls(filename: str, source: str) -> List[Dict[str, Any]]:
+    """用 AST 找出 ``self.ctx.llm.<method>`` 的全部出现位置（含所属函数链）。
 
-    ⚠ 白名单为空是刻意的：留任何一个豁免函数，就等于给模型调用留后门。
+    为什么用 AST 而不是文本匹配：文档字符串与测试自身都会提到 ``ctx.llm``，
+    文本匹配会把注释当调用（假阳性），也抓不到「换个方法名偷偷调」（假阴性）。
     """
     import ast
 
-    offenders: List[str] = []
+    found: List[Dict[str, Any]] = []
 
     class _Visitor(ast.NodeVisitor):
-        def __init__(self, filename: str) -> None:
-            self.filename = filename
+        def __init__(self) -> None:
             self.stack: List[str] = []
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -795,7 +801,6 @@ def test_no_ctx_llm_anywhere():
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_Attribute(self, node: ast.Attribute) -> None:
-            # 匹配 self.ctx.llm.<任意>
             if node.attr and isinstance(node.value, ast.Attribute) and node.value.attr == "llm":
                 inner = node.value.value
                 if (
@@ -804,27 +809,113 @@ def test_no_ctx_llm_anywhere():
                     and isinstance(inner.value, ast.Name)
                     and inner.value.id == "self"
                 ):
-                    owner = self.stack[-1] if self.stack else "<module>"
-                    offenders.append(f"{self.filename}:{owner} 第 {node.lineno} 行调用 ctx.llm.{node.attr}")
+                    found.append({
+                        "file": filename,
+                        "func": self.stack[-1] if self.stack else "<module>",
+                        "method": node.attr,
+                        "line": node.lineno,
+                    })
             self.generic_visit(node)
 
+    _Visitor().visit(ast.parse(source))
+    return found
+
+
+def test_llm_calls_confined_to_enhance():
+    """★ v1.11.0：模型调用只许出现在 ``plugin.py::_generate_enhance`` 一处。
+
+    取代 v1.9.0 的 ``test_no_ctx_llm_anywhere``（白名单为空、全禁）。
+    为什么改口径而不是继续全禁：关键词增强确实要调模型，但它与 v1.6.0 被删掉的
+    「LLM 拆解」有本质区别 —— **只补关键词，正文永不改写**，且失败可撤销。
+    所以边界从「零调用」改成「调用点唯一且可审计」。
+
+    三条硬约束（缺一不可）：
+    1. 文件+函数双限定白名单，且白名单**只有一项**（防豁免面悄悄扩大）；
+    2. 白名单里的函数必须真实存在（防改名后守卫变成空转的假绿）；
+    3. 只许 ``llm.generate``，别的方法（如 chat/embedding）一律拒绝。
+    """
+    calls: List[Dict[str, Any]] = []
     for path in sorted(PLUGIN_DIR.glob("*.py")):
-        _Visitor(path.name).visit(ast.parse(path.read_text(encoding="utf-8")))
-    assert not offenders, "源码仍在调用模型：\n" + "\n".join(offenders)
+        calls.extend(_find_ctx_llm_calls(path.name, path.read_text(encoding="utf-8")))
 
-    # 反向确认判别力：本用例的匹配器必须真能抓到违规写法，
-    # 否则「零命中」可能只是匹配器写错了（假绿）。
-    probe = ast.parse("class P:\n    async def f(self):\n        return await self.ctx.llm.generate(prompt='x')\n")
-    probe_offenders: List[str] = []
+    assert len(LLM_CALL_ALLOWLIST) == 1, "豁免面只许一项，扩大必须显式评审"
+    offenders = [c for c in calls if (c["file"], c["func"]) not in LLM_CALL_ALLOWLIST]
+    assert not offenders, "模型调用越界（只许 plugin.py::_generate_enhance）：\n" + "\n".join(
+        f"{c['file']}:{c['func']} 第 {c['line']} 行 ctx.llm.{c['method']}" for c in offenders
+    )
+    assert calls, "一个模型调用都没找到：增强链路是否被误删？（守卫会变成假绿）"
+    for call in calls:
+        assert call["method"] == "generate", f"只许 llm.generate，实际 {call['method']}"
 
-    class _Probe(_Visitor):
-        def visit_Attribute(self, node: ast.Attribute) -> None:
-            if node.attr and isinstance(node.value, ast.Attribute) and node.value.attr == "llm":
-                probe_offenders.append(node.attr)
-            self.generic_visit(node)
+    # 白名单函数必须真实存在（防「函数改名 → 零命中 → 假绿」）
+    plugin_source = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
+    for filename, func in LLM_CALL_ALLOWLIST:
+        assert re.search(rf"async def {re.escape(func)}\(", plugin_source), (
+            f"白名单函数 {filename}::{func} 不存在，守卫已失效"
+        )
 
-    _Probe("probe.py").visit(probe)
-    assert probe_offenders == ["generate"], "匹配器失效，本用例是假绿"
+    # ★ 判别力探针：匹配器必须真能抓到违规写法，否则「零越界」可能是假绿。
+    probe = "class P:\n    async def f(self):\n        return await self.ctx.llm.generate(prompt='x')\n"
+    probe_calls = _find_ctx_llm_calls("probe.py", probe)
+    assert [c["method"] for c in probe_calls] == ["generate"], "匹配器失效，本用例是假绿"
+    assert probe_calls[0]["func"] == "f", "函数归属识别失效，双限定白名单会被绕过"
+    # 同名函数在别的文件里必须仍被拒（证明「文件名」这一维真的生效）
+    same_name = "class P:\n    async def _generate_enhance(self):\n        return await self.ctx.llm.generate(prompt='x')\n"
+    other = _find_ctx_llm_calls("enhance_si.py", same_name)
+    assert (other[0]["file"], other[0]["func"]) not in LLM_CALL_ALLOWLIST, (
+        "只按函数名豁免了 —— 别的文件同名函数会被放行，双限定失效"
+    )
+
+
+def test_enhance_never_rewrites_entry_content():
+    """审计：增强链路只许动 ``keys`` / ``title``，正文与开关一律不碰。
+
+    这是本版与被删的 v1.6.0「LLM 拆解」的核心分界：那次让模型生成正文
+    （不可靠、会编造设定），这次模型只产出关键词建议。
+    """
+    enhance_source = (PLUGIN_DIR / "enhance_si.py").read_text(encoding="utf-8")
+    import ast
+
+    tree = ast.parse(enhance_source)
+    apply_func = next(
+        (n for n in ast.walk(tree)
+         if isinstance(n, ast.FunctionDef) and n.name == "apply_suggestion"),
+        None,
+    )
+    assert apply_func is not None, "apply_suggestion 不见了，增强落库口径无法审计"
+    assigned = {
+        t.attr
+        for node in ast.walk(apply_func)
+        if isinstance(node, ast.Assign)
+        for t in node.targets
+        if isinstance(t, ast.Attribute)
+    }
+    # ★ 定向取「snapshot = {...}」这个字典，而不是把函数里所有 Dict 字面量
+    #   的键混在一起判子集：后者既会被无关局部字典误报，又漏掉「快照多带字段」
+    #   （多带字段用子集判定是发现不了的）。这里用精确相等 ⇒ 多一个少一个都红。
+    snapshot_node = next(
+        (node.value
+         for node in ast.walk(apply_func)
+         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+         and any(isinstance(t, ast.Name) and t.id == "snapshot" for t in node.targets)),
+        None,
+    )
+    assert snapshot_node is not None, "找不到 snapshot 字典，撤销快照口径无法审计"
+    snapshot_keys = {
+        k.value for k in snapshot_node.keys
+        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+    }
+    forbidden = {"content", "enabled", "constant", "searchable", "id"}
+    assert not (assigned & forbidden), f"增强改写了不该动的字段：{sorted(assigned & forbidden)}"
+    assert snapshot_keys == {"id", "keys", "title", "enhanced_sig"}, (
+        f"撤销快照字段必须恰好是 id/keys/title/enhanced_sig，实际：{sorted(snapshot_keys)}"
+    )
+    # 允许写的字段也精确限定：多写任何一个（priority/source/…）都要红
+    assert assigned <= {"keys", "title", "enhanced_sig"}, (
+        f"增强写入了超出 keys/title/enhanced_sig 的字段：{sorted(assigned - {'keys', 'title', 'enhanced_sig'})}"
+    )
+    # 纯逻辑模块不许碰 ctx（铁律 8：plugin.py 之外不许出现 self.ctx）
+    assert "self.ctx" not in enhance_source, "enhance_si.py 必须是纯逻辑模块"
 
 
 def test_no_request_rewriting_code_path():

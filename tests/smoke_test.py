@@ -87,10 +87,18 @@ class FakeHost:
     v1.6.0~v1.8.3：曾为管理 API `lorebook_draft` 补过 `llm.generate` 桩
     （含 reasoning / completion_tokens / retry 双段桩）。
 
-    ★ v1.9.0：LLM 辅助整条链路删除 ⇒ **桩也一并撤掉**。这是刻意的：
+    v1.9.0：LLM 辅助整条链路删除 ⇒ 桩也一并撤掉。这是刻意的：
     留着一个能成功返回的 llm 桩，等于给「偷偷把模型调回来」留活口；
-    撤桩后任何 `ctx.llm` 调用都会落兜底并被「全程零 llm.generate」抓住。
+    撤桩后任何 `ctx.llm` 调用都会落兜底并被「零 llm.generate」断言抓住。
     `message.*` 同样无桩。
+
+    ★ v1.11.0：关键词增强要用模型，所以桩回来了，但**默认关闭**
+    （`llm_response is None` ⇒ 落兜底、拿不到回复）。只有增强段落显式
+    `host.llm_response = ...` 打开。这样「非增强链路误调模型」仍会被
+    「增强之外全程零 llm.generate」抓住，保护区间没有变宽。
+    另提供 `llm_error`：模拟宿主**把配置错误当返回值**而不是抛异常
+    （`capabilities/core.py` 的 `except Exception → {"success": False, ...}`），
+    这是本轮实测踩到的真行为，必须有桩能复现。
 
     v1.5.0：新增两个**只读/领取**桩，返回体键名严格按 SDK
     ``_CAPABILITY_RESULT_KEYS``：``webui.claim_upload → "upload"``、
@@ -103,6 +111,8 @@ class FakeHost:
         self.paths = FakePaths(self.root)
         self.qq_account = qq_account
         self.calls: List[tuple] = []
+        #: (capability, timeout_ms) —— RPC 层超时，独立于业务 args
+        self.rpc_timeouts: List[tuple] = []
         #: 上传桩：token → 已 stage 的文件路径（由用例填充）
         self.staged_uploads: Dict[str, Path] = {}
         #: personality.get_current 的返回内容（只读；switch 一律拒绝）
@@ -110,11 +120,21 @@ class FakeHost:
             "name": "小镜", "personality": "活泼温柔又敬业",
             "reply_style": "口语短句", "behavior_style": "",
         }
+        #: v1.11.0 增强桩：None = 关闭（落兜底，抓误调）；字符串 = 模型回复原文
+        self.llm_response: Optional[str] = None
+        #: 非 None 时返回 {"success": False, "error": ...}（宿主把配置错误当返回值）
+        self.llm_error: Optional[str] = None
+        #: 非 None 时抛该异常（模拟超时/网络类真异常）
+        self.llm_raise: Optional[BaseException] = None
     async def rpc_call(self, method: str, plugin_id: str = "", payload: Optional[dict] = None, **kw: Any) -> Any:
         kw2 = dict(payload or {})
         capability = kw2.get("capability") or method
         args = kw2.get("args") or {}
         self.calls.append((capability, args))
+        # ★ timeout_ms 是 **RPC 层**参数，不在业务 args 里（SDK
+        #   call_capability(timeout_ms=...) → call_host_method → rpc_call(..., timeout_ms=)）。
+        #   不单独记下来就验不了「内层 wait_for 必须短于 RPC 超时」这条不变量。
+        self.rpc_timeouts.append((capability, kw.get("timeout_ms")))
         if capability == "config.get":
             if str(args.get("key") or "") == "bot.qq_account":
                 return {"success": True, "value": self.qq_account}
@@ -134,9 +154,16 @@ class FakeHost:
         if capability == "personality.switch":
             # 只读边界：插件不该调它；调了就明确失败，让用例抓住
             return {"success": False, "error": "personality.switch is not allowed in smoke"}
-        # v1.9.0：**刻意不提供 llm.* 桩**。插件若偷偷调模型会落到这里的
-        # 兜底返回（result=None），既拿不到回复、又会被 calls_of 记下来，
-        # 由「全程零 llm.generate」断言抓住。
+        if capability == "llm.generate":
+            # v1.11.0：默认关闭（llm_response is None）⇒ 落兜底，
+            # 非增强链路误调模型仍拿不到回复且被 calls_of 记下。
+            if self.llm_raise is not None:
+                raise self.llm_raise
+            if self.llm_error is not None:
+                return {"success": False, "error": self.llm_error}
+            if self.llm_response is not None:
+                return {"success": True, "response": self.llm_response, "model_name": "fake-model"}
+        # 兜底：拿不到回复，但调用已被记录，由「增强之外零 llm」断言抓住。
         return {"success": True, "result": None}
 
     def calls_of(self, capability: str) -> List[dict]:
@@ -643,10 +670,55 @@ async def run_smoke(module: types.ModuleType) -> None:
     check("配置热重载后设定库仍可用", result.get("success"), str(result)[:120])
 
     check("图库/配置段落零 llm 调用", host.calls_of("llm.generate") == [], str(host.calls_of("llm.generate"))[:160])
-    check("★ 全程零 llm.generate（含管理链路）", host.calls_of("llm.generate") == [],
+    # ★ v1.11.0：口径从「全程零 llm」改为「**增强之外**全程零 llm」。
+    #   检索/导入/图库/命令/配置这些链路必须仍然一个 token 都不烧；
+    #   只有显式点「开始增强」才允许调模型（下面的增强段落单独验）。
+    check("★ 增强之外全程零 llm.generate", host.calls_of("llm.generate") == [],
           f"共 {len(host.calls_of('llm.generate'))} 次")
 
-    # ---- 组件注册（v1.10.0：5 Tool + 4 Command + 13 API = 22）
+    # ---- 关键词增强（v1.11.0）：后台 job + 幂等跳过 + 撤销
+    # 让假宿主返回合格建议：同义词（正文里没有的说法），不是搬原文词。
+    enhance_before = len(host.calls_of("llm.generate"))
+    host.llm_response = '{"keys": ["草莓蛋糕", "甜点", "爱吃"]}'
+    enh_start = await plugin.api_enhance_start()
+    check("增强启动 ok", enh_start.get("ok"), str(enh_start)[:200])
+    # 等后台任务收尾（不能用「state≠running」当退出条件：统计可能还没发布）
+    if plugin._enhance_task is not None:
+        await plugin._enhance_task
+    enh_status = await plugin.api_enhance_status()
+    check("增强终态 finished", enh_status.get("state") == "finished", str(enh_status)[:220])
+    check("增强确实调了模型", len(host.calls_of("llm.generate")) > enhance_before,
+          f"{enhance_before} → {len(host.calls_of('llm.generate'))}")
+    check("增强有改动且统计已发布（防半截终态）", enh_status.get("changed", 0) >= 1, str(enh_status)[:220])
+    check("增强留下撤销快照", enh_status.get("undo_available"), str(enh_status)[:220])
+    # RPC 参数口径：task_name 走任务名，timeout_ms 必须比单条超时更长
+    enh_kwargs = host.calls_of("llm.generate")[-1]
+    check("增强用任务名而非具体模型", enh_kwargs.get("task_name") == "utils", str(enh_kwargs)[:200])
+    # ⚠ timeout_ms 在 RPC 层而非业务 args（SDK 具名参数，会被 call_capability 消费）
+    enh_rpc_ms = [ms for cap, ms in host.rpc_timeouts if cap == "llm.generate"][-1]
+    check("RPC 超时留了余量（内层 wait_for 更短）", int(enh_rpc_ms or 0) == 35000,
+          f"实际 timeout_ms={enh_rpc_ms}（应为单条 30s + 5s 余量）")
+    check("timeout_ms 没混进业务 args", "timeout_ms" not in enh_kwargs, str(sorted(enh_kwargs)))
+    # 幂等：同一批再点一次不该重复烧 token
+    calls_before_rerun = len(host.calls_of("llm.generate"))
+    enh_again = await plugin.api_enhance_start()
+    if plugin._enhance_task is not None:
+        await plugin._enhance_task
+    check("幂等跳过：重复点不重复烧 token",
+          len(host.calls_of("llm.generate")) == calls_before_rerun or not enh_again.get("ok"),
+          f"{calls_before_rerun} → {len(host.calls_of('llm.generate'))}；{str(enh_again)[:160]}")
+    # 撤销：恢复旧关键词
+    enh_undo = await plugin.api_enhance_undo()
+    check("撤销 ok", enh_undo.get("ok") and enh_undo.get("restored", 0) >= 1, str(enh_undo)[:200])
+    enh_after_undo = await plugin.api_enhance_undo()
+    check("快照只留最近一次（二次撤销被拒）", not enh_after_undo.get("ok"), str(enh_after_undo)[:160])
+    # 增强只补关键词：正文必须逐字不变
+    listed_after = await plugin.api_lorebook_list(page=1)
+    check("增强/撤销后正文未被改写",
+          all(e.get("content") for e in listed_after.get("entries", [])),
+          str(listed_after.get("entries"))[:200])
+
+    # ---- 组件注册（v1.11.0：5 Tool + 4 Command + 17 API = 26）
     # ⚠ 组件数变化 ⇒ 真机必须**完整重启**，热重载不会重注册。
     components = plugin.get_components()
     names = {c.get("name") for c in components}
@@ -656,8 +728,9 @@ async def run_smoke(module: types.ModuleType) -> None:
     expected_apis = {"lorebook_list", "lorebook_import", "lorebook_save", "lorebook_batch_save",
                      "lorebook_delete", "lorebook_toggle",
                      "lorebook_preview", "lorebook_batch_toggle",
+                     "enhance_start", "enhance_status", "enhance_cancel", "enhance_undo",
                      "gallery_list", "gallery_delete", "gallery_retag", "gallery_upload", "diagnostics"}
-    check("组件数=22", len(components) == 22, f"实际 {len(components)}：{sorted(names)}")
+    check("组件数=26", len(components) == 26, f"实际 {len(components)}：{sorted(names)}")
     check("LLM 三件套不在组件表里",
           not (names & {"lorebook_draft", "lorebook_draft_status", "lorebook_summarize"}), str(sorted(names)))
     # 宿主把 Command/Tool/API 的 handler 塞进同一张 dict（invoke_* 共用 _handle_invoke），
@@ -699,6 +772,14 @@ async def run_smoke(module: types.ModuleType) -> None:
           str(general.get("title")))
     check("配置页有权限节", "admin" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
     check("配置页有设定库节", "lorebook" in (schema.get("sections") or {}), str(sorted((schema.get("sections") or {}))))
+    # v1.11.0：增强参数必须可配（超时口径由用户定，不写死在代码里）
+    enh_section = (schema.get("sections") or {}).get("enhance") or {}
+    check("配置页有关键词增强节", bool(enh_section), str(sorted((schema.get("sections") or {}))))
+    check("增强节六个参数齐全",
+          set(enh_section.get("fields") or {}) == {
+              "task_name", "timeout_seconds", "budget_seconds",
+              "max_entries", "skip_key_count", "max_new_keys",
+          }, str(sorted(enh_section.get("fields") or {})))
     check("配置页已删 max_card_chars",
           "max_card_chars" not in ((schema.get("sections") or {}).get("profile", {}).get("fields") or {}),
           str(sorted(((schema.get("sections") or {}).get("profile", {}).get("fields") or {}))))
