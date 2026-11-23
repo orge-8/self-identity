@@ -1,142 +1,198 @@
 # 更新日志 · self-identity 自我设定库
 
-本文件记录**每个版本改了什么**、**升级要注意什么**，以及**实测抓出的真实缺陷**。
+本文件记录**每个版本改了什么**、**升级要注意什么**，以及**实测抓出的真实缺陷**。  
 功能说明与配置参考见 [README.md](README.md)。
 
-版本号与 `_manifest.json` 的 `version`、`plugin.py` 的 `SUPPORTED_CONFIG_VERSION` 三处保持一致
+版本号与 `_manifest.json` 的 `version`、`plugin.py` 的 `SUPPORTED_CONFIG_VERSION` 三处保持一致  
 （由 `test_changelog_matches_manifest_version` 门禁强制）。
 
-> **关于〔用例已随该功能删除〕标注**：v1.9.0 整体移除了 LLM 辅助链路，
-> v1.6.0~v1.8.3 各版本记录的复现用例**确实随功能一起删掉了**。
-> 历史记录保留原样（不篡改），只在对应行标注退役，方便区分
-> 「这条结论现在还有用例钉着」与「这是历史，证据已随功能移除」。
-> 守卫用例 `test_changelog_referenced_test_names_exist` 强制：**最新小节不享受豁免**，
+> **关于〔用例已随该功能删除〕标注**：v1.9.0 整体移除了 LLM 辅助链路，  
+> v1.6.0~v1.8.3 各版本记录的复现用例**确实随功能一起删掉了**。  
+> 历史记录保留原样（不篡改），只在对应行标注退役，方便区分  
+> 「这条结论现在还有用例钉着」与「这是历史，证据已随功能移除」。  
+> 守卫用例 `test_changelog_referenced_test_names_exist` 强制：**最新小节不享受豁免**，  
 > 历史小节的失效引用必须逐行标注，否则门禁 FAILED。
+
+---
+
+## v1.12.0（2026-11-23）
+
+**一句话**：三个页面在**方角主题**下跟着变方角；**没装主题时逐像素不变**。  
+后端逻辑、检索、增强、命令、配置**一行未动**，只改 `webui/*.html` 与前端门禁用例。
+
+### 新能力：方角主题跟随层（条件生效）
+
+- **背景**：宿主把 custom 页放进 `<iframe sandbox>` 且**不给** `allow-same-origin`
+  （1.4.8 `components/plugin-custom-page.tsx:474-480`）⇒ opaque origin，父页主题注入的
+  style / `html.dark` / `--ef-*` 全都穿不进来。唯一过桥的是宿主采样的 `--maibot-*` 令牌
+  （`lib/plugin-page-theme.ts:95-118`）。所以配色与 `var(--si-radius)` 派生圆角**早已自动跟随**，
+  但**写死**的圆角（品牌图标 `10px`、徽章与进度条 `999px`）在方角主题下仍是圆的。
+- **做法**：加能力探测（圆角令牌归零 **且** 字体族含宽体拉丁 Saira/Bahnschrift，两条都中才认），
+  命中则给 `<html>` 挂 `data-ef-page="on"`；新增门控 CSS 把写死圆角压成直角。判不中 ⇒ 整层不生效。
+- **判据实测**：主题 4 强调色 × 3 纸色 × 2 模式 = **24 组漏判 0**；官方
+  modern / millennium / future-retro **误判 0**（复古风字体含 Bahnschrift，是最易误判的一组，
+  靠「圆角非 0」被正确排除）。
+- **为什么不按主题名判**：宿主不传「装了哪个主题」——装主题时 `dashboardStyle` 仍是 `modern`。
+- **为什么不新增 `maibot-*` 控件类**：宿主组件类**无条件注入**
+  （`plugin-page-theme.ts:120-130`，与风格、与是否装主题都无关），且 `:133/:137` 写死
+  `.maibot-button{padding:8px 16px}` / `.maibot-card{padding:20px}`。新增会连**没装主题时**的
+  内边距和字体一起改掉。**既有的 `maibot-page` 保留不动**（那是本插件原有状态，删了反而变外观）。
+- **时序**：主题样式随 context 下发，初始 `srcDoc` 里没有
+  （`lib/plugin-custom-page.ts:179-184`），所以探测监听 `maibot:context`（`:141`），
+  并在 `document.fonts.ready` 后补判一次（字体是异步 `data:` 注入的）。
+- **多页副本同步**：CSP 禁外链 ⇒ 探测代码只能每页内联一份。三页的探测段与门控 CSS
+  **逐字节一致**，由 `test_probe_and_gate_identical_across_pages` 钉住——以后改判据漏改一页，
+  那页会静默不跟随（不报错、只是变回圆角），这条断言把「副本同步」变成机器保证。
+
+### 健壮性修复：10 处派生圆角可能算出负值
+
+- lorebook 6 处、gallery 2 处、diagnostics 2 处的 `calc(var(--si-radius) - 2px|4px)`
+  统一改 `max(0px, calc(...))`。
+- **性质是隐患不是现症**（先实测后下结论）：`--si-radius` 回退值 `12px`，减完仍为正
+  ⇒ **没装主题时一直正常**。令牌为 0 时原式 = `-4px` = 非法值 ⇒ 整条声明被丢弃；
+  `border-radius` **不继承**，丢弃后取初始值 `0`，所以在方角主题下**碰巧仍是方角**。
+  真正会出问题的是令牌为某个小正值时（如 `2px - 4px`），层级差静默消失。
+  钳住后两种模式下都是合法值。
+
+### 验证
+
+- `tests/test_frontend_gate.py` 新增 5 个用例：`test_radius_calc_never_goes_negative`、
+  `test_shape_layer_is_fully_gated`、`test_no_new_host_component_classes`、
+  `test_probe_and_gate_identical_across_pages`、`test_probe_uses_capability_not_brand`。
+- **「没装主题时外观不变」的机器证明**：剥掉门控规则后，抽两版全部
+  `(选择器, 属性, 值)` 三元组做集合差 ⇒ 三页**净新增 0 / 净删除 0**，
+  差异只有 10 对 `max(0px,...)` 包装，在回退值 `12px` 下计算结果相同。
+- 门禁 PASS 3 / SKIP 0 / FAIL 0，pytest **242 passed 2 skipped**。
+
+### 顺带提交
+
+`_manifest.json` 的 description 精简与本文件的行尾空格清理此前已在工作区改好但未提交，
+随本版一并入库；不影响任何运行时行为。
 
 ---
 
 ## v1.11.0（2026-11-17）
 
-**一句话**：**可选的关键词增强**——手动点一下，让模型给关键词偏少的条目补几个同义说法，
+**一句话**：**可选的关键词增强**——手动点一下，让模型给关键词偏少的条目补几个同义说法，  
 「打雷」也能查到写着「雷声」的设定。**正文永不改写、可一键撤销、不点不跑。**
 
 ### 为什么这次敢用模型（v1.9.0 才刚把 LLM 全删）
 
-v1.6.0~v1.8.3 失败的是**让模型生成正文**：会编造设定、不按格式输出、超时烧空预算。
+v1.6.0~v1.8.3 失败的是**让模型生成正文**：会编造设定、不按格式输出、超时烧空预算。  
 这次模型的产出被限死在**关键词建议**这一件事上，而且每颗词都要过四道闸门才准入库：
 
-| 差别 | v1.6.0~v1.8.3（已删） | v1.11.0 |
-| --- | --- | --- |
-| 模型产出 | 条目正文（进上下文当事实） | 关键词建议（只是检索入口词） |
-| 出错后果 | 假设定被 `verify_self_claim` 当事实 | 最坏是多了个没用的检索词，可撤销 |
-| 触发方式 | 导入时自动跑 | **用户手动点 + 宿主二次确认** |
-| 可逆性 | 正文被改写，难恢复 | 关键词/标题快照，一键撤销 |
+| 差别   | v1.6.0~v1.8.3（已删）            | v1.11.0           |
+| ---- | ---------------------------- | ----------------- |
+| 模型产出 | 条目正文（进上下文当事实）                | 关键词建议（只是检索入口词）    |
+| 出错后果 | 假设定被 `verify_self_claim` 当事实 | 最坏是多了个没用的检索词，可撤销  |
+| 触发方式 | 导入时自动跑                       | 用户手动点 + 宿主二次确认    |
+| 可逆性  | **正文被改写，难恢复**                | **关键词/标题快照，一键撤销** |
 
-**增益从哪来（实测口径）**：用户问「打雷」而原文写「雷声」，内置同义词表覆盖不到这类长尾说法。
-所以净化闸门**刻意允许原文没有的词**，反而**拒收原文已出现的词**——后者正文层本来就能匹配，
-搬进 keys 是零增益。这条口径有 `test_clean_key_accepts_synonyms_not_in_content` 与
+**增益从哪来（实测口径）**：用户问「打雷」而原文写「雷声」，内置同义词表覆盖不到这类长尾说法。  
+所以净化闸门**刻意允许原文没有的词**，反而**拒收原文已出现的词**——后者正文层本来就能匹配，  
+搬进 keys 是零增益。这条口径有 `test_clean_key_accepts_synonyms_not_in_content` 与  
 `test_clean_key_rejects_word_already_in_content` 一对正反用例钉着。
 
 ### 改动
 
-| 位置 | 改动 |
-| --- | --- |
-| `enhance_si.py`（新增，纯逻辑模块） | 提示词构造、JSON 提取（容忍 ```json 围栏/前后解释文字）、四道净化闸门、`merge_keys` 保底、`apply_suggestion` 只写 keys/title/指纹、`keys_signature` 指纹、超时/配置错误判定 |
-| `plugin.py` | 新增 4 个 API（`enhance_start`/`enhance_status`/`enhance_cancel`/`enhance_undo`）+ 后台 job 编排（逐条串行、单条失败隔离、配置错误立即中止、总预算停手、卸载取消）+ `[enhance]` 配置节 6 参数 |
-| `lorebook_si.py` | 条目新增内部字段 `enhanced_sig`；读盘宽松路径保留、写盘严格路径**拒收外部传入** |
-| `webui/lorebook.html` | 新增增强卡片：开始/取消/撤销 + 强制重跑勾选 + 进度条 + 待增强计数 + 失败/丢弃明细 |
-| `webui.json` | 新增 `enhance_status` query 与三个 action；start/undo 带**宿主原生二次确认**文案（写明消耗 token） |
+| 位置                        | 改动                                                                                                                                             |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enhance_si.py`（新增，纯逻辑模块） | 提示词构造、JSON 提取（容忍 \`\`\`json 围栏/前后解释文字）、四道净化闸门、`merge_keys` 保底、`apply_suggestion` 只写 keys/title/指纹、`keys_signature` 指纹、超时/配置错误判定                |
+| `plugin.py`               | 新增 4 个 API（`enhance_start`/`enhance_status`/`enhance_cancel`/`enhance_undo`）+ 后台 job 编排（逐条串行、单条失败隔离、配置错误立即中止、总预算停手、卸载取消）+ `[enhance]` 配置节 6 参数 |
+| `lorebook_si.py`          | 条目新增内部字段 `enhanced_sig`；读盘宽松路径保留、写盘严格路径**拒收外部传入**                                                                                              |
+| `webui/lorebook.html`     | 新增增强卡片：开始/取消/撤销 + 强制重跑勾选 + 进度条 + 待增强计数 + 失败/丢弃明细                                                                                               |
+| `webui.json`              | 新增 `enhance_status` query 与三个 action；start/undo 带**宿主原生二次确认**文案（写明消耗 token）                                                                    |
 
-组件数 **22 → 26**（+4 API），capabilities **4 → 5**（新增 `llm.generate`）。
-⚠ **能力面变化 ⇒ 真机必须完整重启 MaiBot**（热重载不注册能力面）。
+组件数 **22 → 26**（+4 API），capabilities **4 → 5**（新增 `llm.generate`）。  
+⚠ **能力面变化 ⇒ 真机必须完整重启 MaiBot**（热重载不注册能力面）。  
 `lorebook.json` 只多一个内部字段，**设定数据一条不动，可直接回滚 v1.10.0**（旧版静默忽略）。
 
 ### 实测抓出的真实缺陷（本轮）
 
 **① 幂等只看词数会重复烧 token（产品缺口，停下来问了用户）**
 
-原设计「关键词 ≥5 就跳过」有个洞：一条只有 2 个词、模型补了 2 个新词 = 4 个，仍 < 5
+原设计「关键词 ≥5 就跳过」有个洞：一条只有 2 个词、模型补了 2 个新词 = 4 个，仍 < 5  
 ⇒ **再点一次会再问一遍同一条**。用户选择「补过就不再补」。
 
-实现用**关键词指纹**而不是布尔标记：`enhanced_sig` = keys 集合的 sha256 前 32 位
-（顺序无关、去重、大小写无关）。好处是**不需要「手改时清标记」这种容易忘的逻辑**——
-你改了关键词，指纹自然对不上，条目自动重新变成待增强。撤销时连指纹一起回填（通常空串）
+实现用**关键词指纹**而不是布尔标记：`enhanced_sig` = keys 集合的 sha256 前 32 位  
+（顺序无关、去重、大小写无关）。好处是**不需要「手改时清标记」这种容易忘的逻辑**——  
+你改了关键词，指纹自然对不上，条目自动重新变成待增强。撤销时连指纹一起回填（通常空串）  
 ⇒ 撤销后能重补。踩到的三个连带坑：
 
 - `parse_entry` 正常路径经 `make_entry` 会**丢掉指纹** ⇒ 重启后幂等失效。修：读盘后显式回填。
 - **无增益条目没打标** ⇒ 下次还会再问一遍。修：无增益也写指纹并落盘，失败回滚。
 - `make_entry`（写盘严格路径）**刻意不认** `enhanced_sig`，防前端伪造「已增强」。
 
-五条边界手动实测：首轮 4 条 4 次调用 → 再点 `ok=False` 调用不增 → **重启后指纹 4/4 保留、再点仍不增**
+五条边界手动实测：首轮 4 条 4 次调用 → 再点 `ok=False` 调用不增 → **重启后指纹 4/4 保留、再点仍不增**  
 → 手改关键词后指纹清空、再点 `total=1` → 撤销 `restored=1`、再点 `ok=True`。
 
 **② 前端启动后徽标停在「未运行」（自相矛盾）**
 
-`startEnhance` 只改了内部 `state`，徽标要等 1.2s 后首轮轮询才纠正，
-而按钮那时已显示「增强中…」。修：启动后**立即渲染 running**，
+`startEnhance` 只改了内部 `state`，徽标要等 1.2s 后首轮轮询才纠正，  
+而按钮那时已显示「增强中…」。修：启动后**立即渲染 running**，  
 且 `undo_available` 沿用当前按钮态（传 `false` 会把上次遗留的可撤销快照按钮误灭掉）。
 
 **③ `timeout_ms` 的断言口径错了（SDK 三层源码取证）**
 
-`timeout_ms` 是 **RPC 层参数，不在业务 args 里**：`LLMCapability.generate` → `call_capability`
-把它摘成具名参数 → `call_host_method(..., timeout_ms=...)` → `rpc_call(...)`。
-冒烟原来查 args 永远查不到 ⇒ 假绿。修：FakeHost 记 `rpc_timeouts`，断言改查 RPC 层，
+`timeout_ms` 是 **RPC 层参数，不在业务 args 里**：`LLMCapability.generate` → `call_capability`  
+把它摘成具名参数 → `call_host_method(..., timeout_ms=...)` → `rpc_call(...)`。  
+冒烟原来查 args 永远查不到 ⇒ 假绿。修：FakeHost 记 `rpc_timeouts`，断言改查 RPC 层，  
 并额外断言 `timeout_ms` **不在** args 里。
 
-**④ 终态与统计的竞态**：先写 `state=finished` 再在 `finally` 里算 `changed`，
+**④ 终态与统计的竞态**：先写 `state=finished` 再在 `finally` 里算 `changed`，  
 前端看到结束就停轮询 ⇒ 读到「已完成但 changed=0」。修：**统计先算完、`state` 最后写**。
 
-**⑤ 前端轮询不能碰宿主并发墙**：宿主 `plugin-custom-page.tsx` 每插件**并发上限 2**。
-改用**递归 `setTimeout`**（不用 `setInterval`，避免慢响应堆叠），初始化/撤销路径**串行** status → list。
-连续查询失败 5 次后停手，且**刻意不把 state 改成 idle**——查询失败不等于任务没在跑，
+**⑤ 前端轮询不能碰宿主并发墙**：宿主 `plugin-custom-page.tsx` 每插件**并发上限 2**。  
+改用**递归 `setTimeout`**（不用 `setInterval`，避免慢响应堆叠），初始化/撤销路径**串行** status → list。  
+连续查询失败 5 次后停手，且**刻意不把 state 改成 idle**——查询失败不等于任务没在跑，  
 写 idle 会点亮「开始增强」诱导用户重复触发。
 
 ### 守卫改造与新增判据
 
-| 判据 | 内容 |
-| --- | --- |
-| `test_llm_calls_confined_to_enhance` | 替代原「零 `ctx.llm`」守卫：AST 扫全部 .py 全部函数，调用必须恰好落在白名单唯一一项 `plugin.py::_generate_enhance`（**文件名+函数名双限定**）；只许 `generate`；**自带探针**（喂真含调用的代码给匹配器）+ **同名函数在别的文件必须仍被拒** |
-| `test_llm_usage_is_enhance_only_and_never_touches_content` | caps 恰 5 项、`llm.*` 只许 generate、`draft_si`/`compare_si` 不许复活、`enhance_si` 零 ctx |
-| `test_enhance_never_rewrites_entry_content` | AST 钉死只许写 keys/title/指纹（**写入白名单**，多写一个 `priority` 就红）；撤销快照字段**精确相等**（不是子集——子集判定发现不了「多带字段」，还会被无关局部字典误报）。两条都做了变异验证：N15 快照多带 `content`、N16 顺手改 `priority`，均 CAUGHT |
-| `tests/test_enhance.py`（新增） | 28 项：净化闸门正反例、坏 JSON 五态、词级隔离、幂等五边界、落盘往返、防伪造、超时三取一、配置错误只调 1 次、RPC 余量、并发拒绝、取消、预算停手、终态原子发布、卸载取消 |
-| `tests/test_webui_enhance.js` + `webui_harness.js`（新增） | Node 直跑零依赖，最小 DOM/maibot 桥 shim，**53 项断言**：峰值并发 ≤1、终态停轮询、用户取消不弹红条、撤销提示不被擦掉、刷新页面接管进度、force 真传 |
+| 判据                                                         | 内容                                                                                                                                                              |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_llm_calls_confined_to_enhance`                       | 替代原「零 `ctx.llm`」守卫：AST 扫全部 .py 全部函数，调用必须恰好落在白名单唯一一项 `plugin.py::_generate_enhance`（**文件名+函数名双限定**）；只许 `generate`；**自带探针**（喂真含调用的代码给匹配器）+ **同名函数在别的文件必须仍被拒**     |
+| `test_llm_usage_is_enhance_only_and_never_touches_content` | caps 恰 5 项、`llm.*` 只许 generate、`draft_si`/`compare_si` 不许复活、`enhance_si` 零 ctx                                                                                  |
+| `test_enhance_never_rewrites_entry_content`                | AST 钉死只许写 keys/title/指纹（**写入白名单**，多写一个 `priority` 就红）；撤销快照字段**精确相等**（不是子集——子集判定发现不了「多带字段」，还会被无关局部字典误报）。两条都做了变异验证：N15 快照多带 `content`、N16 顺手改 `priority`，均 CAUGHT |
+| `tests/test_enhance.py`（新增）                                | 28 项：净化闸门正反例、坏 JSON 五态、词级隔离、幂等五边界、落盘往返、防伪造、超时三取一、配置错误只调 1 次、RPC 余量、并发拒绝、取消、预算停手、终态原子发布、卸载取消                                                                     |
+| `tests/test_webui_enhance.js` + `webui_harness.js`（新增）     | Node 直跑零依赖，最小 DOM/maibot 桥 shim，**53 项断言**：峰值并发 ≤1、终态停轮询、用户取消不弹红条、撤销提示不被擦掉、刷新页面接管进度、force 真传                                                                    |
 
 ### 交付实测（2026-11-17，官方渠道当轮核实）
 
-`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**；
+`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**；  
 `pypi.org/pypi/maibot-plugin-sdk/json` → **2.23.0**（本地隔离环境同为 2.23.0）。
 
-| 项目 | 结果 |
-| --- | --- |
-| `gate.sh`（唯一门禁入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 62 / WARN 0 / FAIL 0） |
-| 全量 pytest | **237 passed / 2 skipped / 0 failed**（v1.10.0 为 207） |
-| 包式加载冒烟 | **PASS 178 / FAIL 0** |
+| 项目                     | 结果                                                                                                            |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `gate.sh`（唯一门禁入口）      | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 62 / WARN 0 / FAIL 0）                                        |
+| 全量 pytest              | **237 passed / 2 skipped / 0 failed**（v1.10.0 为 207）                                                          |
+| 包式加载冒烟                 | **PASS 178 / FAIL 0**                                                                                         |
 | 官方宿主 `PluginLoader` 探针 | MaiBot **v1.4.5** + SDK **2.23.0**：`loaded=1`、`components=26`、`caps=5`、`instance=yes`、`PLUGIN_VERSION=1.11.0` |
-| 前端行为回归（Node 22.22.2） | **53 项断言全绿** |
-| 反向验证 | 后端 **16/16 CAUGHT**、前端 **8/8 CAUGHT** |
+| 前端行为回归（Node 22.22.2）   | **53 项断言全绿**                                                                                                  |
+| 反向验证                   | 后端 **16/16 CAUGHT**、前端 **8/8 CAUGHT**                                                                         |
 
-**未在真机验证**：三页 WebUI 在 dashboard 的实际渲染观感、真实模型产出质量
-（本地用可编程桩验证编排与净化口径）。`host_application.max_version` 保持 **1.4.5**
+**未在真机验证**：三页 WebUI 在 dashboard 的实际渲染观感、真实模型产出质量  
+（本地用可编程桩验证编排与净化口径）。`host_application.max_version` 保持 **1.4.5**  
 （= 当轮官方最新，已用该版本源码 loader 实测通过）。
 
 ### 反向验证（变异测试）
 
-**用例全绿 ≠ 有判别力**。两个脚本把缺陷按**真实形态**注入回去确认用例真会红：
+**用例全绿 ≠ 有判别力**。两个脚本把缺陷按**真实形态**注入回去确认用例真会红：  
 `tests/mutation_check_enhance.py` **16 项全部 CAUGHT**、`tests/mutation_check_webui.py` **8 项全部 CAUGHT**。
 
-**接入门禁的方式**：devkit 的 `run_gates.py` 只认四步（check/contracts/smoke/pytest），
-不认识 Node 测试与变异脚本；devkit 是**跨插件共享工具**，为一个插件改它不合适。
+**接入门禁的方式**：devkit 的 `run_gates.py` 只认四步（check/contracts/smoke/pytest），  
+不认识 Node 测试与变异脚本；devkit 是**跨插件共享工具**，为一个插件改它不合适。  
 所以新增 `tests/test_frontend_gate.py` 做桥接，`gate.sh` 跑 pytest 时自然覆盖：
 
 - **前端 53 项断言**：默认跑（Node 直跑、秒级；缺 Node 记 SKIP）。
-- **反向验证**：默认 SKIP，需 `SI_RUN_MUTATION=1` 显式跑。理由是它会**临时改写源码**，
-  若在全量 pytest 里被 `-x` 或 Ctrl+C 打断可能留下变异体污染源码（本轮真踩过一次残留）。
+- **反向验证**：默认 SKIP，需 `SI_RUN_MUTATION=1` 显式跑。理由是它会**临时改写源码**，  
+  若在全量 pytest 里被 `-x` 或 Ctrl+C 打断可能留下变异体污染源码（本轮真踩过一次残留）。  
   交付前显式跑一次，既不拖慢日常门禁也不冒污染风险。
 
 **⑥ 「还原后基线不通过」的假警报（环境拦截，不是代码缺陷）**
 
-变异脚本跑到最后一轮报「还原有误」，但源码 grep 干净、同口径手工复跑 56 passed。
-症状很怪：**56 个点全过、`[100%]` 也打了，却没有 `56 passed` 汇总行**。
+变异脚本跑到最后一轮报「还原有误」，但源码 grep 干净、同口径手工复跑 56 passed。  
+症状很怪：**56 个点全过、`[100%]` 也打了，却没有 `56 passed` 汇总行**。  
 加诊断打出 stderr 才看到真因：
 
 ```
@@ -144,19 +200,19 @@ v1.6.0~v1.8.3 失败的是**让模型生成正文**：会编造设定、不按�
  "targets":["...Temp\\pytest-of-38160\\garbage-..."]}
 ```
 
-跑十几轮变异后，pytest 收尾要清理累积的 `tmp_path` 垃圾目录，数量攒到 51 个
-**超过沙箱 safe-delete 的批量阈值 50** ⇒ 被拦下，进程非 0 退出。
+跑十几轮变异后，pytest 收尾要清理累积的 `tmp_path` 垃圾目录，数量攒到 51 个  
+**超过沙箱 safe-delete 的批量阈值 50** ⇒ 被拦下，进程非 0 退出。  
 修：每轮用独立 `--basetemp`（`tempfile.mkdtemp`），不触发批量清理。
 
-> 教训：**先取 stderr 再下结论**。我一开始猜「父子 pytest 争抢缓存」，加了
+> 教训：**先取 stderr 再下结论**。我一开始猜「父子 pytest 争抢缓存」，加了  
 > `-p no:cacheprovider` 后仍复现 —— 猜错了一次。诊断输出的成本远低于反复猜。
 
 本轮在变异测试上踩到的两条方法论教训（值得记住）：
 
 1. **用例前置态必须让缺陷可观测**：验「撤销提示被擦掉」时初始明细为空，提前写也能存活 ⇒ 变异 MISSED。
-2. **变异不能只「多加一句」而保留末尾的正确写入**：那样缺陷根本不可观测。
-   N12 最终改成「把 `state` 挪到 `await _save_undo` 之前、末尾正确写入保留」——
-   最终统计仍然对，**唯一差别就是那个竞态窗口**，这才叫验证到了判据本身。
+2. **变异不能只「多加一句」而保留末尾的正确写入**：那样缺陷根本不可观测。  
+   N12 最终改成「把 `state` 挪到 `await _save_undo` 之前、末尾正确写入保留」——  
+   最终统计仍然对，**唯一差别就是那个竞态窗口**，这才叫验证到了判据本身。  
    （N10 一开始被我写成只加一句 `# noqa` 的**空变异**，必然 MISSED，已换成删除原文词闸门的真实缺陷。）
 
 ---
@@ -169,109 +225,110 @@ v1.6.0~v1.8.3 失败的是**让模型生成正文**：会编造设定、不按�
 
 > 草稿确认好麻烦，条目多的时候要一个个点编辑再滚动到下面点保存。
 
-60 条草稿 = 60 次「点编辑 → 页面不动 → 手动滚到编辑器 → 点保存 → 滚回草稿区」。
-切分是确定性的、不扩写不编造，绝大多数草稿根本不需要改——审阅应该是「过目 → 一键入库」，
+60 条草稿 = 60 次「点编辑 → 页面不动 → 手动滚到编辑器 → 点保存 → 滚回草稿区」。  
+切分是确定性的、不扩写不编造，绝大多数草稿根本不需要改——审阅应该是「过目 → 一键入库」，  
 只有个别要改的才进编辑器。
 
 ### 改动
 
-| 位置 | 改动 |
-| --- | --- |
-| 草稿区工具条 | 新增**「全部保存」**（默认全勾）+「全选待存」+ 待存计数 + 分批进度 |
-| 每张草稿卡 | 新增勾选框（不勾 = 这次不入库）+ **「保存这条」**（就地入库，不开编辑器） |
-| 单条编辑器 | 打开时 `scrollIntoView` **自动滚入视野**（修「点了编辑还要手动找」） |
-| 后端 | 新增 `lorebook_batch_save` API：**一把锁内改完、一次原子写盘**；坏条目带序号进 `failed` 不拖垮整批；只收新建（带 id 拒绝，防误覆盖）；容量超 `MAX_ENTRIES` 的部分进 `failed` 不静默截断；写盘失败回滚内存追加 |
-| webui.json | 新增 `batch_save` action，条目 schema 与单条 `save` 完全同口径（去掉 id） |
+| 位置         | 改动                                                                                                                                        |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 草稿区工具条     | 新&#x589E;**「全部保存」**（默认全勾）+「全选待存」+ 待存计数 + 分批进度                                                                                             |
+| 每张草稿卡      | 新增勾选框（不勾 = 这次不入库）+ **「保存这条」**（就地入库，不开编辑器）                                                                                                 |
+| 单条编辑器      | 打开时 `scrollIntoView` **自动滚入视野**（修「点了编辑还要手动找」）                                                                                             |
+| 后端         | 新增 `lorebook_batch_save` API：**一把锁内改完、一次原子写盘**；坏条目带序号进 `failed` 不拖垮整批；只收新建（带 id 拒绝，防误覆盖）；容量超 `MAX_ENTRIES` 的部分进 `failed` 不静默截断；写盘失败回滚内存追加 |
+| webui.json | 新增 `batch_save` action，条目 schema 与单条 `save` 完全同口径（去掉 id）                                                                                  |
 
-组件数 **21 → 22**（+1 API），capabilities 不变（4 项）。
+组件数 **21 → 22**（+1 API），capabilities 不变（4 项）。  
 ⚠ **组件数变化 ⇒ 真机必须完整重启 MaiBot**（热重载不重注册）。
 
 ### 宿主 64KiB 参数墙与分片（实测钉死）
 
-宿主 `webui_schema.MAX_ARGUMENT_BYTES = 65536`：**整个 action 参数 JSON 超 64KiB 直接拒**。
+宿主 `webui_schema.MAX_ARGUMENT_BYTES = 65536`：**整个 action 参数 JSON 超 64KiB 直接拒**。  
 用官方 v1.4.5 真实校验器实测：
 
 - 60 条典型字段草稿（短标题短正文）→ 一次过；
 - 单条 20000 汉字顶格正文 → 恰好能过（≈60KB）；**两条就拒**；
-- 顶格正文 + 顶格标题 + 40 个顶格关键词的单条 ≈ 66KB → **连既有单条 save 也拒**
+- 顶格正文 + 顶格标题 + 40 个顶格关键词的单条 ≈ 66KB → **连既有单条 save 也拒**  
   （宿主历史限制，不是本次引入；正常设定条目远达不到）。
 
-所以前端按**「条数 ≤60 且估算 UTF-8 体积 ≤48KiB」双约束分片**、逐片提交：
-某片失败只影响该片（草稿保持待过审并提示原因），后续片继续，最后汇总
-「入库 N 条，M 条未入库：原因」。分片函数用页面同一份代码在 Node 里做过字节量单测：
+所以前端&#x6309;**「条数 ≤60 且估算 UTF-8 体积 ≤48KiB」双约束分片**、逐片提交：  
+某片失败只影响该片（草稿保持待过审并提示原因），后续片继续，最后汇总  
+「入库 N 条，M 条未入库：原因」。分片函数用页面同一份代码在 Node 里做过字节量单测：  
 60 短条 → 1 片；3 条顶格长文 → 3 片；混合 60 条 → 3 片且每片 < 64KiB。
 
 ### 验证
 
-- pytest **207 passed**（新增 9 个用例：批量落盘 / 原子写盘 / 坏条目隔离 / 上限 /
+- pytest **207 passed**（新增 9 个用例：批量落盘 / 原子写盘 / 坏条目隔离 / 上限 /  
   容量溢出 / 写盘失败回滚 / 与单条同口径 / 绑定声明 / UI 元素）；
 - 冒烟改走真实路径：「全部保存」= `batch_save` 一次入库全部草稿 → 口语检索照常命中；
-- **反向验证 4 项全部 FAILED 后还原**：批量退化为逐条写盘 / 一条坏拖垮整批 /
+- **反向验证 4 项全部 FAILED 后还原**：批量退化为逐条写盘 / 一条坏拖垮整批 /  
   容量静默截断 / 删掉体积分片约束——对应守卫全部抓住。
 
-复现用例：`test_batch_save_creates_entries_and_persists`、`test_batch_save_single_atomic_write`、
-`test_batch_save_bad_entries_isolated_not_fatal`、`test_batch_save_capacity_overflow_reported`、
-`test_batch_save_write_failure_rolls_back_memory`、`test_batch_save_matches_single_save_semantics`、
+复现用例：`test_batch_save_creates_entries_and_persists`、`test_batch_save_single_atomic_write`、  
+`test_batch_save_bad_entries_isolated_not_fatal`、`test_batch_save_capacity_overflow_reported`、  
+`test_batch_save_write_failure_rolls_back_memory`、`test_batch_save_matches_single_save_semantics`、  
 `test_webui_json_declares_batch_save_binding`、`test_lorebook_html_has_draft_batch_save_ui`。
 
 ---
 
 ## v1.9.3（2026-11-16）
 
-**一句话**：删掉为**中间版本**留的兼容拐棍，只保留「**仓库版 v1.3.3 → 当前版**」这一条升级通路。
+**一句话**：删掉为**中间版本**留的兼容拐棍，只保留「**仓库版 v1.3.3 → 当前版**」这一条升级通路。  
 净删 **262 行**、新增 97 行（其中含一条终点验收用例）。
 
 ### 口径：只保证两端，不维护中间
 
-需求明确：**从 GitHub 仓库那版直接升到当前版没问题就行**，
+需求明确：**从 GitHub 仓库那版直接升到当前版没问题就行**，  
 v1.3.3 与当前版之间那十几个版本各自的过渡逻辑不用管。
 
 所以判据是「**这条路径的终点能不能用**」，而不是「每个历史版本都能平滑过渡」：
 
-| 保留（它就是仓库版→当前版的桥） | 删除（中间版本的拐棍） |
-| --- | --- |
-| `[general] infos` + `[profile]` 配置节 | `warn_legacy_edits` 开关 |
-| `migrate_from_config()` 首启建库 | `config_infos_fingerprint()` 指纹函数 |
-| `[lorebook] auto_migrate` 开关 | `_check_legacy_edits()` 改动告警（含 `_legacy_fingerprint` / `_legacy_warned` 两个状态） |
-| 根级 `infos` 归拢进 `[general]`（仓库版写法） | `_reload_infos()` / `self._infos`（**只写不读的死状态**） |
-| `collect_infos()`（建库素材读入） | `search_infos()` / `score_info_item()` / `format_search_results()` / `_query_score()`（v1.9.0 换 `search_si` 后的整条旧检索链） |
+| 保留（它就是仓库版→当前版的桥）                    | 删除（中间版本的拐棍）                                                                                                          |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `[general] infos` + `[profile]` 配置节 | `warn_legacy_edits` 开关                                                                                               |
+| `migrate_from_config()` 首启建库        | `config_infos_fingerprint()` 指纹函数                                                                                    |
+| `[lorebook] auto_migrate` 开关        | `_check_legacy_edits()` 改动告警（含 `_legacy_fingerprint` / `_legacy_warned` 两个状态）                                        |
+| 根级 `infos` 归拢进 `[general]`（仓库版写法）   | `_reload_infos()` / `self._infos`（**只写不读的死状态**）                                                                      |
+| `collect_infos()`（建库素材读入）           | `search_infos()` / `score_info_item()` / `format_search_results()` / `_query_score()`（v1.9.0 换 `search_si` 后的整条旧检索链） |
 
 ### 为什么这些是「多余」而不是「兼容」
 
-- **`self._infos` 是死状态**：全文件只有赋值与清空，**没有任何读取点**，
-  唯一「用途」是 `book` 为 None 时日志里的兜底数字（已改成 0）。
+- **`self._infos` 是死状态**：全文件只有赋值与清空，**没有任何读取点**，  
+  唯一「用途」是 `book` 为 None 时日志里的兜底数字（已改成 0）。  
   它让人以为插件还维护着第二份档案，实际设定只有 `lorebook.json` 一份。
-- **旧检索链零引用**：`search_infos` / `score_info_item` / `format_search_results`
-  在生产代码里**一次都没被调用**（v1.9.0 起检索走 `search_si`），
+- **旧检索链零引用**：`search_infos` / `score_info_item` / `format_search_results`  
+  在生产代码里**一次都没被调用**（v1.9.0 起检索走 `search_si`），  
   只有测试还在测它们——**测试给死代码续命**，删代码就得连用例一起删。
-- **指纹告警是过渡期产物**：它解决的是「刚迁移完那阵子用户还在改旧配置」，
-  属于中间版本的临时提醒。现在配置页文案已直接写明「条目本体在设定库」，
+- **指纹告警是过渡期产物**：它解决的是「刚迁移完那阵子用户还在改旧配置」，  
+  属于中间版本的临时提醒。现在配置页文案已直接写明「条目本体在设定库」，  
   不需要再靠指纹比对去打 WARNING。
 
-⚠ **`_title_score` / `_keyword_score` / `_ratio` 刻意保留**：
-`score_claim()`（声明校验）仍在复用它们。删旧检索链时按调用图逐个核对过，
+⚠ **`_title_score` / `_keyword_score` / `_ratio` 刻意保留**：  
+`score_claim()`（声明校验）仍在复用它们。删旧检索链时按调用图逐个核对过，  
 不是一刀切按「打分函数」批量删。
 
 ### 其它清理
 
-- `tests/test_draft.py` → **`tests/test_batch_toggle.py`**：内容早已是批量启停测试
+- `tests/test_draft.py` → **`tests/test_batch_toggle.py`**：内容早已是批量启停测试  
   （LLM 拆解用例 v1.9.0 就删净了），留着 `draft` 这名字会让人以为还有拆解功能。
-- 配置页文案：「自我信息（旧版·只读）」→ **「自我信息（建库素材·只读）」**，
+- 配置页文案：「自我信息（旧版·只读）」→ **「自我信息（建库素材·只读）」**，  
   hint 改为「本节只在首次建库时读一次」——说清它的真实职责，而不是含糊的「旧版兼容」。
-- 删掉 7 个已删功能的用例（旧检索 5 个 + 指纹 1 个 + 告警 1 个）；
+- 删掉 7 个已删功能的用例（旧检索 5 个 + 指纹 1 个 + 告警 1 个）；  
   3 处 `_reload_infos()` 断言改走保留的 `_raw_infos()`，**判据不变**。
 
 ### 新增终点验收用例（已反向验证）
 
-`test_repo_v133_config_upgrades_to_current_end_to_end`：
-素材照抄远端 `origin/main` 的配置形态（含已删的 `[vision]` 整节、字符串写法的
-`keywords`、无关键词条目），走宿主真实链路
-`rebuild_plugin_config_data(新默认, 旧配置)` → `normalize_plugin_config` → `on_load`，
+`test_repo_v133_config_upgrades_to_current_end_to_end`：  
+素材照抄远端 `origin/main` 的配置形态（含已删的 `[vision]` 整节、字符串写法的  
+`keywords`、无关键词条目），走宿主真实链路  
+`rebuild_plugin_config_data(新默认, 旧配置)` → `normalize_plugin_config` → `on_load`，  
 断言用户视角的三件事：
 
 1. **设定一条不丢**：3 条 infos + profile 常驻条目都在，无关键词条目转常驻；
 2. **检索查得到**：问「狸猫你多高」命中「身高 168cm」（同义词搭桥对旧数据同样有效）；
 3. **命令还能用**：`/设定库状态` 正常返回。
+
 
 | 反向验证 | 结果 |
 | --- | --- |
@@ -545,6 +602,7 @@ v1.6.0 → v1.7.0 → v1.8.0 → v1.8.1 → v1.8.2 → v1.8.3 **连续六个版�
 | 成本 | 每次烧 token，取消也可能计费 | **零 token** |
 | 离线 | 不可用 | 可用 |
 
+
 ### 交付实测（2026-11-16）
 
 官方渠道**当轮重新核实**：`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**
@@ -744,6 +802,7 @@ FAILED test_api_truncated_reasoning_falls_back_to_exhausted_retry
 ## v1.8.2（2026-11-15）
 
 **一句话**：修 v1.8.1 的设计缺口——真机实证「输出 680 token = 预算 680」的**思考耗尽型**被双空快速失败误杀，思考预算（+4096）永远没机会用上。现区分「烧满预算（加量能救）」与「真双空（加量无意义）」。
+
 
 ### 根因（真机报错数据 + 代码走查）
 
@@ -964,6 +1023,8 @@ v1.8.1 部署后真机仍报：「模型没有输出正文……（本次输出 
 | **图库用例全用 8×8 纯色图** | 纯色图的 512px PNG 缩略图只有 138 字节，无论上限设多少都能过 ⇒ 用例对上一条缺陷**完全盲视**，这是它能漏到真机的原因 | 新增 `_make_illust_image`（渐变底 + 大量色块线条 + 逐像素扰动，复刻动漫立绘形态）。用例内含反向对照：断言磁盘缩略图 data URL **必须 > 24000**，否则判定「测试图不够真实，用例失去判别力」 |
 | **`window.prompt` 在宿主 iframe 里静默失效** | `plugin-custom-page.tsx` 的 iframe 是 `sandbox="allow-scripts allow-forms"`，**无 `allow-modals`** ⇒ `prompt()` 直接返回 null 且不报错，真机表现为「点改标签毫无反应」 | 改页内内联编辑行。本地 pytest 跑不到 iframe，新增静态门禁 `test_webui_pages_never_use_browser_modals` 扫 `webui/*.html`；已反向验证（塞回 prompt 即 FAILED） |
 | `_draft_generate` 里 `max(10, timeout)` 把 1 秒抬回 10 秒 | 超时用例传的短预算被双重抬高，测不到超时分支 | 改 `max(1, ...)`，10~300 的收敛只由配置层负责 |
+
+
 
 ---
 

@@ -58,7 +58,7 @@
     gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--si-border); }
   .si-card-title { font-size: 15px; font-weight: 650; margin: 0; }
   .si-kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .si-kpi { padding: 12px 14px; border-radius: calc(var(--si-radius) - 2px);
+  .si-kpi { padding: 12px 14px; border-radius: max(0px, calc(var(--si-radius) - 2px));
     border: 1px solid var(--si-border); background: var(--si-surface); }
   .si-kpi-label { font-size: 11.5px; color: var(--si-muted); margin-bottom: 4px; }
   .si-kpi-value { font-size: 20px; font-weight: 700; }
@@ -77,10 +77,27 @@
   .si-empty { padding: 20px; text-align: center; color: var(--si-muted); font-size: 13px; }
   .si-note { margin-top: 12px; padding: 10px 14px; border-radius: var(--si-radius);
     border: 1px solid var(--si-border); background: var(--si-soft); font-size: 12.5px; color: var(--si-muted); }
-  .si-diff { border: 1px solid var(--si-warn); border-radius: calc(var(--si-radius) - 2px);
+  .si-diff { border: 1px solid var(--si-warn); border-radius: max(0px, calc(var(--si-radius) - 2px));
     padding: 10px 12px; margin-bottom: 10px; font-size: 12.5px; }
   .si-diff-field { font-weight: 650; margin-bottom: 5px; }
   .si-diff-line { color: var(--si-muted); line-height: 1.6; }
+
+  /* ---- 方角主题跟随层（只在探测命中时生效）----
+     宿主把 custom 页放进 <iframe sandbox> 且不给 allow-same-origin，父页主题的
+     style / html.dark / --ef-* 一律穿不进来；能过桥的只有宿主采样的 --maibot-* 令牌。
+     配色与 var(--si-radius) 派生圆角因此已自动跟随，但**写死**的圆角
+     （品牌图标 10px、徽章与进度条 999px）不会跟着变方。
+
+     这一层只补那些写死值，全部挂在 html[data-ef-page='on'] 下：
+       · 判据 = 圆角令牌归零 + 字体族含宽体拉丁（Saira/Bahnschrift），两条都中才算；
+       · 没装主题时判据不成立 ⇒ 整层不生效，页面与旧版逐像素一致；
+       · 不加任何 maibot-* 组件类——宿主组件类无条件注入，加了会连没装主题时的
+         padding / 字体一起改掉。
+     真圆点（状态灯 50%）是语义圆点，保留不压。 */
+  html[data-ef-page='on'] .si-brand-icon { border-radius: 0; }
+  html[data-ef-page='on'] .si-badge { border-radius: 0; }
+  html[data-ef-page='on'] .si-progress,
+  html[data-ef-page='on'] .si-progress-fill { border-radius: 0; }
 </style>
 
 <div class="maibot-page si-root">
@@ -147,6 +164,38 @@
 
 <script>
 (function () {
+
+  /* ---------- 方角主题能力探测 ----------
+     宿主不告诉我们「装了哪个主题」（装主题时 dashboardStyle 仍是 modern），
+     所以只能判界面长什么样：圆角令牌归零 + 字体族含宽体拉丁，两条都中才认。
+     官方三风格（modern / millennium / future-retro）圆角都非 0，不会误判。
+     命中后只给 html 挂一个开关属性，形状变化全在 CSS 里，没命中就一个像素不动。
+     ⚠ 本段在 lorebook / gallery / diagnostics 三页逐字节一致，
+       由 tests 里的一致性断言钉住；改判据必须三页同步改。 */
+  var EF_WIDE_LATIN = /saira|bahnschrift/i;
+  function efTokenValue(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+  function efRadiusIsZero() {
+    var raw = efTokenValue("--maibot-radius");
+    if (!raw) return false;
+    var nums = raw.match(/-?[\d.]+/g);
+    if (!nums || !nums.length) return false;
+    return nums.every(function (n) { return parseFloat(n) === 0; });
+  }
+  function efDetectSquareTheme() {
+    var on = efRadiusIsZero() && EF_WIDE_LATIN.test(efTokenValue("--maibot-font-body"));
+    var html = document.documentElement;
+    if (on) html.setAttribute("data-ef-page", "on");
+    else html.removeAttribute("data-ef-page");
+  }
+  // 主题样式随 context 下发（初始 srcDoc 里没有），必须监听事件而不是只跑一次。
+  window.addEventListener("maibot:context", efDetectSquareTheme);
+  if (window.maibot && window.maibot.context && window.maibot.context.styles) efDetectSquareTheme();
+  // 字体是异步 data: 注入的，就绪后再判一次，避免首帧字体族还没解析出来。
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(efDetectSquareTheme).catch(function () {});
+  }
   var $ = function (id) { return document.getElementById(id); };
   function fail(message) {
     $('si-banner-text').textContent = String(message || '读取失败');

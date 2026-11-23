@@ -94,3 +94,128 @@ def test_mutation_checks_all_caught(script_name: str, expected: int):
     assert f"{expected} 项变异全部被捕获" in out, (
         f"{script_name} 的变异条数与预期 {expected} 不符（新增判据要同步这里的数字）：\n{out[-2000:]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 1.12.0 方角主题跟随层：只在探测命中时生效，没装主题必须逐像素不变
+# ---------------------------------------------------------------------------
+
+_EF_PAGES = ("lorebook", "gallery", "diagnostics")
+_EF_GATE = "html[data-ef-page='on']"
+
+
+def _si_html(page: str) -> str:
+    return (PLUGIN_DIR / "webui" / f"{page}.html").read_text(encoding="utf-8")
+
+
+def _si_style(page: str) -> str:
+    return _si_html(page).split("</style>")[0]
+
+
+def test_radius_calc_never_goes_negative():
+    """``calc(var(--si-radius) - Npx)`` 在方角主题下算出负值 = 非法值。
+
+    非法值让整条声明被丢弃，``border-radius`` 不继承 ⇒ 取初始值 0，
+    在主题下碰巧仍是方角（隐患非现症）；但令牌为小正值时会静默丢层级差。
+    统一 ``max(0px, calc(...))``，两种模式下都是合法值。
+    """
+    import re
+
+    total = 0
+    for page in _EF_PAGES:
+        html = _si_html(page)
+        assert not re.search(r"border-radius:\s*calc\(var\(--si-radius\)\s*-", html), (
+            f"{page}.html 仍有未钳住的负值 calc"
+        )
+        total += len(re.findall(r"max\(0px, calc\(var\(--si-radius\)", html))
+    assert total == 10, f"10 处派生圆角都必须走 max(0px, ...)，实际 {total}"
+
+
+def test_shape_layer_is_fully_gated():
+    """形状跟随层每条规则都必须带门控，否则没装主题时外观会变。"""
+    import re
+
+    for page in _EF_PAGES:
+        style = _si_style(page)
+        assert _EF_GATE in style, f"{page}.html 缺少方角跟随层门控"
+        for line in style.splitlines():
+            if re.search(r"border-radius:\s*0\s*;", line):
+                assert _EF_GATE in line, f"{page}.html 直角声明没门控: {line.strip()}"
+
+
+def test_no_new_host_component_classes():
+    """本轮不得**新增** maibot-* 组件类；既有的 ``maibot-page`` 必须保住。
+
+    宿主组件类**无条件**注入（1.4.8 ``lib/plugin-page-theme.ts:120-130``，与风格、
+    与是否装主题都无关），且 ``:133/:137`` 写死 ``.maibot-button{padding:8px 16px}``
+    / ``.maibot-card{padding:20px}``。新增控件类会连没装主题时的内边距和字体
+    一起改掉，违反「没装主题时保持现在的样子」。
+
+    ⚠ 与 cv_lyric_context 的口径差别：本插件**本来就有** ``maibot-page``
+    （``<div class="maibot-page si-root">``），那是既有状态、不是本轮引入，
+    删掉它反而会改变现有外观。所以这里断言的是「控件类零新增 + page 类仍在」，
+    不是「所有 maibot-* 一律为零」。
+    """
+    import re
+
+    # 只认 class 属性里的类名，不能把令牌名 var(--maibot-muted) 误判成类
+    # （--maibot-muted 是颜色令牌，.maibot-muted 才是类，两者同名不同物）。
+    class_attr = re.compile(r"""class\s*=\s*["']([^"']*)["']""")
+    control_cls = re.compile(
+        r"\bmaibot-(?:button|card|input|select|badge|table|inset|number|muted)\b"
+    )
+    for page in _EF_PAGES:
+        html = _si_html(page)
+        classes = " ".join(class_attr.findall(html))
+        offenders = control_cls.findall(classes)
+        assert not offenders, f"{page}.html 新增了宿主控件类: {sorted(set(offenders))}"
+        assert "maibot-page" in classes, (
+            f"{page}.html 丢了既有的 maibot-page（底色/字体基线会翻车）"
+        )
+
+
+def test_probe_and_gate_identical_across_pages():
+    """★ CSP 禁外链 ⇒ 探测代码只能每页内联一份，副本必须逐字节一致。
+
+    三页各有一份副本。判据以后要调整时漏改一页，那页就静默不跟随主题
+    （不报错、只是变回圆角），极难发现。这条断言把「副本同步」变成机器保证。
+    同 char-recog 的 test_generated_pages_are_in_sync 思路。
+    """
+    def probe(page: str) -> str:
+        text = _si_html(page)
+        start = text.index("/* ---------- 方角主题能力探测")
+        end = text.index("document.fonts.ready.then(efDetectSquareTheme)")
+        return text[start:end]
+
+    def gated(page: str) -> str:
+        text = _si_html(page)
+        start = text.index("/* ---- 方角主题跟随层")
+        return text[start:text.index("</style>")]
+
+    base_probe, base_gate = probe(_EF_PAGES[0]), gated(_EF_PAGES[0])
+    for page in _EF_PAGES[1:]:
+        assert probe(page) == base_probe, (
+            f"{page}.html 的探测代码与 {_EF_PAGES[0]}.html 不一致，改判据要三页同步"
+        )
+        assert gated(page) == base_gate, (
+            f"{page}.html 的门控 CSS 与 {_EF_PAGES[0]}.html 不一致"
+        )
+
+
+def test_probe_uses_capability_not_brand():
+    """探测按能力（界面长什么样），不按品牌。
+
+    宿主不传「装了哪个主题」——装主题时 dashboardStyle 仍是 modern。
+    判据 = 圆角令牌归零 + 字体族含宽体拉丁。主题样式随 context 下发
+    （初始 srcDoc 里没有），必须监听事件。
+    """
+    import re
+
+    for page in _EF_PAGES:
+        html = _si_html(page)
+        for key in ("--maibot-radius", "--maibot-font-body", "maibot:context",
+                    "data-ef-page", "removeAttribute", "document.fonts.ready"):
+            assert key in html, f"{page}.html 探测缺少要素: {key}"
+        assert not re.search(r"(?:dataset|context)\s*(?:\.|\[\s*['\"])dashboardStyle", html), (
+            f"{page}.html 不得读 dashboardStyle 判主题品牌"
+        )
