@@ -13,19 +13,19 @@
 **回复链路与管理界面默认零 LLM**：检索是本地确定性打分（同义词 + 三层加权），
 批量导入是纯规则切分。零 token 成本、零超时、同一输入永远同一输出，离线可用。
 
-**唯一的例外是 v1.11.0 新增的「关键词增强」**：你**手动点一下**才跑，模型只产出
+**唯一的例外是「关键词增强」**：你**手动点一下**才跑，模型只产出
 **关键词建议**与（仅限「第N段」这类无意义自动标题的）标题建议，
 **正文、启用状态、常驻标记永不改写**，跑完可一键撤销。不点就永远不调模型。
 
-- 插件 ID：`org.mai-mai.self-identity`，版本 **1.11.0**
+- 插件 ID：`org.mai-mai.self-identity`，版本 **1.12.0**
 - 基于 [SengokuCola/self_identity_plugin](https://github.com/SengokuCola/self_identity_plugin)（MIT）的思路重写
 - 条目语义参照 SillyTavern World Info，但**去掉全部依赖「每轮自动注入」的字段**（见下）
 
-## 更新日志
+## 关键词增强（唯一用到模型的功能）
 
-**完整版本历史、升级注意与各版本实测抓出的缺陷，全部在 [CHANGELOG.md](CHANGELOG.md)。**
+版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-当前版本 **v1.11.0**：**可选的关键词增强**——设定库页多一张卡片，点「开始增强」让模型
+设定库页有一张卡片，点「开始增强」让模型
 给关键词偏少的条目补几个**同义说法**（「怕的东西」补上「打雷 / 害怕 / 下雨」），
 问法换个说法也能命中。边界钉得很死：
 
@@ -38,9 +38,6 @@
 | **不编造** | 原文已出现的词拒收（正文层本来就能匹配，补了零增益）；句子、提示注入残片、超长词一律拒并留痕 |
 | **失败不静默** | 模型配置不可用**立刻中止整批**（不逐条烧无效调用）；单条失败跳过继续；进度面板显示失败/丢弃明细 |
 
-上一版 v1.10.0 是**草稿一键入库**（批量导入切出的草稿点「全部保存」原子入库）；
-v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径：GitHub 仓库版 v1.3.3 → 当前版**。
-
 > **⚠ 破坏性变更：`/世界书`、`/世界书状态`、`/世界书刷新`、`/世界书清单` 四个旧命令已删除，不再响应。**
 > 请改用 `/设定库`、`/设定库状态`、`/设定库刷新`。若宿主 `behavior_style`、群公告或你的肌肉记忆里
 > 还写着旧名，**必须一并改掉**，否则发出去会被当普通聊天。
@@ -49,47 +46,19 @@ v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径�
 宿主按 `data/plugins/<plugin_id>/` 分配数据目录，改 ID 会让真机设定库变成空库；
 改文件名等于读不到旧数据；改组件名/配置节等于换了一套组件与配置。这些是**标识符，不是展示文案**。
 
-上一版 **v1.9.0** 是定位调整：**从「每轮自动喂设定」改成「按需检索的自我设定库」**，并**整体移除 LLM 辅助**。
+**定位**：**按需检索的自我设定库**（不做每轮自动注入）；正文与检索**不经过 LLM**（唯一例外是下面的关键词增强）。
 
 | 改了什么 | 一句话 |
 | --- | --- |
 | **本地语义检索** | 「澜姐你多高」能查到「身高：168cm」。靠内置同义词表（56 组）搭桥 + 关键词/标题/正文三层加权（20/10/6），不再要求用户把每种问法都写成关键词 |
 | **长故事分层** | 超过 200 字的条目自动标 **备查**：不参与打分检索（不制造噪声），只在按标题点名时给全文 |
-| **规则切分批量导入** | 粘整篇设定文档 → 按「字段 / 段落 / 整篇」三种切法出草稿 → 过目后**「全部保存」一键入库**（v1.10.0，也可逐条改/存/丢弃）。**零 LLM、确定性、不扩写**，毫秒返回 |
-| **删掉整条 LLM 拆解链路** | `draft_si.py`（837 行）、拆解/摘要/补跑/推理兼容全部删除。**注意这条边界仍然有效**：v1.11.0 的关键词增强**不是**它的复活——那次让模型生成正文（会编造设定），这次模型只产出关键词建议，正文永不改写 |
+| **规则切分批量导入** | 粘整篇设定文档 → 按「字段 / 段落 / 整篇」三种切法出草稿 → 过目后**「全部保存」一键入库**（也可逐条改/存/丢弃）。**零 LLM、确定性、不扩写**，毫秒返回 |
+| **删掉整条 LLM 拆解链路** | `draft_si.py`（837 行）、拆解/摘要/补跑/推理兼容全部删除。**注意这条边界仍然有效**：关键词增强**不是**它的复活——它只产出关键词建议，正文永不改写 |
 | **字段精简 11 → 6** | 删 `group`/`order`/`scan_depth`/`secondary_keys`/`secondary_logic`；`priority` 改为自动化不再手填；新增 `searchable` |
 
-**为什么删 LLM**：v1.6.0~v1.8.3 连续四个版本都在修同一个东西——模型不按格式输出、超时、烧空预算、
+**为什么正文与检索不走 LLM**：过去连续四个版本都在修同一个东西——模型不按格式输出、超时、烧空预算、
 把思考碎片当答案。规则切分把这一整类故障从根上消掉了，而且导入是「把你写的字搬进条目」，
 本来就不需要模型改写。检索侧同理：同义词表是**可验证、可单测、离线可用**的，模型不是。
-
-> **v1.12.0 升级**：`config_version` → `1.12.0`，**组件数与 capabilities 均不变**（26 / 5）。
-> 只改三个自定义页面的 CSS 与前端脚本：方角主题下跟着变方角，**没装主题时逐像素不变**；
-> 10 处派生圆角钳到非负。后端、检索、增强、命令、配置项**一行未动**
-> ⇒ 设定数据与配置一条不动，可直接回滚到 v1.11.0。manifest 版本变更需完整重启 MaiBot。
->
-> **v1.11.0 升级**：`config_version` → `1.11.0`，**组件数 22 → 26**（+4 个增强 API）、
-> **capabilities 4 → 5**（新增 `llm.generate`）⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
-> 新增 `[enhance]` 配置节（6 个参数，默认值即可用）；`lorebook.json` 只多一个内部字段
-> `enhanced_sig`（缺省按空串读入）⇒ **设定数据一条不动，可直接回滚到 v1.10.0**（旧版静默忽略该字段）。
-> **不点「开始增强」就完全不调模型**，行为与 v1.10.0 一致。
->
-> **v1.10.0 升级**：`config_version` → `1.10.0`，**组件数 21 → 22**（+`lorebook_batch_save` API）、
-> capabilities 不变（4 项）⇒ **必须完整重启 MaiBot**（热重载不重注册组件）。
-> 配置结构与 `lorebook.json` 数据结构零变化，**设定数据一条不动**。
->
-> **v1.9.3 升级**：`config_version` → `1.9.3`，组件数与 capabilities 当时不变（21 / 4），
-> `lorebook.json` 数据结构零变化，**设定数据一条不动**。删掉的配置项 `warn_legacy_edits`
-> 会被静默忽略并在宿主重建配置时自动剔除，**不用手工改配置**。
->
-> **从仓库版 v1.3.3 升级**：整目录替换 + 完整重启即可。首启把 `[general] infos` + `[profile]`
-> 一次性建成设定库，之后条目本体在 `lorebook.json`。这条路径有端到端用例钉着
-> （`test_repo_v133_config_upgrades_to_current_end_to_end`：设定不丢 / 检索查得到 / 命令能用）。
->
-> **⚠ 从 v1.8.x 升级**：`config_version` → `1.11.0`，**组件数 23 → 26、capabilities 5 → 5**（旧版的 `llm.generate` 在 v1.9.0 移除、v1.11.0 因关键词增强重新声明，用途已完全不同）⇒ **必须完整重启 MaiBot**（热重载不注册能力面）。
-> 旧 `[llm]` 节整节被忽略（`extra="ignore"`），旧条目里的 `group`/`order`/`scan_depth`/`secondary_*` 在下次保存时静默丢弃。
-> **设定库数据不丢**：标题/正文/关键词/启用/常驻原样保留，缺 `searchable` 的旧条目按 `true` 读入。
-> 逐版本的升级细节见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
 
@@ -104,7 +73,7 @@ v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径�
 | `/设定库` | Command | 文本条目清单（标题 + 关键词 + 常驻标记，给人看；编辑去 WebUI）。组件名 `lorebook_entries` |
 | `/设定库刷新` | Command | 重扫图库 + 重新读盘设定库 + 同步 profile 常驻条目 |
 | `/人设图库` | Command | 文本图库清单（带标签） |
-| 设定库页 | WebUI | 条目 CRUD、启停、**批量启停**（多选 + 全选本页）、搜索筛选、分页、**规则切分批量导入**（字段/段落/整篇三选一，草稿**一键入库**/逐条保存/勾选排除）、**关键词增强**（v1.11.0：手动触发 + 进度条 + 失败/丢弃明细 + 强制重跑 + 一键撤销）、**命中试跑**（看这句话命中谁、同义词扩展成什么、被预算挤掉谁） |
+| 设定库页 | WebUI | 条目 CRUD、启停、**批量启停**（多选 + 全选本页）、搜索筛选、分页、**规则切分批量导入**（字段/段落/整篇三选一，草稿**一键入库**/逐条保存/勾选排除）、**关键词增强**（手动触发 + 进度条 + 失败/丢弃明细 + 强制重跑 + 一键撤销）、**命中试跑**（看这句话命中谁、同义词扩展成什么、被预算挤掉谁） |
 | 人设图库页 | WebUI | 缩略图浏览、上传、删除、改装扮标签、重扫 |
 | 诊断页 | WebUI | 设定库统计 / 备查条数 / 落盘路径 / 图库状态 / **宿主人设只读漂移比对** / 图像判定联动 / **检索与导入参数（零 LLM 徽章）** |
 
@@ -126,7 +95,7 @@ v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径�
 | 方面 | 现状 |
 | --- | --- |
 | 模型不调工具时 | 条目**等于不存在**，Bot 会凭印象作答（人设漂移） |
-| 为什么不加 hook | v1.1.0–v1.2.0 曾用 hook 注入身份卡：落点冗余、提示不可执行（replyer 链路没有工具定义）、只活一次请求、把插件永久挂在回复主链上。v1.3.0 已移除，v1.5.0 继续不回归 |
+| 为什么不加 hook | 曾试过 hook 注入身份卡：落点冗余、提示不可执行（replyer 链路没有工具定义）、只活一次请求、把插件永久挂在回复主链上。已移除，不再回归 |
 | 对冲 1：工具描述强引导 | `search_self_information` 描述首句就是「回答任何关于你自己的问题前必须先调用本工具」 |
 | 对冲 2：宿主 behavior_style | **建议你自己写一句**（planner 能看工具，replyer 不能），见下 |
 | 对冲 3：状态命令显式标注 | `/设定库状态` 固定输出「运行模式：工具检索（零 hook，不自动注入）」 |
@@ -159,18 +128,8 @@ v1.9.3 删掉为中间版本留的兼容拐棍，**只保证一条升级路径�
 **版本要求**：宿主 `1.3.19 ~ 1.4.5`，SDK `2.8.0 ~ 2.23.0`。低于 1.3.19 的宿主没有 custom WebUI 协议 v2，
 三页管理界面不可用；`personality.get_current` 缺失时诊断页的漂移比对降级为「不可用」，其它功能不受影响。
 
-> **从 v1.6.0 ~ v1.8.3 升级（跨 LLM 移除）**：`config_version` 升到 `1.9.0`。
-> **组件数 23 → 21、capabilities 5 → 4 ⇒ 必须完整重启**（能力面只在启动时注册）。
-> 旧 `[llm]` 节**整节失效但不会被删**（`extra="ignore"`），退回旧版本仍可用。
-> 设定库里旧条目的 `group` / `order` / `scan_depth` / `secondary_keys` / `secondary_logic`
-> **读入时忽略、下次保存时落盘丢弃**；标题/正文/关键词/启用/常驻不动，缺 `searchable` 按 `true` 读。
-> **行为变化要留意**：以前靠 `secondary_logic=not` 做排除、靠 `scan_depth` 做窗口门控的条目，
-> 现在改为统一走打分 + 阈值；如果某条长文以前能命中、现在查不到了，多半是被自动判成**备查**
-> （>200 字），在编辑框勾上「参与检索」即可恢复。
->
-> **从 v1.4.0 升级**：`config_version` 升到 `1.5.0`，Runner 按「新默认骨架 + 旧值覆盖」保值重建。
-> 首次启动会把 `[general] infos` 与 `[profile]` 一次性导入 `lorebook.json`（`lorebook.json` 已存在就不再导入）；
-> **旧配置一行都不删**，随时可以退回旧版本。`max_card_chars` 等已删字段按 `extra="ignore"` 静默忽略。
+> **改版本后必须完整重启**：`manifest.version` 或 `config_version` 变更时，热重载不会重新注册
+> 组件与能力面，只有完整重启才生效（对照上面第 2 步）。仅改前端页面或文档的版本可直接热重载。
 
 ## 配置
 
@@ -233,12 +192,12 @@ admin_ids = []                   # 允许用命令的管理员 QQ；留空 = 只
 [lorebook]
 auto_migrate = true              # 首启把 infos + profile 一次性导入设定库（幂等）
 
-[import_]                        # v1.9.0：规则切分批量导入（纯本地，零 LLM、零 token）
+[import_]                        # 规则切分批量导入（纯本地，零 LLM、零 token）
 max_input_chars = 20000          # 单次粘贴文档字数上限（200~20000）；只防超大粘贴，没有成本顾虑
 max_entries = 60                 # 单次最多切出几条草稿（1~60），防一次淹没审阅列表
 reference_chars = 200            # 超过多少字自动标「备查」（40~2000）：不参与打分，只按标题取全文
 
-[enhance]                        # v1.11.0：关键词增强（唯一用模型的功能，手动点才跑）
+[enhance]                        # 关键词增强（唯一用模型的功能，手动点才跑）
 task_name = "utils"              # 宿主模型**任务名**（不是模型名）；必须是宿主已配置的任务，否则整批立即中止
 timeout_seconds = 30             # 单条超时（5~300）。⚠ 这是宿主整条回退链的总预算，不是单模型超时
 budget_seconds = 0               # 整个任务总时长上限（0~7200），0 = 不限，靠手动取消
@@ -257,13 +216,13 @@ max_new_keys = 8                 # 单条最多补几个新词（1~8），防一
 > `[profile]` 与 `[[general.infos]]` 是一整套**可直接粘贴**的通用模板示例（虚构的便利店夜班店员）。
 > 换成自己的设定时注意权威顺序：① 你写的设定文档 → ② 说话风格（`speech_style` 或宿主 `reply_style`，二选一）
 > → ③ **素材里没有的细节不要凭想象补**——写进设定库的假设定会被 `verify_self_claim` 当成事实来源。
-> v1.3.2 起本包**不附带任何人设图与设定页**，把自己的图放进 `self_image/` 即可。
+> 本包**不附带任何人设图与设定页**，把自己的图放进 `self_image/` 即可。
 
 ### 设定条目字段（语义参照 SillyTavern World Info）
 
 条目本体不在 `config.toml` 里，在 `lorebook.json`，由 WebUI 编辑。字段语义：
 
-**WebUI 编辑框只有 6 个字段**（v1.9.0 从 11 个精简而来）：
+**WebUI 编辑框只有 6 个字段**（从 11 个精简而来）：
 
 | 字段 | 默认 | 语义 |
 | --- | --- | --- |
@@ -281,9 +240,9 @@ max_new_keys = 8                 # 单条最多补几个新词（1~8），防一
 | `priority` | 预算保留优先级，**自动化**：常驻 = 1000、普通 = 100，不接受手填（手填只会在「谁被预算挤掉」上制造玄学） |
 | `source` | `profile` = 由 `[profile]` 自动同步；一旦在 WebUI 手改就变 `webui`，热重载不再覆盖 |
 | `token_estimate` | 派生值（CJK 逐字 1 token，其余 4 字符 1 token），供预算裁剪 |
-| `enhanced_sig` | v1.11.0：**关键词集合的指纹**（顺序无关、去重、大小写无关的 sha256 前 32 位）。非空且与当前关键词对得上 = 这条已增强过，不再重复烧 token。**用指纹而不是布尔标记**：你手改关键词后指纹自然对不上，条目自动重新变成待增强，不需要「手改时清标记」这种容易忘的逻辑。撤销时连指纹一起回填（通常是空串）⇒ 撤销后能重新补。**写盘严格路径不接受外部传入**（防伪造「已增强」） |
+| `enhanced_sig` | **关键词集合的指纹**（顺序无关、去重、大小写无关的 sha256 前 32 位）。非空且与当前关键词对得上 = 这条已增强过，不再重复烧 token。**用指纹而不是布尔标记**：你手改关键词后指纹自然对不上，条目自动重新变成待增强，不需要「手改时清标记」这种容易忘的逻辑。撤销时连指纹一起回填（通常是空串）⇒ 撤销后能重新补。**写盘严格路径不接受外部传入**（防伪造「已增强」） |
 
-**v1.9.0 删掉的字段**：`group`（分组，从来没参与匹配，只是展示分类）、`order`（插入顺序，
+**不再支持的字段**（旧配置里若有，读入时忽略、下次保存时丢弃）：`group`（分组，从来没参与匹配，只是展示分类）、`order`（插入顺序，
 与 priority 两套排序互相打架）、`scan_depth`（依赖「扫描窗口」这个注入式概念）、
 `secondary_keys` + `secondary_logic`（AND/OR/NOT 二次过滤，在打分制下由权重与阈值自然替代）。
 旧数据里这些字段**读入时忽略、保存时丢弃**，不报错。
@@ -304,7 +263,7 @@ max_new_keys = 8                 # 单条最多补几个新词（1~8），防一
    → 单条装不下就整条跳过（不截断正文）→ 输出常驻在前、其余按分数降序
 ```
 
-**关键词可以留空**（v1.9.0 起）：标题和正文本身就参与打分，加上同义词搭桥，
+**关键词可以留空**：标题和正文本身就参与打分，加上同义词搭桥，
 「身高：168cm」这条即使一个关键词都不写，也能被「你多高」查到。
 只有**标题、正文、关键词全空**的条目才会被拒绝保存。
 迁移时旧 infos 里没关键词的条目仍**自动转成常驻**（保持旧行为，不会丢）。
@@ -326,9 +285,9 @@ max_new_keys = 8                 # 单条最多补几个新词（1~8），防一
 
 容量护栏：文件 ≤4 MB、条目 ≤500 条、正文 ≤20000 字符、id 只允许 `[A-Za-z0-9_-]`（绝不参与路径拼接）。
 
-#### 自我信息为什么在 `[general]` 节（v1.3.1 修复的静默丢数据缺陷）
+#### 自我信息为什么在 `[general]` 节（避免静默丢数据）
 
-v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置页加了条目、状态永远 0 条」。根因是三方契约不合：
+早期 `infos` 是**根级字段**（`[[infos]]`），真机上「配置页加了条目、状态永远 0 条」。根因是三方契约不合：
 
 | 环节 | 行为 |
 | --- | --- |
@@ -336,7 +295,7 @@ v1.3.0 之前 `infos` 是**根级字段**（`[[infos]]`），真机上「配置�
 | SDK Schema | 把**根级字段**归入一个**合成的 `general` 节**（`maibot_sdk/config.py::generate_plugin_config_schema`） |
 | 根配置模型 | `PluginConfigBase` 是 `extra="ignore"` ⇒ 收到的 `{"general": {"infos": [...]}}` 整节被丢掉 |
 
-修法是把 `infos` 声明进一个**真实存在的 `general` 节**。v1.5.0 保留该节仅作**旧配置兼容与回滚**：
+修法是把 `infos` 声明进一个**真实存在的 `general` 节**。保留该节仅作**旧配置兼容与回滚**：
 `lorebook.json` 存在后，这里改了也不生效（会打一次 WARNING 提示去 WebUI 编辑）。
 旧 `config.toml` 的根级 `[[infos]]` 仍能被识别并迁进 `[general]`（两处都有值时以 `[general]` 为准并告警）。
 
@@ -447,19 +406,19 @@ synonyms = [
    ├─ 段落模式：按非空行聚合成约 200 字一段，适合叙事/对话体
    └─ 整篇模式：整篇存 1 条备查，用你给的标题命名
    → 草稿卡片（默认全勾）
-      ├─ 都没问题 → 点「全部保存」→ lorebook_batch_save 原子入库（v1.10.0）
+      ├─ 都没问题 → 点「全部保存」→ lorebook_batch_save 原子入库
       ├─ 个别要改 → 点「编辑这条」进编辑器（自动滚入视野）→ 保存走 lorebook_save
       ├─ 个别不想入库 → 勾掉或点「丢弃」
       └─ 只想存某一条 → 点该卡「保存这条」（就地入库，不开编辑器）
 ```
 
-**一键入库的工程边界**（v1.10.0，用官方 v1.4.5 校验器实测钉死）：
+**一键入库的工程边界**（用官方 v1.4.5 校验器实测钉死）：
 宿主对单次 action 参数有 **64KiB** 硬上限，所以前端按「≤60 条且估算体积 ≤48KiB」
 双约束自动分片、逐片提交；某片失败只影响该片（草稿保持待过审并提示原因），不会整批丢。
 后端一把锁内改完、**一次原子写盘**；坏条目带序号进 `failed` 回报，合法条目照常入库；
 只收新建（带 id 拒绝，防误覆盖已有条目）；库满时超额部分明确回报，不静默截断。
 
-**为什么不再用模型**：v1.6.0~v1.8.3 四个版本都在修模型的毛病（超时、烧空预算、
+**为什么导入不用模型**：过去四个版本都在修模型的毛病（超时、烧空预算、
 输出关键词列表当条目、把思考碎片当答案）。而导入这件事的本质是**把你写的字搬进条目**，
 不需要改写。规则切分把这一整类故障从根上消掉：
 
@@ -540,7 +499,7 @@ synonyms = [
 ## 与角色识别插件（char-recog）的分工
 
 「这张图是不是我」由 char-recog 的**每角色本地二分类模型**判定：毫秒级、零 token、收到图片自动附角色标注。
-本插件不再调用任何视觉模型（`[vision]` 节与 `llm.generate` / `message.get_recent` 能力在 v1.4.0 已移除）。
+本插件不再调用任何视觉模型（`[vision]` 节与 `llm.generate` / `message.get_recent` 能力已移除）。
 
 ```
 用户发图 → char-recog 自动标注角色（本地模型）
@@ -605,7 +564,7 @@ synonyms = [
 | 配置页改 infos 不生效 | infos 只是首启建库素材：条目本体在 `lorebook.json`，去侧栏「设定库」页编辑 |
 | 状态里「⚠ 设定库异常」 | `lorebook.json` 损坏或超 4 MB：**原文件已保留未覆盖**，按提示手工修复或改名后重启重新迁移 |
 | WebUI 改过的身份条目又被配置覆盖 | 不应发生（source 已归一为 webui）；若出现请贴日志，这是回归 |
-| 模型还在调 compare_with_self_image | v1.5.0 已彻底移除该工具。把宿主提示词里的旧调用改成 `recognize_character_image` |
+| 模型还在调 compare_with_self_image | 该工具已彻底移除。把宿主提示词里的旧调用改成 `recognize_character_image` |
 | 找不到 `/人设卡片` | 已删除：身份底座见常驻条目，识别指引见 `/设定库状态` |
 | 上传报「上传凭证格式不合法」 | 票据必须是宿主签发的 64 位十六进制；重新在图库页选图上传，别手工拼参数 |
 | 改标签报「标签含非法字符」 | 标签不能含路径分隔符、通配符、`..` 或控制字符（防路径注入） |
@@ -614,12 +573,12 @@ synonyms = [
 | 加了新图但计数没变 | 工具会实时重扫；`/设定库状态` 是快照，发 `/设定库刷新` 再看 |
 | `tag=` 报「匹配到多张」 | 标签不够唯一：加一个标签（`演出,舞台`）或改用完整文件名 |
 | 缩略图不生成 / 图没被压缩 | 运行环境缺 Pillow：`pip install Pillow`（缺失时两项都自动降级） |
-| **图库每张都写「无缩略图」** | v1.7.0 已修（旧版误用宿主**声明式**渲染器的 24000 字符上限，真实人设图 100% 被静默丢弃）。升级后仍无图时，看卡片上现在会写出的**具体原因**：缺 Pillow / 原图读取失败 / 解码失败 / 压到最低档仍超预算 |
-| 顶部写「缩略图引擎就绪」但有的图没缩略图 | v1.7.0 起状态条会追加失败原因（`thumb_notes`）。按原因处置；「压到最低档仍超预算」通常是单图细节极端密集，可先在外部裁掉留白 |
-| **「改标签」点了完全没反应** | v1.7.0 已修：宿主 iframe 是 `sandbox="allow-scripts allow-forms"`（**无 `allow-modals`**），`window.prompt` 被浏览器静默禁用直接返回 null。现改为卡片内联输入框，Enter 保存 / Esc 取消 |
+| **图库每张都写「无缩略图」** | 已修（旧版误用宿主**声明式**渲染器的 24000 字符上限，真实人设图 100% 被静默丢弃）。升级后仍无图时，看卡片上现在会写出的**具体原因**：缺 Pillow / 原图读取失败 / 解码失败 / 压到最低档仍超预算 |
+| 顶部写「缩略图引擎就绪」但有的图没缩略图 | 状态条会追加失败原因（`thumb_notes`）。按原因处置；「压到最低档仍超预算」通常是单图细节极端密集，可先在外部裁掉留白 |
+| **「改标签」点了完全没反应** | 已修：宿主 iframe 是 `sandbox="allow-scripts allow-forms"`（**无 `allow-modals`**），`window.prompt` 被浏览器静默禁用直接返回 null。现改为卡片内联输入框，Enter 保存 / Esc 取消 |
 | 头像获取失败 | 确认主配置 `bot.qq_account` 是有效 QQ 号；看日志 `get_self_avatar` 行 |
 | 诊断页漂移比对显示「不可用」 | 宿主没有 `personality.get_current` 能力或未授权；其它诊断不受影响 |
-| **找不到「LLM 辅助拆解 / 摘要」** | v1.9.0 **已整体删除**（不是开关关了）。改用顶部「批量导入」：纯规则切分，零 token、毫秒返回、不会编造 |
+| **找不到「LLM 辅助拆解 / 摘要」** | **已整体删除**（不是开关关了）。改用顶部「批量导入」：纯规则切分，零 token、毫秒返回、不会编造 |
 | 配置里写了 `[import]` 但不生效 | 节名必须是 **`[import_]`**（带下划线）。`import` 是 Python 关键字，宿主按模型字段名读写，写成 `[import]` 会被整节忽略 |
 | 旧配置的 `[llm]` 节还在 | 正常，**整节被忽略且不删除**（方便回滚）。它不再有任何作用，可以手动删掉 |
 | 报「文档 N 字，超过上限 M 字」 | 默认上限 20000 字。分几次粘，或调大 `[import_] max_input_chars`（上限就是 20000） |
@@ -654,15 +613,15 @@ synonyms = [
 | **半截人设进上下文** | 预算裁剪**整条省略不截断**；全被挤掉时明说「命中但装不下」而非「没有命中」 | `test_apply_budget_constant_first_then_no_truncation`、`test_render_hits_neutralizes_and_reports_dropped` |
 | 巨图整份 base64 进上下文 | 15 MB 读取上限（stat 预检 + 读后复检）+ `context_max_edge` 长边压缩（不动磁盘原图） | `test_original_image_size_cap`、`test_downscale_for_context_respects_long_edge`、`test_get_self_image_compresses_without_touching_disk` |
 | 把插件挂在回复主链上 | **零 hook、零请求改写**；回复链路与导入/检索**零 LLM**；能力面 **5 项**，`llm.*` 只许 `generate` 且只服务手动增强，不含 `message.*` | `test_no_hook_component_static`、`test_plugin_never_registers_request_rewriting_components`、`test_llm_usage_is_enhance_only_and_never_touches_content` |
-| **LLM 调用点扩散（v1.11.0 守卫改造）** | AST 扫**全部 .py 的全部函数**，`ctx.llm` 调用必须**恰好落在白名单唯一一项** `plugin.py::_generate_enhance`（**文件名 + 函数名双限定**，同名函数在别的文件仍被拒）；只许 `generate`；`draft_si.py`/`compare_si.py` 必须不存在；caps 恰为 5 项。**用例自带判别力探针**：喂一段真含 `ctx.llm.generate` 的代码给匹配器，抓不到就判本用例假绿 | `test_llm_calls_confined_to_enhance`（含探针 + 同名函数跨文件拒绝）、`test_llm_usage_is_enhance_only_and_never_touches_content`、`test_llm_draft_module_is_gone` |
-| **增强偷偷改写正文（v1.11.0）** | AST 钉死 `apply_suggestion` 只许写 `keys`/`title`/`enhanced_sig`，**精确相等**判定撤销快照字段（多一个少一个都红）；`content`/`enabled`/`constant`/`searchable`/`id` 一律不许赋值；`enhance_si.py` 不许出现 `self.ctx` | `test_enhance_never_rewrites_entry_content`、`test_apply_suggestion_only_touches_keys_title_and_sig` |
-| **增强重复烧 token（v1.11.0）** | 关键词指纹幂等：补过就不再补，**重启后仍记得**（读盘保留 `enhanced_sig`）；无增益条目也打标；手改关键词自动重新纳入；撤销回填指纹后可重补；写盘严格路径拒收外部传入的指纹 | `test_skip_when_already_enhanced_even_if_keys_few`、`test_enhanced_sig_survives_disk_roundtrip`、`test_no_gain_entry_is_marked_to_avoid_reburn`、`test_manual_key_edit_makes_entry_pending_again`、`test_make_entry_ignores_user_supplied_sig` |
+| **LLM 调用点扩散** | AST 扫**全部 .py 的全部函数**，`ctx.llm` 调用必须**恰好落在白名单唯一一项** `plugin.py::_generate_enhance`（**文件名 + 函数名双限定**，同名函数在别的文件仍被拒）；只许 `generate`；`draft_si.py`/`compare_si.py` 必须不存在；caps 恰为 5 项。**用例自带判别力探针**：喂一段真含 `ctx.llm.generate` 的代码给匹配器，抓不到就判本用例假绿 | `test_llm_calls_confined_to_enhance`（含探针 + 同名函数跨文件拒绝）、`test_llm_usage_is_enhance_only_and_never_touches_content`、`test_llm_draft_module_is_gone` |
+| **增强偷偷改写正文** | AST 钉死 `apply_suggestion` 只许写 `keys`/`title`/`enhanced_sig`，**精确相等**判定撤销快照字段（多一个少一个都红）；`content`/`enabled`/`constant`/`searchable`/`id` 一律不许赋值；`enhance_si.py` 不许出现 `self.ctx` | `test_enhance_never_rewrites_entry_content`、`test_apply_suggestion_only_touches_keys_title_and_sig` |
+| **增强重复烧 token** | 关键词指纹幂等：补过就不再补，**重启后仍记得**（读盘保留 `enhanced_sig`）；无增益条目也打标；手改关键词自动重新纳入；撤销回填指纹后可重补；写盘严格路径拒收外部传入的指纹 | `test_skip_when_already_enhanced_even_if_keys_few`、`test_enhanced_sig_survives_disk_roundtrip`、`test_no_gain_entry_is_marked_to_avoid_reburn`、`test_manual_key_edit_makes_entry_pending_again`、`test_make_entry_ignores_user_supplied_sig` |
 | **增强把句子/原文词当关键词（零增益或噪声）** | 四道闸门：长度 → 句子形态（词首代词 + 连词，**不误杀「自我介绍」「会员」**）→ 提示注入 → 重复；另拒「原文已出现」的词（正文层本来就能匹配）。**刻意不要求「必须原文出现过」**——那会让增益归零 | `test_clean_key_accepts_synonyms_not_in_content`、`test_clean_key_rejects_word_already_in_content`、`test_clean_key_rejects_sentences_and_injections`、`test_sentence_gate_does_not_kill_normal_words` |
 | **模型故障被静默吞掉 / 逐条烧无效调用** | 判 `result["success"]`（宿主把配置错误当**返回值**不抛异常）；配置错误**立刻中止整批**；超时判定三取一（类型 / 类名 / 文本含 `timeout|timed out|e_timeout|超时`）；内层 `wait_for` 必须短于 RPC `timeout_ms` | `test_config_error_aborts_whole_job_immediately`、`test_config_error_detection_matches_host_returned_text`、`test_timeout_detection_three_ways`、`test_rpc_timeout_is_longer_than_inner_wait` |
 | **前端读到半截终态 / 并发打爆宿主** | 终态**原子发布**（统计先算完、`state` 最后写）；轮询用递归 `setTimeout` 不用 `setInterval`（宿主每插件并发上限 2）；连续失败有限次后停手且**不改 idle**（不诱导重复触发） | `test_final_state_publishes_stats_atomically`、`tests/test_webui_enhance.js`（53 项断言：峰值并发 ≤1 / 终态停轮询 / 用户取消不弹红条 / 撤销提示不被擦掉） |
 | **判据本身没有判别力** | 两个变异脚本把缺陷按**真实形态**注入回去，确认用例真的会红：后端 16 项、前端 8 项，**全部 CAUGHT** 才算立住（空变异、只多加一句而保留正确写入 = 无效变异，已修正）。经 `tests/test_frontend_gate.py` 接入门禁：前端断言默认跑，反向验证需 `SI_RUN_MUTATION=1`（它会临时改写源码，不适合混在日常全量里） | `tests/mutation_check_enhance.py`、`tests/mutation_check_webui.py`、`tests/test_frontend_gate.py` |
 | **导入编造设定** | 结构上不可能：切分只搬运原文，用例**逐条验证正文是原文子串** | `test_no_fabrication_possible`、`test_every_draft_can_be_saved_as_entry` |
-| **批量入库半截落盘 / 幽灵条目（v1.10.0）** | 一把锁内改完、**一次原子写盘**；写盘失败回滚内存追加；坏条目带序号进 `failed` 不拖垮整批；只收新建（带 id 拒绝）；库满超额明确回报不静默截断 | `test_batch_save_single_atomic_write`、`test_batch_save_write_failure_rolls_back_memory`、`test_batch_save_bad_entries_isolated_not_fatal`、`test_batch_save_capacity_overflow_reported` |
+| **批量入库半截落盘 / 幽灵条目** | 一把锁内改完、**一次原子写盘**；写盘失败回滚内存追加；坏条目带序号进 `failed` 不拖垮整批；只收新建（带 id 拒绝）；库满超额明确回报不静默截断 | `test_batch_save_single_atomic_write`、`test_batch_save_write_failure_rolls_back_memory`、`test_batch_save_bad_entries_isolated_not_fatal`、`test_batch_save_capacity_overflow_reported` |
 | **批量与单条校验口径漂移** | 两条路同走 `make_entry` 严格校验；webui 绑定 schema 逐字段与单条 save 比对（去掉 id） | `test_batch_save_matches_single_save_semantics`、`test_webui_json_declares_batch_save_binding` |
 | **导入结果不可复现** | 同一文档跑 10 次，输出**逐字节相同**（规则切分无随机、无模型） | `test_split_is_deterministic`、`test_rank_entries_is_deterministic` |
 | **对话被误判成字段** | 字段模式排除「说/道/问…」与句末标点，标签 ≤6 字、整行 ≤120 字 | `test_field_mode_does_not_mistake_dialogue_for_field`、`test_field_mode_accepts_both_colon_widths` |
@@ -706,49 +665,20 @@ synonyms = [
 - 缺 `Pillow` / 缺 `httpx` 的真机降级路径（本地两库都已安装，压缩降级用 monkeypatch 覆盖）；
 - 命令输出在群聊/私聊通道被分段与长度限制影响时的观感（本地只验证文本内容）。
 
-## 交付实测（v1.11.0，2026-11-17）
+## 实测与验证
 
-官方渠道核实（**本轮重新查证**）：
-`api.github.com/repos/Mai-with-u/MaiBot/releases/latest` → **v1.4.5**；
-`pypi.org/pypi/maibot-plugin-sdk/json` → **2.23.0**。
+本轮核实（2026-11-28，devkit venv + SDK 隔离环境）：
 
-| 项目 | 环境 | 结果 |
-| --- | --- | --- |
-| devkit 门禁 `gate.sh`（唯一入口） | devkit venv | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` **PASS 62 / WARN 0 / FAIL 0**） |
-| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量 + **增强** + 前端桥接） | SDK **2.23.0** 隔离环境 | **237 passed / 2 skipped / 0 failed**（v1.10.0 为 207：+28 增强用例 +1 前端桥接 +2 反向验证桥接；2 skipped = 反向验证默认不跑，需 `SI_RUN_MUTATION=1`） |
-| 包式加载冒烟 + 真机探针 | SDK **2.23.0** 隔离环境 | **PASS 178 / FAIL 0**（新增增强端到端：RPC 35000 / 幂等重跑不增调用 / 撤销 + 二次撤销被拒 / 正文未改写 / `[enhance]` 六参数） |
-| 官方宿主 `PluginLoader` 加载探针 | MaiBot **v1.4.5** 源码 + SDK **2.23.0** | **OK**：`loaded=1`、`components=26`、`caps=5`、`llm_handlers=0`、`instance=yes`、`PLUGIN_VERSION=1.11.0` |
-| **前端行为回归**（Node 直跑页面同一份代码） | Node **22.22.2** | **53 项断言全绿**：峰值并发 ≤1 / 终态停轮询 / 用户取消不弹红条 / 撤销提示不被擦掉 / 刷新接管进度 / force 真传 |
-| **反向验证 · 后端** | SDK 2.23.0 隔离环境 | `mutation_check_enhance.py`：**16 项变异全部 CAUGHT** |
-| **反向验证 · 前端** | Node 22.22.2 | `mutation_check_webui.py`：**8 项变异全部 CAUGHT** |
-| 宿主 WebUI 真实校验器（`webui_schema`） | MaiBot **v1.4.5** 源码 | 三页声明加载 OK；`batch_save` 绑定实测：60 短条一次过 / 单条 20000 汉字顶格恰好过 / 两条顶格拒（64KiB）/ 带 id 拒 / 61 条拒 |
-| 前端分片函数字节量单测 | Node 22（页面同一份代码） | 60 短条 → 1 片；3 条顶格长文 → 3 片；混合 60 条 → 3 片且每片 < 64KiB |
+| 项目 | 结果 |
+| --- | --- |
+| devkit 门禁 `gate.sh`（唯一入口） | **PASS 3 / SKIP 0 / FAIL 0**（`check_plugin` PASS 61 / WARN 0 / FAIL 0） |
+| 全量 pytest（行为 + 审计 + 检索 + 导入 + 批量 + 增强 + 前端桥接） | **242 passed / 2 skipped / 0 failed** |
 
 组件数 **26**（5 Tool + 4 Command + 17 API），capabilities **5 项**
 （`config.get`、`send.text`、`webui.claim_upload`、`personality.get_current`、`llm.generate`）。
 `host_application` = **1.3.19 ~ 1.4.5**、`sdk` = **2.8.0 ~ 2.23.0**（均按实测收敛，无占位大数）。
 
-**反向验证**（确认守卫不是假绿，逐条实测后还原）：
-
-| 探针 | 结果 |
-| --- | --- |
-| 批量保存退化为逐条写盘 | `test_batch_save_single_atomic_write` + `test_batch_save_write_failure_rolls_back_memory` **FAILED** ✅ |
-| 一条坏条目拖垮整批 | `test_batch_save_bad_entries_isolated_not_fatal` + `test_batch_save_matches_single_save_semantics` **FAILED** ✅ |
-| 容量超额静默截断（不进 failed） | `test_batch_save_capacity_overflow_reported` **FAILED** ✅ |
-| 删掉前端体积分片约束（只按条数分片） | `test_lorebook_html_has_draft_batch_save_ui` **FAILED** ✅ |
-| **幂等只看词数 / 无增益不打标 / 读盘丢指纹 / 撤销不回填 / 可伪造指纹** | 对应用例逐条 **FAILED** ✅（N1~N5） |
-| **不判 success / 配置错误不中止 / 漏 `timed out` / RPC 不留余量** | 对应用例逐条 **FAILED** ✅（N6~N8、N11） |
-| **句子闸门放行词首代词 / 净化接受原文已有词** | `test_sentence_gate_does_not_kill_normal_words`、`test_clean_key_rejects_word_already_in_content` **FAILED** ✅（N9、N10） |
-| **终态先发布 state 再算统计** | `test_final_state_publishes_stats_atomically` **FAILED** ✅（N12：把 state 挪到 `await` 之前、末尾正确写入保留 ⇒ 只有竞态窗口这一处差别） |
-| **增强改正文 / 改 priority / 快照多带字段** | `test_apply_suggestion_only_touches_keys_title_and_sig`、`test_enhance_never_rewrites_entry_content` **FAILED** ✅（N13、N15、N16） |
-| **前端 8 项**（撤销提示前置、不立即渲染 running、无限重试、终态不停轮询、取消弹红条、自传 confirmed、失败改 idle、初始化不接管） | `tests/test_webui_enhance.js` 对应断言 **FAILED** ✅ |
-
-还原后全量全绿。历史版本的反向验证记录见 [CHANGELOG.md](CHANGELOG.md) 对应小节；
-`test_llm_calls_confined_to_enhance` 另内置判别力探针，防「白名单写错 + 匹配器失效」组合出永久绿。
-
-> **各版本实测抓出的真实缺陷**（含根因、修法与反向验证记录）已迁入
-> [CHANGELOG.md](CHANGELOG.md) 的对应版本小节，此处不再重复维护。
-> v1.7.0 的缩略图预算实测数据见该版本小节。
+反向验证与变异测试的造法与判据见 `tests/`；历史版本的缺陷记录已归档，见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 本地开发
 
