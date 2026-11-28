@@ -14,9 +14,22 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PYTHON = pathlib.Path(
-    r"C:/Users/38160/.workbuddy/binaries/python/envs/self-identity-223/Scripts/python.exe"
-)
+
+
+def _resolve_python() -> pathlib.Path:
+    """变异测试用的解释器：优先托管 env（依赖齐全），否则回退当前解释器。
+
+    用主目录相对探测，仓库里不留本机用户名与绝对路径。
+    """
+    envs = pathlib.Path.home() / ".workbuddy" / "binaries" / "python" / "envs"
+    if envs.is_dir():
+        hits = sorted(envs.glob("self-identity*/Scripts/python.exe"))
+        if hits:
+            return hits[-1]
+    return pathlib.Path(sys.executable)
+
+
+PYTHON = _resolve_python()
 #: 两套用例都要跑：纯逻辑/编排在 test_enhance，AST 守卫在 test_audit。
 #: （只跑 test_enhance 的话，守卫类判据的变异会全部 MISSED。）
 SUITES = ("tests/test_enhance.py", "tests/test_audit.py")

@@ -12,15 +12,32 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PAGE = ROOT / "webui" / "lorebook.html"
 SUITE = ROOT / "tests" / "test_webui_enhance.js"
-NODE = pathlib.Path(
-    r"C:/Users/38160/.workbuddy/binaries/node/versions/22.22.2-6/node.exe"
-)
+
+
+def _resolve_node() -> pathlib.Path:
+    """变异测试用的 Node：托管目录优先，其次 PATH，最后留一个必定失败的占位。
+
+    用主目录相对探测，仓库里不留本机用户名与绝对路径。
+    """
+    root = pathlib.Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
+    if root.is_dir():
+        hits = sorted(root.glob("*/node.exe"))
+        if hits:
+            return hits[-1]
+    found = shutil.which("node")
+    if found:
+        return pathlib.Path(found)
+    return pathlib.Path("node-not-found")
+
+
+NODE = _resolve_node()
 
 # 撤销提示：正确形态是「所有刷新之后再写」
 UNDO_GOOD = """      return pollEnhance(false).then(load).then(function () {

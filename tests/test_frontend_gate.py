@@ -29,19 +29,27 @@ import pytest
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parents[1]
 TESTS_DIR = PLUGIN_DIR / "tests"
 
-#: 托管 Node 的绝对路径（PATH 里没有 node 时的回退）。
-#: 只查 PATH 会让「装了 Node 但不在 PATH」的机器静默 SKIP —— 与假绿同类问题。
-_MANAGED_NODE = pathlib.Path(
-    r"C:/Users/38160/.workbuddy/binaries/node/versions/22.22.2-6/node.exe"
-)
+def _managed_node() -> pathlib.Path | None:
+    """托管 Node 的路径（PATH 里没有 node 时的回退）。
+
+    只查 PATH 会让「装了 Node 但不在 PATH」的机器静默 SKIP —— 与假绿同类问题。
+    用用户主目录相对探测而不是写死绝对路径：仓库里不留本机用户名，
+    多版本并存时取版本号最大的那个。
+    """
+    root = pathlib.Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
+    if not root.is_dir():
+        return None
+    candidates = sorted(root.glob("*/node.exe"))
+    return candidates[-1] if candidates else None
 
 
 def _find_node() -> str | None:
     found = shutil.which("node")
     if found:
         return found
-    if _MANAGED_NODE.is_file():
-        return str(_MANAGED_NODE)
+    managed = _managed_node()
+    if managed is not None and managed.is_file():
+        return str(managed)
     return None
 
 
